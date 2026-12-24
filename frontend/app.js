@@ -2930,7 +2930,7 @@ function populateRegionSelector() {
 }
 
 function selectInitialRegionFromLocation() {
-    return new Promise((resolve) => {
+    return new Promise(async (resolve) => {
         const finish = (regionId) => {
             switchRegion(regionId, { manual: false });
             resolve();
@@ -2939,10 +2939,27 @@ function selectInitialRegionFromLocation() {
             finish(defaultRegionId);
             return;
         }
+        // Only query geolocation silently during startup if permission is already granted;
+        // otherwise avoid blocking UI listener wiring or firing an unsolicited prompt before the welcome modal.
+        let alreadyGranted = false;
+        if (navigator.permissions && navigator.permissions.query) {
+            try {
+                const status = await navigator.permissions.query({ name: "geolocation" });
+                alreadyGranted = status.state === "granted";
+            } catch (_) {
+                alreadyGranted = localStorage.getItem("geolocation_granted") === "true";
+            }
+        } else {
+            alreadyGranted = localStorage.getItem("geolocation_granted") === "true";
+        }
+        if (!alreadyGranted) {
+            finish(defaultRegionId);
+            return;
+        }
         navigator.geolocation.getCurrentPosition(
             (position) => finish(getRegionForCoords(position.coords.latitude, position.coords.longitude) || defaultRegionId),
             () => finish(defaultRegionId),
-            { enableHighAccuracy: false, maximumAge: 60000, timeout: 5000 }
+            { enableHighAccuracy: false, maximumAge: 300000, timeout: 2500 }
         );
     });
 }
@@ -3167,25 +3184,90 @@ function dismissWelcomeModal() {
     }, 400);
 }
 
+function isGeolocationPermissionDenied(error) {
+    return Boolean(error) && error.code === (error.PERMISSION_DENIED || 1);
+}
+
+function isGeolocationPositionUnavailable(error) {
+    return Boolean(error) && error.code === (error.POSITION_UNAVAILABLE || 2);
+}
+
+function isGeolocationTimeout(error) {
+    return Boolean(error) && error.code === (error.TIMEOUT || 3);
+}
+
+// Request current browser position with automatic low-accuracy fallback.
+// Desktop/laptop browsers often fail or time out when enableHighAccuracy: true
+// is requested without GPS hardware, while enableHighAccuracy: false succeeds
+// via Wi-Fi / OS location services.
+function requestBrowserPosition(onSuccess, onError, options = {}) {
+    if (!("geolocation" in navigator) || !navigator.geolocation) {
+        onError({ code: 2, message: "Geolocation is not supported by this browser.", PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 });
+        return;
+    }
+
+    const highAccuracyOptions = {
+        enableHighAccuracy: true,
+        maximumAge: 10000,
+        timeout: 8000,
+        ...options
+    };
+    const mockState = localStorage.getItem("mock_geolocation_state") || "default";
+
+    navigator.geolocation.getCurrentPosition(
+        onSuccess,
+        (error) => {
+            if (
+                highAccuracyOptions.enableHighAccuracy &&
+                mockState === "default" &&
+                (isGeolocationPositionUnavailable(error) || isGeolocationTimeout(error))
+            ) {
+                console.warn("[Location] High-accuracy lookup failed, retrying with network/cached position:", error.code, error.message);
+                navigator.geolocation.getCurrentPosition(
+                    onSuccess,
+                    onError,
+                    {
+                        enableHighAccuracy: false,
+                        maximumAge: 300000,
+                        timeout: 12000
+                    }
+                );
+                return;
+            }
+            onError(error);
+        },
+        highAccuracyOptions
+    );
+}
+
 // Check if we should show the welcome modal based on permissions or localStorage
 async function checkExistingPermission() {
-    // If the user has explicitly denied/blocked location before, bypass modal and go to demo
-    if (localStorage.getItem("geolocation_denied") === "true") {
-        return false;
-    }
-    
     if (navigator.permissions && navigator.permissions.query) {
         try {
             const status = await navigator.permissions.query({ name: 'geolocation' });
-            if (status.state === 'granted' || status.state === 'denied') {
+            if (status.state === 'granted') {
+                localStorage.setItem("geolocation_granted", "true");
+                localStorage.removeItem("geolocation_denied");
                 return false;
             }
+            if (status.state === 'denied') {
+                localStorage.setItem("geolocation_denied", "true");
+                localStorage.removeItem("geolocation_granted");
+                return false;
+            }
+            // Permission is 'prompt': clear stale flags from earlier sessions and show the welcome modal
+            localStorage.removeItem("geolocation_denied");
+            localStorage.removeItem("geolocation_granted");
+            return true;
         } catch (e) {
             console.warn("Permissions API query for geolocation is not supported or failed:", e);
         }
     }
-    
-    // Fallback to checking localStorage flag
+
+    // Fallback to checking localStorage flags when Permissions API is unavailable
+    if (localStorage.getItem("geolocation_denied") === "true") {
+        return false;
+    }
     const hasGrantedBefore = localStorage.getItem("geolocation_granted") === "true";
     return !hasGrantedBefore;
 }
@@ -3200,7 +3282,7 @@ function autoLocateUser() {
     showToast("Locating your starting position...");
     
     if ("geolocation" in navigator) {
-        navigator.geolocation.getCurrentPosition(
+        requestBrowserPosition(
             (position) => {
                 const lat = position.coords.latitude;
                 const lon = position.coords.longitude;
@@ -3237,9 +3319,9 @@ function autoLocateUser() {
                 }
             },
             (error) => {
-                console.warn("Auto-location failed:", error.message);
+                console.warn("Auto-location failed:", error.code, error.message);
                 // Clear the granted flag if it failed due to permission revoking
-                if (error.code === error.PERMISSION_DENIED) {
+                if (isGeolocationPermissionDenied(error)) {
                     localStorage.removeItem("geolocation_granted");
                     localStorage.setItem("geolocation_denied", "true");
                     updateLocateButtonVisuals();
@@ -3268,7 +3350,7 @@ function requestLocation() {
     }
     const overlay = document.getElementById("welcome-modal-overlay");
     if ("geolocation" in navigator) {
-        navigator.geolocation.getCurrentPosition(
+        requestBrowserPosition(
             (position) => {
                 const lat = position.coords.latitude;
                 const lon = position.coords.longitude;
@@ -3308,11 +3390,11 @@ function requestLocation() {
                 }
             },
             (error) => {
-                console.warn("Geolocation request failed:", error.message);
+                console.warn("Geolocation request failed:", error.code, error.message);
                 dismissWelcomeModal();
                 
                 // Store denied state if blocked
-                if (error.code === error.PERMISSION_DENIED) {
+                if (isGeolocationPermissionDenied(error)) {
                     localStorage.setItem("geolocation_denied", "true");
                     localStorage.removeItem("geolocation_granted");
                     
@@ -3321,9 +3403,9 @@ function requestLocation() {
                 }
                 
                 let errorMsg = "Location access denied. Loading demo route.";
-                if (error.code === error.TIMEOUT) {
+                if (isGeolocationTimeout(error)) {
                     errorMsg = "Location request timed out. Loading demo route.";
-                } else if (error.code === error.POSITION_UNAVAILABLE) {
+                } else if (isGeolocationPositionUnavailable(error)) {
                     errorMsg = "Location unavailable. Loading demo route.";
                 }
                 
@@ -3381,7 +3463,7 @@ function onDemandLocate(isRetry = false) {
     showToast(isRetry ? "Checking permissions..." : "Acquiring location...");
 
     if ("geolocation" in navigator) {
-        navigator.geolocation.getCurrentPosition(
+        requestBrowserPosition(
             (position) => {
                 const lat = position.coords.latitude;
                 const lon = position.coords.longitude;
@@ -3427,9 +3509,10 @@ function onDemandLocate(isRetry = false) {
                 }
             },
             (error) => {
+                console.warn("[Location] On-demand locate failed:", error.code, error.message);
                 if (locateBtn) locateBtn.classList.remove("locating");
                 
-                if (error.code === error.PERMISSION_DENIED) {
+                if (isGeolocationPermissionDenied(error)) {
                     localStorage.setItem("geolocation_denied", "true");
                     localStorage.removeItem("geolocation_granted");
                     updateLocateButtonVisuals();
@@ -3439,10 +3522,10 @@ function onDemandLocate(isRetry = false) {
                     showToast("Location permission denied. Please allow in settings.");
                 } else {
                     let errorMsg = "Could not acquire location.";
-                    if (error.code === error.TIMEOUT) {
+                    if (isGeolocationTimeout(error)) {
                         errorMsg = "Location request timed out.";
-                    } else if (error.code === error.POSITION_UNAVAILABLE) {
-                        errorMsg = "Location unavailable.";
+                    } else if (isGeolocationPositionUnavailable(error)) {
+                        errorMsg = "Location unavailable. Check browser/OS Location Services.";
                     }
                     showToast(errorMsg);
                 }
@@ -4920,7 +5003,7 @@ function getCurrentPositionCoords() {
             reject(new Error("Geolocation is not supported by this browser."));
             return;
         }
-        navigator.geolocation.getCurrentPosition(
+        requestBrowserPosition(
             (position) => {
                 const lat = position.coords.latitude;
                 const lng = position.coords.longitude;
@@ -4931,7 +5014,7 @@ function getCurrentPositionCoords() {
                 resolve([lat, lng]);
             },
             (error) => {
-                if (error.code === error.PERMISSION_DENIED) {
+                if (isGeolocationPermissionDenied(error)) {
                     localStorage.removeItem("geolocation_granted");
                     localStorage.setItem("geolocation_denied", "true");
                     updateLocateButtonVisuals();
