@@ -3255,8 +3255,10 @@ async function checkExistingPermission() {
                 localStorage.removeItem("geolocation_granted");
                 return false;
             }
-            // Permission is 'prompt': clear any stale denied marker from an earlier session
+            // Permission is 'prompt': clear stale flags from earlier sessions and show the welcome modal
             localStorage.removeItem("geolocation_denied");
+            localStorage.removeItem("geolocation_granted");
+            return true;
         } catch (e) {
             console.warn("Permissions API query for geolocation is not supported or failed:", e);
         }
@@ -3561,7 +3563,7 @@ function initWelcomeModal() {
             
             if (navigator.permissions && navigator.permissions.query) {
                 navigator.permissions.query({ name: 'geolocation' }).then((status) => {
-                    if (status.state === 'granted' || (status.state === 'prompt' && hasGrantedBefore)) {
+                    if (status.state === 'granted') {
                         autoLocateUser();
                     } else {
                         prepopulatePoints();

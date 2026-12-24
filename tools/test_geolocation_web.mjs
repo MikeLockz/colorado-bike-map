@@ -108,6 +108,13 @@ test('requestBrowserPosition retries with enableHighAccuracy: false on timeout o
     assert.equal(shouldShow, false);
     assert.equal(storage.getItem('geolocation_granted'), 'true');
     assert.equal(storage.getItem('geolocation_denied'), null);
+
+    // When browser permission returns to 'prompt', stale localStorage flags are cleared and modal is shown
+    sandbox.navigator.permissions.query = async () => ({ state: 'prompt' });
+    const shouldShowPrompt = await sandbox.checkExistingPermission();
+    assert.equal(shouldShowPrompt, true);
+    assert.equal(storage.getItem('geolocation_granted'), null);
+    assert.equal(storage.getItem('geolocation_denied'), null);
 });
 
 test('requestBrowserPosition does NOT retry on PERMISSION_DENIED', async () => {
