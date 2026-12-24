@@ -32,13 +32,14 @@ jobs:
         run: python -m unittest backend.test_graph_cache backend.test_multi_region backend.test_guest_route_ownership backend.test_metrics backend.test_data_bundle backend.test_rust_engine backend.test_map_tiles backend.test_navigation_import -v
       - name: Check web syntax, Cloudflare edge worker, and household identity boundaries
         run: |
+          node --check frontend/mock-permissions.js
           node --check frontend/app.js
           node --check frontend/navigation.js
           node --check frontend/sw.js
           node --check cloudflare/src/pmtiles.js
           node --check cloudflare/src/index.js
           python3 cloudflare/build_styles.py --check
-          node --test cloudflare/test_worker.mjs tools/test_household_oidc.mjs tools/test_household_web.mjs
+          node --test cloudflare/test_worker.mjs tools/test_household_oidc.mjs tools/test_household_web.mjs tools/test_geolocation_web.mjs
   image-build-components:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

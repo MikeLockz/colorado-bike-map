@@ -21,6 +21,14 @@
     let watchIntervals = {};
     let nextWatchId = 1000;
 
+    const mkGeoError = (code, message) => ({
+        code,
+        message,
+        PERMISSION_DENIED: 1,
+        POSITION_UNAVAILABLE: 2,
+        TIMEOUT: 3
+    });
+
     const fakeGeolocation = {
         getCurrentPosition: function (success, error, options) {
             const state = localStorage.getItem("mock_geolocation_state") || "default";
@@ -29,7 +37,7 @@
                 if (realGeolocation) {
                     realGeolocation.getCurrentPosition(success, error, options);
                 } else {
-                    error({ code: 2, message: "Geolocation not supported by this browser" });
+                    error(mkGeoError(2, "Geolocation not supported by this browser"));
                 }
                 return;
             }
@@ -37,11 +45,11 @@
             logMock("Geolocation (getCurrentPosition)", `Simulating state: ${state}`);
 
             if (state === "denied") {
-                setTimeout(() => error({ code: 1, message: "User denied Geolocation access (Mocked)" }), 300);
+                setTimeout(() => error(mkGeoError(1, "User denied Geolocation access (Mocked)")), 300);
             } else if (state === "unavailable") {
-                setTimeout(() => error({ code: 2, message: "Position unavailable (Mocked)" }), 300);
+                setTimeout(() => error(mkGeoError(2, "Position unavailable (Mocked)")), 300);
             } else if (state === "timeout") {
-                setTimeout(() => error({ code: 3, message: "Location request timed out (Mocked)" }), 300);
+                setTimeout(() => error(mkGeoError(3, "Location request timed out (Mocked)")), 300);
             } else if (state === "slow") {
                 logMock("Geolocation", "Delaying location response by 5 seconds...");
                 setTimeout(() => {
@@ -91,11 +99,11 @@
             watchErrorCallbacks[watchId] = error;
 
             if (state === "denied") {
-                setTimeout(() => error({ code: 1, message: "User denied Geolocation access (Mocked)" }), 300);
+                setTimeout(() => error(mkGeoError(1, "User denied Geolocation access (Mocked)")), 300);
             } else if (state === "unavailable") {
-                setTimeout(() => error({ code: 2, message: "Position unavailable (Mocked)" }), 300);
+                setTimeout(() => error(mkGeoError(2, "Position unavailable (Mocked)")), 300);
             } else if (state === "timeout") {
-                setTimeout(() => error({ code: 3, message: "Location request timed out (Mocked)" }), 300);
+                setTimeout(() => error(mkGeoError(3, "Location request timed out (Mocked)")), 300);
             } else {
                 // granted or slow
                 let count = 0;
@@ -156,13 +164,16 @@
         navigator.permissions.query = function (queryObj) {
             if (queryObj && queryObj.name === 'geolocation') {
                 const state = localStorage.getItem("mock_geolocation_state") || "default";
+                if (state === "default") {
+                    return originalPermissionsQuery.call(navigator.permissions, queryObj);
+                }
                 logMock("Permissions Query", `Intercepting geolocation state check. Returning: ${state}`);
                 
                 if (state === "granted") {
                     return Promise.resolve({ state: 'granted', onchange: null });
                 } else if (state === "denied") {
                     return Promise.resolve({ state: 'denied', onchange: null });
-                } else if (state === "default" || state === "slow") {
+                } else if (state === "slow") {
                     return Promise.resolve({ state: 'prompt', onchange: null });
                 } else {
                     // unavailable/timeout can be treated as prompt or denied
@@ -232,18 +243,22 @@
         window.DeviceOrientationEvent = function() {};
     }
 
+    const originalDeviceOrientationRequestPermission =
+        typeof DeviceOrientationEvent.requestPermission === 'function'
+            ? DeviceOrientationEvent.requestPermission.bind(DeviceOrientationEvent)
+            : null;
+
     DeviceOrientationEvent.requestPermission = function () {
         const compassState = localStorage.getItem("mock_compass_state") || "default";
-        logMock("DeviceOrientation", `requestPermission checked. Returning: ${compassState}`);
 
         if (compassState === "default") {
-            // If the browser natively has it, call it, otherwise return granted as fallback
-            if (typeof DeviceOrientationEvent.prototype !== 'undefined' && 
-                typeof DeviceOrientationEvent.prototype.requestPermission === 'function') {
-                return DeviceOrientationEvent.prototype.requestPermission();
+            if (originalDeviceOrientationRequestPermission) {
+                return originalDeviceOrientationRequestPermission();
             }
             return Promise.resolve('granted');
         }
+
+        logMock("DeviceOrientation", `requestPermission checked. Returning: ${compassState}`);
 
         if (compassState === "granted") {
             return Promise.resolve('granted');
