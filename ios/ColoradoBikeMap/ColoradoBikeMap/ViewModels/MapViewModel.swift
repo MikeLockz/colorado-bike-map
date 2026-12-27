@@ -26,6 +26,9 @@ class MapViewModel {
     var routeOffsets: [String: Double] = [:]
     var routeTuningProfiles: [RouteTuningProfile] = []
     var activeRouteTuningProfileId: String? = UserDefaults.standard.string(forKey: "active_route_tuning_profile_id")
+    var savedRoutes: [SavedRoute] = []
+    var activeSavedRouteId: String? = nil
+    var activeSavedRouteName: String? = nil
     var homeLocation: HomeLocation?
     var homeLocationError: String?
     var isSavingHomeLocation: Bool = false
@@ -168,8 +171,10 @@ class MapViewModel {
                     if canSync {
                         await syncService?.syncPendingRoutes()
                         await syncService?.syncPendingRouteTuningProfiles()
+                        await syncService?.syncPendingSavedRoutes()
                     }
                     await loadRouteTuningProfiles()
+                    await loadSavedRoutes()
                     await loadHomeLocation()
                     await loadMapLayerSettings()
                     await loadHistory()
@@ -192,8 +197,10 @@ class MapViewModel {
                     if canSync {
                         await syncService?.syncPendingRoutes()
                         await syncService?.syncPendingRouteTuningProfiles()
+                        await syncService?.syncPendingSavedRoutes()
                     }
                     await loadRouteTuningProfiles()
+                    await loadSavedRoutes()
                     await loadHomeLocation()
                     await loadHistory()
                 }
@@ -272,8 +279,10 @@ class MapViewModel {
                 if canSync {
                     await self.syncService?.syncPendingRoutes()
                     await self.syncService?.syncPendingRouteTuningProfiles()
+                    await self.syncService?.syncPendingSavedRoutes()
                 }
                 await self.loadRouteTuningProfiles()
+                await self.loadSavedRoutes()
                 await self.loadHomeLocation()
                 await self.loadMapLayerSettings()
                 await self.loadHistory()
@@ -497,6 +506,8 @@ class MapViewModel {
 
     func selectPreset(_ preset: PresetConfig) {
         selectedPresetName = preset.name
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
         selectedDestinationName = nil
 
         if preset.routeType == "playgrounds" {
@@ -550,6 +561,8 @@ class MapViewModel {
         selectedDestinationName = playground.name
         endLocation = playground.coordinate
         selectedPresetName = nil // clear preset selection
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
         
         // Trigger routing
         Task {
@@ -564,6 +577,8 @@ class MapViewModel {
 
     func dragStartLocation(to coordinate: CLLocationCoordinate2D) {
         startGeocodeTask?.cancel()
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
         
         if let home = homeLocation,
            coordinateDistance(coordinate, to: home.coordinate) <= 20 {
@@ -601,6 +616,8 @@ class MapViewModel {
     func dragEndLocation(to coordinate: CLLocationCoordinate2D) {
         endGeocodeTask?.cancel()
         selectedPresetName = nil
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
         selectedPlayground = nil
         
         if let home = homeLocation,
@@ -639,6 +656,8 @@ class MapViewModel {
     func setStartLocation(_ coordinate: CLLocationCoordinate2D, startName: String? = nil) {
         startGeocodeTask?.cancel()
         selectedPresetName = nil
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
         
         if let startName {
             selectedStartName = startName
@@ -684,6 +703,8 @@ class MapViewModel {
     func setEndLocation(_ coordinate: CLLocationCoordinate2D, destinationName: String? = nil) {
         endGeocodeTask?.cancel()
         selectedPresetName = nil
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
         selectedPlayground = nil
         
         let trimmedName = destinationName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1047,6 +1068,291 @@ class MapViewModel {
     @MainActor
     func createRouteTuningProfile(name: String) async {
         await createRouteTuningProfile(name: name, weights: weights, offsets: routeOffsets)
+    }
+
+    // MARK: - Saved Routes
+
+    var canSaveCurrentRoute: Bool {
+        startLocation != nil && endLocation != nil && !isWeightsLocked
+    }
+
+    var matchingSavedRoute: SavedRoute? {
+        guard let start = startLocation, let end = endLocation else { return nil }
+        if let activeId = activeSavedRouteId,
+           let direct = savedRoutes.first(where: { $0.localId == activeId || $0.id == activeId || $0.serverId == activeId }),
+           coordinateDistance(start, to: direct.startCoordinate) <= 35,
+           coordinateDistance(end, to: direct.endCoordinate) <= 35 {
+            return direct
+        }
+        return savedRoutes.first { route in
+            coordinateDistance(start, to: route.startCoordinate) <= 35 &&
+            coordinateDistance(end, to: route.endCoordinate) <= 35
+        }
+    }
+
+    func suggestedSavedRouteName() -> String {
+        if let activeName = activeSavedRouteName, !activeName.isEmpty {
+            return activeName
+        }
+        if let preset = selectedPresetName, !preset.isEmpty {
+            return preset
+        }
+        let startClean = cleanEndpointLabel(selectedStartName)
+        let endClean = cleanEndpointLabel(selectedDestinationName ?? selectedPlayground?.name)
+        if let s = startClean, let e = endClean {
+            return "\(s) to \(e)"
+        }
+        if let e = endClean {
+            return e
+        }
+        if let s = startClean {
+            return "From \(s)"
+        }
+        return "Saved Route"
+    }
+
+    private func cleanEndpointLabel(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("near "),
+              parseCoordinateText(trimmed) == nil else {
+            return nil
+        }
+        return trimmed
+    }
+
+    @MainActor
+    func loadSavedRoutes() async {
+        let currentUserId = AuthSessionStore.shared.userId
+        let isSyncActive = isUserLoggedIn && isCloudSyncEnabled
+
+        if isSyncActive {
+            await syncService?.syncPendingSavedRoutes()
+        }
+
+        if isSyncActive, let context = modelContext {
+            do {
+                let serverRoutes = try await apiService.fetchSavedRoutes()
+                let descriptor = FetchDescriptor<LocalSavedRoute>()
+                let existingRoutes = try context.fetch(descriptor)
+                let serverIds = Set(serverRoutes.map(\.id))
+
+                for serverRoute in serverRoutes {
+                    if let existing = existingRoutes.first(where: { $0.serverId == serverRoute.id || $0.id == serverRoute.id }) {
+                        if existing.deleted || !existing.synced { continue }
+                        existing.serverId = serverRoute.id
+                        existing.name = serverRoute.name
+                        existing.startLat = serverRoute.startLat
+                        existing.startLon = serverRoute.startLon
+                        existing.endLat = serverRoute.endLat
+                        existing.endLon = serverRoute.endLon
+                        existing.startPointName = serverRoute.startPointName
+                        existing.endPointName = serverRoute.endPointName
+                        existing.setWaypoints(serverRoute.waypoints)
+                        existing.region = serverRoute.region
+                        existing.totalLengthMeters = serverRoute.totalLengthMeters
+                        existing.notes = serverRoute.notes
+                        existing.userId = currentUserId
+                        existing.synced = true
+                        existing.deleted = false
+                        existing.updatedAt = Date()
+                    } else {
+                        context.insert(LocalSavedRoute(
+                            id: serverRoute.id,
+                            serverId: serverRoute.id,
+                            name: serverRoute.name,
+                            startLat: serverRoute.startLat,
+                            startLon: serverRoute.startLon,
+                            endLat: serverRoute.endLat,
+                            endLon: serverRoute.endLon,
+                            startPointName: serverRoute.startPointName,
+                            endPointName: serverRoute.endPointName,
+                            waypoints: serverRoute.waypoints,
+                            region: serverRoute.region,
+                            totalLengthMeters: serverRoute.totalLengthMeters,
+                            notes: serverRoute.notes,
+                            userId: currentUserId,
+                            synced: true
+                        ))
+                    }
+                }
+
+                // Remove previously synced server records that were deleted on another client
+                for existing in existingRoutes {
+                    if existing.synced,
+                       let serverId = existing.serverId,
+                       existing.userId == currentUserId,
+                       !serverIds.contains(serverId) {
+                        context.delete(existing)
+                    }
+                }
+                try context.save()
+            } catch APIError.unauthorized {
+                expireAuthenticationSession()
+            } catch {
+                print("Failed to load saved routes from server: \(error.localizedDescription)")
+            }
+        }
+
+        guard let context = modelContext else { return }
+        do {
+            let descriptor = FetchDescriptor<LocalSavedRoute>(
+                sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]
+            )
+            let routes = try context.fetch(descriptor)
+                .filter { route in
+                    if route.deleted { return false }
+                    if let userId = currentUserId {
+                        return route.userId == userId || route.userId == nil
+                    }
+                    return route.userId == nil
+                }
+                .map(\.toSavedRoute)
+
+            self.savedRoutes = routes
+        } catch {
+            print("Failed to load local saved routes: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    func saveCurrentRoute(name: String) async {
+        guard let start = startLocation, let end = endLocation else { return }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+
+        let startLabel = selectedStartName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let endLabel = (selectedDestinationName ?? selectedPlayground?.name)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let waypointPairs = waypoints.map { [$0.latitude, $0.longitude] }
+        let localId = UUID().uuidString
+        let userId = AuthSessionStore.shared.userId
+
+        if let context = modelContext {
+            let localRoute = LocalSavedRoute(
+                id: localId,
+                serverId: nil,
+                name: trimmedName,
+                startLat: start.latitude,
+                startLon: start.longitude,
+                endLat: end.latitude,
+                endLon: end.longitude,
+                startPointName: startLabel.isEmpty ? String(format: "%.4f, %.4f", start.latitude, start.longitude) : startLabel,
+                endPointName: endLabel.isEmpty ? String(format: "%.4f, %.4f", end.latitude, end.longitude) : endLabel,
+                waypoints: waypointPairs,
+                region: activeRegionId,
+                totalLengthMeters: routeResponse?.totalLengthMeters,
+                notes: "",
+                userId: userId,
+                synced: false,
+                deleted: false,
+                updatedAt: Date()
+            )
+            context.insert(localRoute)
+            try? context.save()
+        }
+
+        activeSavedRouteId = localId
+        activeSavedRouteName = trimmedName
+
+        if isUserLoggedIn && isCloudSyncEnabled {
+            await syncService?.syncPendingSavedRoutes()
+        }
+        await loadSavedRoutes()
+    }
+
+    @MainActor
+    func renameSavedRoute(_ route: SavedRoute, newName: String) async {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if let context = modelContext {
+            let descriptor = FetchDescriptor<LocalSavedRoute>()
+            if let local = try? context.fetch(descriptor).first(where: {
+                $0.id == route.localId || $0.id == route.id || ($0.serverId != nil && $0.serverId == route.serverId)
+            }) {
+                local.name = trimmed
+                local.synced = false
+                local.updatedAt = Date()
+                try? context.save()
+            }
+        }
+
+        if activeSavedRouteId == route.localId || activeSavedRouteId == route.id || activeSavedRouteId == route.serverId {
+            activeSavedRouteName = trimmed
+        }
+
+        if isUserLoggedIn && isCloudSyncEnabled {
+            await syncService?.syncPendingSavedRoutes()
+        }
+        await loadSavedRoutes()
+    }
+
+    @MainActor
+    func deleteSavedRoute(_ route: SavedRoute) async {
+        if let context = modelContext {
+            let descriptor = FetchDescriptor<LocalSavedRoute>()
+            if let local = try? context.fetch(descriptor).first(where: {
+                $0.id == route.localId || $0.id == route.id || ($0.serverId != nil && $0.serverId == route.serverId)
+            }) {
+                if local.serverId != nil && !(isUserLoggedIn && isCloudSyncEnabled) {
+                    local.deleted = true
+                    local.synced = false
+                } else {
+                    if let serverId = local.serverId, isUserLoggedIn && isCloudSyncEnabled {
+                        do {
+                            try await apiService.deleteSavedRoute(serverId: serverId)
+                            context.delete(local)
+                        } catch APIError.unauthorized {
+                            expireAuthenticationSession()
+                            local.deleted = true
+                            local.synced = false
+                        } catch {
+                            local.deleted = true
+                            local.synced = false
+                        }
+                    } else {
+                        context.delete(local)
+                    }
+                }
+                try? context.save()
+            }
+        }
+
+        if activeSavedRouteId == route.localId || activeSavedRouteId == route.id || activeSavedRouteId == route.serverId {
+            activeSavedRouteId = nil
+            activeSavedRouteName = nil
+        }
+        savedRoutes.removeAll { $0.id == route.id || ($0.localId != nil && $0.localId == route.localId) }
+        await loadSavedRoutes()
+    }
+
+    func selectSavedRoute(_ route: SavedRoute) {
+        if !unifiedRoutingEnabled && !route.region.isEmpty && activeRegionId != route.region {
+            setActiveRegion(route.region, manual: true)
+        }
+        startGeocodeTask?.cancel()
+        endGeocodeTask?.cancel()
+        selectedPlayground = nil
+        selectedPresetName = nil
+        isWeightsLocked = false
+        routeResponse = nil
+        routingError = nil
+        activeSavedRouteId = route.localId ?? route.id
+        activeSavedRouteName = route.name
+        selectedStartName = route.startPointName.isEmpty
+            ? String(format: "%.4f, %.4f", route.startLat, route.startLon)
+            : route.startPointName
+        selectedDestinationName = route.endPointName.isEmpty
+            ? String(format: "%.4f, %.4f", route.endLat, route.endLon)
+            : route.endPointName
+        startLocation = route.startCoordinate
+        endLocation = route.endCoordinate
+        waypoints = route.waypointCoordinates
+
+        Task {
+            await fetchRoute()
+        }
     }
 
     @MainActor
@@ -1808,6 +2114,7 @@ class MapViewModel {
             if canSync {
                 await self.syncService?.syncPendingRoutes()
                 await self.syncService?.syncPendingRouteTuningProfiles()
+                await self.syncService?.syncPendingSavedRoutes()
             }
         }
     }
@@ -1912,10 +2219,12 @@ class MapViewModel {
         if let sync = syncService {
             await sync.syncPendingRoutes()
             await sync.syncPendingRouteTuningProfiles()
+            await sync.syncPendingSavedRoutes()
         }
         
         // Reload telemetry history for the logged-in user
         await loadRouteTuningProfiles()
+        await loadSavedRoutes()
         await loadHomeLocation()
         await loadMapLayerSettings()
         await loadHistory()
@@ -1949,12 +2258,15 @@ class MapViewModel {
         self.isHouseholdLinked = false
         self.isSessionExpired = false
         self.activeRouteTuningProfileId = nil
+        self.activeSavedRouteId = nil
+        self.activeSavedRouteName = nil
         self.homeLocation = nil
         self.homeLocationError = nil
         
         // Reload telemetry history for the guest
         Task {
             await loadRouteTuningProfiles()
+            await loadSavedRoutes()
             await loadHistory()
         }
     }

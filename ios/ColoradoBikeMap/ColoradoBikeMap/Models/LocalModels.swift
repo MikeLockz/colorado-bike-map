@@ -235,3 +235,95 @@ class LocalRouteTuningProfile {
         )
     }
 }
+
+@Model
+class LocalSavedRoute {
+    @Attribute(.unique) var id: String
+    var serverId: String?
+    var name: String
+    var startLat: Double
+    var startLon: Double
+    var endLat: Double
+    var endLon: Double
+    var startPointName: String
+    var endPointName: String
+    var waypointsData: Data?
+    var region: String
+    var totalLengthMeters: Double?
+    var notes: String
+    var userId: String?
+    var synced: Bool
+    var deleted: Bool
+    var updatedAt: Date
+
+    init(
+        id: String = UUID().uuidString,
+        serverId: String? = nil,
+        name: String,
+        startLat: Double,
+        startLon: Double,
+        endLat: Double,
+        endLon: Double,
+        startPointName: String = "",
+        endPointName: String = "",
+        waypoints: [[Double]] = [],
+        region: String = "",
+        totalLengthMeters: Double? = nil,
+        notes: String = "",
+        userId: String? = nil,
+        synced: Bool = false,
+        deleted: Bool = false,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.serverId = serverId
+        self.name = name
+        self.startLat = startLat
+        self.startLon = startLon
+        self.endLat = endLat
+        self.endLon = endLon
+        self.startPointName = startPointName
+        self.endPointName = endPointName
+        self.waypointsData = try? JSONEncoder().encode(waypoints)
+        self.region = region
+        self.totalLengthMeters = totalLengthMeters
+        self.notes = notes
+        self.userId = userId
+        self.synced = synced
+        self.deleted = deleted
+        self.updatedAt = updatedAt
+    }
+
+    var decodedWaypoints: [[Double]] {
+        guard let data = waypointsData,
+              let decoded = try? JSONDecoder().decode([[Double]].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    func setWaypoints(_ waypoints: [[Double]]) {
+        waypointsData = try? JSONEncoder().encode(waypoints)
+    }
+
+    var toSavedRoute: SavedRoute {
+        SavedRoute(
+            id: serverId ?? id,
+            localId: id,
+            serverId: serverId,
+            name: name,
+            startLat: startLat,
+            startLon: startLon,
+            endLat: endLat,
+            endLon: endLon,
+            startPointName: startPointName,
+            endPointName: endPointName,
+            waypoints: decodedWaypoints,
+            region: region,
+            totalLengthMeters: totalLengthMeters,
+            notes: notes,
+            userId: userId,
+            synced: synced
+        )
+    }
+}

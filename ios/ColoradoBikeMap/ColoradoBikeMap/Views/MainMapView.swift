@@ -38,6 +38,8 @@ struct MainMapView: View {
     @State private var endRowBottomY: CGFloat = 0
     @State private var inspectedBikeRoute: InspectedBikeRoute? = nil
     @State private var cameraThrottle = NavigationCameraThrottle()
+    @State private var showSaveRouteAlert: Bool = false
+    @State private var saveRouteNameInput: String = ""
     @FocusState private var focusedField: SearchField?
 
     private var listMaxHeight: CGFloat {
@@ -342,6 +344,19 @@ struct MainMapView: View {
                     locationManager.setSimulationRoute(routeCoords)
                 }
             }
+        }
+        .alert("Save Route", isPresented: $showSaveRouteAlert) {
+            TextField("Route Name", text: $saveRouteNameInput)
+            Button("Save") {
+                let name = saveRouteNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return }
+                Task {
+                    await viewModel.saveCurrentRoute(name: name)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Save this start and destination to your Routes tab for quick reuse.")
         }
     }
 
@@ -908,6 +923,24 @@ struct MainMapView: View {
                         query: viewModel.endPlaceSearchQuery
                     )
                 }
+
+                if viewModel.canSaveCurrentRoute && !showPlaygroundList && viewModel.startPlaceSuggestions.isEmpty && viewModel.endPlaceSuggestions.isEmpty {
+                    let isAlreadySaved = viewModel.matchingSavedRoute != nil
+                    Button(action: presentSaveRouteAlert) {
+                        HStack(spacing: 6) {
+                            Image(systemName: isAlreadySaved ? "bookmark.fill" : "bookmark")
+                            Text(isAlreadySaved ? "Saved Route" : "Save Route")
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.primaryMint)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Color.primaryMint.opacity(isAlreadySaved ? 0.16 : 0.08))
+                        .cornerRadius(8)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primaryMint.opacity(0.35), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .padding(16)
@@ -1227,7 +1260,13 @@ struct MainMapView: View {
     }
     
     private var routeTitle: String {
-        viewModel.selectedPresetName ?? viewModel.selectedDestinationName ?? viewModel.selectedPlayground?.name ?? "Custom Route"
+        viewModel.activeSavedRouteName ?? viewModel.selectedPresetName ?? viewModel.selectedDestinationName ?? viewModel.selectedPlayground?.name ?? "Custom Route"
+    }
+
+    private func presentSaveRouteAlert() {
+        focusedField = nil
+        saveRouteNameInput = viewModel.suggestedSavedRouteName()
+        showSaveRouteAlert = true
     }
 
     @ViewBuilder
@@ -1235,12 +1274,14 @@ struct MainMapView: View {
         if let route = viewModel.routeResponse {
             let miles = route.totalLengthMeters / 1609.34
             let minutes = Int(miles * 5)
+            let isSaved = viewModel.matchingSavedRoute != nil
             VStack(spacing: 16) {
-                HStack {
+                HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(routeTitle)
                             .font(.system(size: 16, weight: .bold))
                             .foregroundColor(.onSurface)
+                            .lineLimit(2)
                         
                         HStack(spacing: 12) {
                             Text("\(minutes) min")
@@ -1253,6 +1294,19 @@ struct MainMapView: View {
                         }
                     }
                     Spacer()
+
+                    if viewModel.canSaveCurrentRoute {
+                        Button(action: presentSaveRouteAlert) {
+                            Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(isSaved ? .primaryMint : .onSurface)
+                                .frame(width: 42, height: 42)
+                                .background(isSaved ? Color.primaryMint.opacity(0.16) : Color.white.opacity(0.08))
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(isSaved ? Color.primaryMint.opacity(0.45) : Color.onSurfaceVariant.opacity(0.2), lineWidth: 1))
+                        }
+                        .accessibilityLabel(isSaved ? "Route saved, tap to save a copy" : "Save route")
+                    }
                     
                     Button(action: startNavigation) {
                         HStack(spacing: 6) {

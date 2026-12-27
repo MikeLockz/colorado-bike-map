@@ -397,4 +397,65 @@ struct ColoradoBikeMapTests {
         #expect(inspectedRoute.floatingControlsBottomPadding == 0)
     }
 
+    @Test func savedRouteDecodesPayloadAndFormatsSubtitle() throws {
+        let payload = """
+        {
+          "id": "sr_123",
+          "name": "Creek Commute",
+          "start_lat": 40.015,
+          "start_lon": -105.270,
+          "end_lat": 40.030,
+          "end_lon": -105.234,
+          "start_point_name": "Home",
+          "end_point_name": "Valmont Bike Park",
+          "waypoints": [[40.021, -105.252]],
+          "region": "boulder",
+          "total_length_meters": 4828.02,
+          "notes": ""
+        }
+        """
+
+        let route = try JSONDecoder().decode(SavedRoute.self, from: Data(payload.utf8))
+        #expect(route.id == "sr_123")
+        #expect(route.name == "Creek Commute")
+        #expect(route.waypointCoordinates.count == 1)
+        #expect(route.formattedSubtitle == "Home → Valmont Bike Park · 3.0 mi")
+    }
+
+    @MainActor @Test func mapViewModelSavesRenamesAndDeletesRouteLocally() async throws {
+        let config = ModelConfiguration(isStoredInMemoryOnly: true)
+        let container = try ModelContainer(
+            for: LocalRoute.self, LocalNavigationTick.self, LocalRouteTuningProfile.self, LocalSavedRoute.self,
+            configurations: config
+        )
+        let viewModel = MapViewModel()
+        viewModel.pocketbaseToken = nil
+        viewModel.currentUserId = nil
+        viewModel.modelContext = ModelContext(container)
+
+        #expect(viewModel.canSaveCurrentRoute == false)
+
+        viewModel.startLocation = CLLocationCoordinate2D(latitude: 40.015, longitude: -105.270)
+        viewModel.selectedStartName = "Pearl St"
+        viewModel.endLocation = CLLocationCoordinate2D(latitude: 40.030, longitude: -105.234)
+        viewModel.selectedDestinationName = "Valmont Bike Park"
+
+        #expect(viewModel.canSaveCurrentRoute == true)
+        #expect(viewModel.suggestedSavedRouteName() == "Pearl St to Valmont Bike Park")
+
+        await viewModel.saveCurrentRoute(name: "Morning Ride")
+        #expect(viewModel.savedRoutes.count == 1)
+        #expect(viewModel.savedRoutes.first?.name == "Morning Ride")
+        #expect(viewModel.matchingSavedRoute?.name == "Morning Ride")
+
+        let saved = try #require(viewModel.savedRoutes.first)
+        await viewModel.renameSavedRoute(saved, newName: "Evening Ride")
+        #expect(viewModel.savedRoutes.first?.name == "Evening Ride")
+
+        let renamed = try #require(viewModel.savedRoutes.first)
+        await viewModel.deleteSavedRoute(renamed)
+        #expect(viewModel.savedRoutes.isEmpty)
+        #expect(viewModel.matchingSavedRoute == nil)
+    }
+
 }

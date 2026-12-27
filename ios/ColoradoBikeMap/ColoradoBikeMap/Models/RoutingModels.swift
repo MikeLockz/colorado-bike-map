@@ -986,3 +986,152 @@ struct NearestPlaceResponse: Codable, Equatable, Hashable {
         case displayName = "display_name"
     }
 }
+
+// MARK: - Saved Routes Models
+
+struct SavedRoute: Codable, Identifiable, Hashable {
+    let id: String
+    let localId: String?
+    let serverId: String?
+    let name: String
+    let startLat: Double
+    let startLon: Double
+    let endLat: Double
+    let endLon: Double
+    let startPointName: String
+    let endPointName: String
+    let waypoints: [[Double]]
+    let region: String
+    let totalLengthMeters: Double?
+    let notes: String
+    let userId: String?
+    let synced: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case localId = "local_id"
+        case serverId = "server_id"
+        case name
+        case startLat = "start_lat"
+        case startLon = "start_lon"
+        case endLat = "end_lat"
+        case endLon = "end_lon"
+        case startPointName = "start_point_name"
+        case endPointName = "end_point_name"
+        case waypoints
+        case region
+        case totalLengthMeters = "total_length_meters"
+        case notes
+        case userId = "user"
+        case synced
+    }
+
+    init(
+        id: String,
+        localId: String? = nil,
+        serverId: String? = nil,
+        name: String,
+        startLat: Double,
+        startLon: Double,
+        endLat: Double,
+        endLon: Double,
+        startPointName: String = "",
+        endPointName: String = "",
+        waypoints: [[Double]] = [],
+        region: String = "",
+        totalLengthMeters: Double? = nil,
+        notes: String = "",
+        userId: String? = nil,
+        synced: Bool = true
+    ) {
+        self.id = id
+        self.localId = localId
+        self.serverId = serverId
+        self.name = name
+        self.startLat = startLat
+        self.startLon = startLon
+        self.endLat = endLat
+        self.endLon = endLon
+        self.startPointName = startPointName
+        self.endPointName = endPointName
+        self.waypoints = waypoints
+        self.region = region
+        self.totalLengthMeters = totalLengthMeters
+        self.notes = notes
+        self.userId = userId
+        self.synced = synced
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        localId = try container.decodeIfPresent(String.self, forKey: .localId)
+        serverId = try container.decodeIfPresent(String.self, forKey: .serverId) ?? id
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Saved Route"
+        startLat = try container.decode(Double.self, forKey: .startLat)
+        startLon = try container.decode(Double.self, forKey: .startLon)
+        endLat = try container.decode(Double.self, forKey: .endLat)
+        endLon = try container.decode(Double.self, forKey: .endLon)
+        startPointName = try container.decodeIfPresent(String.self, forKey: .startPointName) ?? ""
+        endPointName = try container.decodeIfPresent(String.self, forKey: .endPointName) ?? ""
+        waypoints = try container.decodeIfPresent([[Double]].self, forKey: .waypoints) ?? []
+        region = try container.decodeIfPresent(String.self, forKey: .region) ?? ""
+        totalLengthMeters = try container.decodeIfPresent(Double.self, forKey: .totalLengthMeters)
+        notes = try container.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        userId = try container.decodeIfPresent(String.self, forKey: .userId)
+        synced = try container.decodeIfPresent(Bool.self, forKey: .synced) ?? true
+    }
+
+    var startCoordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: startLat, longitude: startLon)
+    }
+
+    var endCoordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: endLat, longitude: endLon)
+    }
+
+    var waypointCoordinates: [CLLocationCoordinate2D] {
+        waypoints.compactMap { wp in
+            guard wp.count >= 2 else { return nil }
+            return CLLocationCoordinate2D(latitude: wp[0], longitude: wp[1])
+        }
+    }
+
+    var formattedSubtitle: String {
+        let startLabel = startPointName.isEmpty ? String(format: "%.4f, %.4f", startLat, startLon) : startPointName
+        let endLabel = endPointName.isEmpty ? String(format: "%.4f, %.4f", endLat, endLon) : endPointName
+        let endpoints = "\(startLabel) → \(endLabel)"
+        if let meters = totalLengthMeters, meters > 0 {
+            return String(format: "%@ · %.1f mi", endpoints, meters / 1609.34)
+        }
+        return endpoints
+    }
+}
+
+struct SavedRouteUpsertPayload: Codable {
+    let name: String
+    let startLat: Double
+    let startLon: Double
+    let endLat: Double
+    let endLon: Double
+    let startPointName: String
+    let endPointName: String
+    let waypoints: [[Double]]
+    let region: String
+    let totalLengthMeters: Double?
+    let notes: String
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case startLat = "start_lat"
+        case startLon = "start_lon"
+        case endLat = "end_lat"
+        case endLon = "end_lon"
+        case startPointName = "start_point_name"
+        case endPointName = "end_point_name"
+        case waypoints
+        case region
+        case totalLengthMeters = "total_length_meters"
+        case notes
+    }
+}

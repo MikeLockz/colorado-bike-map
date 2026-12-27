@@ -11,6 +11,6 @@ struct ColoradoBikeMapApp: App {
         WindowGroup {
             MainTabView()
         }
-        .modelContainer(for: [LocalRoute.self, LocalNavigationTick.self, LocalRouteTuningProfile.self])
+        .modelContainer(for: [LocalRoute.self, LocalNavigationTick.self, LocalRouteTuningProfile.self, LocalSavedRoute.self])
     }
 }

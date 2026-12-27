@@ -311,10 +311,17 @@ let DEFAULT_WEIGHTS = {
 let SYSTEM_DEFAULT_WEIGHTS = {};
 const ROUTE_TUNING_PROFILES_KEY = "colorado_bike_map_route_tuning_profiles";
 const ACTIVE_ROUTE_TUNING_PROFILE_KEY = "colorado_bike_map_active_route_tuning_profile_id";
+const SAVED_ROUTES_KEY = "colorado_bike_map_saved_routes";
 let routeTuningProfiles = [];
 let activeRouteTuningProfileId = localStorage.getItem(ACTIVE_ROUTE_TUNING_PROFILE_KEY) || "";
 let weightsEditorProfileId = null;
 let weightsEditorRestoreState = null;
+let savedRoutes = [];
+let activeSavedRouteId = null;
+let activeOfficialRouteType = null;
+let calculateRouteRequestSeq = 0;
+let lastRouteLengthMeters = null;
+let editingSavedRouteId = null;
 
 
 // Initialize app when DOM loads
@@ -490,6 +497,7 @@ async function loadBackendConfig() {
         initSliders();
         initEventListeners();
         await loadRouteTuningProfiles();
+        await loadSavedRoutes();
         console.log("Successfully loaded backend dynamic configurations.");
         
     } catch (err) {
@@ -586,6 +594,7 @@ function fallbackLocalRendering() {
     initSliders();
     initEventListeners();
     loadRouteTuningProfiles();
+    loadSavedRoutes();
 }
 
 function escapeHtml(value) {
@@ -1129,6 +1138,7 @@ function syncMapPresentationForSection(sectionName) {
         const startNavBtn = document.getElementById("btn-start-nav");
         if (startNavBtn) startNavBtn.style.display = "";
         activePlanMapSource = "planner";
+        updateSaveRouteButtonState();
     }
 }
 
@@ -1188,6 +1198,10 @@ function hideAutocompleteSuggestions(target) {
 }
 
 function setNavBtnHiddenForSearch(hidden) {
+    const actionsRow = document.getElementById("route-info-actions");
+    if (actionsRow) {
+        actionsRow.classList.toggle("nav-btn-search-hidden", hidden);
+    }
     const navBtn = document.getElementById("btn-start-nav");
     if (!navBtn) return;
     navBtn.classList.toggle("nav-btn-search-hidden", hidden);
@@ -1363,10 +1377,12 @@ function setupMarkerEvents(target, marker) {
     });
     
     marker.on("dragend", () => {
+        activeSavedRouteId = null;
         if (target === "end") {
             setCurrentRouteTitle();
         }
         fetchNearestPlaceImmediately(target, getMarkerLatLng(marker));
+        updateSaveRouteButtonState();
         calculateRoute();
     });
 }
@@ -1425,6 +1441,9 @@ function setRoutePoint(target, latlngLike, options = {}) {
         updateRouteInputValue(target, labelForLocation(latlng));
         fetchNearestPlaceImmediately(target, latlng);
     }
+    activeSavedRouteId = null;
+    activeOfficialRouteType = null;
+    updateSaveRouteButtonState();
     if (startMarker && endMarker) {
         calculateRoute();
     }
@@ -1621,10 +1640,13 @@ function initEventListeners() {
             if (startInput) startInput.value = "";
             updateClearButton("start", false);
             hideAutocompleteSuggestions("start");
+            activeSavedRouteId = null;
+            lastRouteLengthMeters = null;
             if (!endMarker) {
                 clearPolylines();
                 document.getElementById("route-info").classList.add("hidden");
             }
+            updateSaveRouteButtonState();
         });
     }
 
@@ -1635,9 +1657,12 @@ function initEventListeners() {
             if (endInput) endInput.value = "";
             updateClearButton("end", false);
             hideAutocompleteSuggestions("end");
+            activeSavedRouteId = null;
+            lastRouteLengthMeters = null;
             setCurrentRouteTitle();
             clearPolylines();
             document.getElementById("route-info").classList.add("hidden");
+            updateSaveRouteButtonState();
         });
     }
 
@@ -1715,6 +1740,8 @@ function initEventListeners() {
             }
         });
     }
+
+    initSavedRouteControls();
 
     // Layer toggles
     const officialRoutesToggle = document.getElementById("toggle-official-routes");
@@ -2262,6 +2289,576 @@ async function syncPendingRouteTuningProfiles() {
     }
 }
 
+// --- Saved Routes (Local + PocketBase Sync) ---
+
+function isCloudSyncActiveForSavedRoutes() {
+    return isCloudSyncActiveForProfiles();
+}
+
+function getLocalSavedRoutes(includeDeleted = false) {
+    try {
+        const items = JSON.parse(localStorage.getItem(SAVED_ROUTES_KEY) || "[]");
+        return Array.isArray(items)
+            ? items.filter(item => includeDeleted || !item.deleted)
+            : [];
+    } catch (_) {
+        return [];
+    }
+}
+
+function saveLocalSavedRoutes(items) {
+    localStorage.setItem(SAVED_ROUTES_KEY, JSON.stringify(items));
+}
+
+function normalizeSavedRoute(route, fallbackUserId = null) {
+    const rawWaypoints = Array.isArray(route?.waypoints)
+        ? route.waypoints
+            .filter(wp => Array.isArray(wp) && wp.length >= 2 && Number.isFinite(Number(wp[0])) && Number.isFinite(Number(wp[1])))
+            .map(wp => [Number(wp[0]), Number(wp[1])])
+        : [];
+    const totalLengthMeters = Number.isFinite(Number(route?.total_length_meters)) && Number(route?.total_length_meters) > 0
+        ? Number(route.total_length_meters)
+        : null;
+    return {
+        local_id: route?.local_id || route?.id || `saved-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        server_id: route?.server_id || (route?.id && !String(route.id).startsWith("saved-") ? route.id : null),
+        name: String(route?.name || "Saved Route").trim() || "Saved Route",
+        start_lat: Number(route?.start_lat),
+        start_lon: Number(route?.start_lon),
+        end_lat: Number(route?.end_lat),
+        end_lon: Number(route?.end_lon),
+        start_point_name: String(route?.start_point_name || "").trim(),
+        end_point_name: String(route?.end_point_name || "").trim(),
+        waypoints: rawWaypoints,
+        region: String(route?.region || "").trim(),
+        total_length_meters: totalLengthMeters,
+        notes: String(route?.notes || "").trim(),
+        userId: route?.userId !== undefined ? route.userId : (route?.user || fallbackUserId),
+        synced: Boolean(route?.synced),
+        deleted: Boolean(route?.deleted),
+        updated_at: route?.updated_at || route?.updated || route?.created || new Date().toISOString()
+    };
+}
+
+function getVisibleSavedRoutes() {
+    const userId = getCurrentUserId();
+    return savedRoutes
+        .filter(item => !item.deleted)
+        .filter(item => userId ? (item.userId === userId || item.userId === null) : item.userId === null)
+        .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+}
+
+function findMatchingSavedRoute(startLatLng, endLatLng) {
+    if (!startLatLng || !endLatLng) return null;
+    const visible = getVisibleSavedRoutes();
+    if (activeSavedRouteId) {
+        const direct = visible.find(item => item.local_id === activeSavedRouteId || item.server_id === activeSavedRouteId);
+        if (direct) {
+            const startDist = getLatLngDistance(startLatLng.lat, startLatLng.lng, direct.start_lat, direct.start_lon);
+            const endDist = getLatLngDistance(endLatLng.lat, endLatLng.lng, direct.end_lat, direct.end_lon);
+            if (startDist <= 35 && endDist <= 35) return direct;
+        }
+    }
+    return visible.find(item => {
+        const startDist = getLatLngDistance(startLatLng.lat, startLatLng.lng, item.start_lat, item.start_lon);
+        const endDist = getLatLngDistance(endLatLng.lat, endLatLng.lng, item.end_lat, item.end_lon);
+        return startDist <= 35 && endDist <= 35;
+    }) || null;
+}
+
+function suggestSavedRouteName() {
+    const startInput = (document.getElementById("route-start-input")?.value || "").trim();
+    const endInput = (document.getElementById("route-end-input")?.value || "").trim();
+    if (currentRouteTitle && currentRouteTitle !== "Custom Route") {
+        return currentRouteTitle;
+    }
+    const cleanStart = startInput && !parseCoordinateInput(startInput) ? startInput : "";
+    const cleanEnd = endInput && !parseCoordinateInput(endInput) ? endInput : "";
+    if (cleanStart && cleanEnd) {
+        return `${cleanStart} to ${cleanEnd}`.slice(0, 160);
+    }
+    if (cleanEnd) return cleanEnd.slice(0, 160);
+    if (cleanStart) return `From ${cleanStart}`.slice(0, 160);
+    return "Saved Route";
+}
+
+function updateSaveRouteButtonState() {
+    const hasEndpoints = Boolean(startMarker && endMarker);
+    const isHistoryMode = activePlanMapSource === "history";
+    const isOfficialLocked = activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360";
+    const routeInfoEl = document.getElementById("route-info");
+    const routeInfoVisible = Boolean(routeInfoEl && !routeInfoEl.classList.contains("hidden"));
+
+    const saveBtn = document.getElementById("btn-save-route");
+    const saveLabel = document.getElementById("btn-save-route-label");
+    const planBar = document.getElementById("plan-save-route-bar");
+
+    if (planBar) {
+        const showPlanBar = hasEndpoints && !isHistoryMode && !isOfficialLocked && !routeInfoVisible;
+        planBar.classList.toggle("hidden", !showPlanBar);
+    }
+
+    if (!saveBtn) return;
+    if (!hasEndpoints || isHistoryMode || isOfficialLocked) {
+        saveBtn.style.display = "none";
+        return;
+    }
+    saveBtn.style.display = "";
+
+    const startLatLng = getMarkerLatLng(startMarker);
+    const endLatLng = getMarkerLatLng(endMarker);
+    const matched = findMatchingSavedRoute(startLatLng, endLatLng);
+    const iconEl = saveBtn.querySelector("i");
+
+    if (matched) {
+        saveBtn.classList.add("is-saved");
+        if (iconEl) iconEl.className = "fa-solid fa-bookmark";
+        if (saveLabel) saveLabel.textContent = "Saved";
+        saveBtn.title = `Saved as "${matched.name}" (click to save a copy)`;
+    } else {
+        saveBtn.classList.remove("is-saved");
+        if (iconEl) iconEl.className = "fa-regular fa-bookmark";
+        if (saveLabel) saveLabel.textContent = "Save";
+        saveBtn.title = "Save this route for quick reuse";
+    }
+}
+
+function formatSavedRouteEndpoints(startName, endName, lengthMeters) {
+    const left = startName || "Start";
+    const right = endName || "Destination";
+    const base = `${left} → ${right}`;
+    if (typeof lengthMeters === "number" && Number.isFinite(lengthMeters) && lengthMeters > 0) {
+        return `${base} · ${(lengthMeters / 1609.34).toFixed(1)} mi`;
+    }
+    return base;
+}
+
+function openSaveRouteModal(existingRoute = null) {
+    const modal = document.getElementById("save-route-modal");
+    const titleEl = document.getElementById("save-route-modal-title");
+    const endpointsEl = document.getElementById("save-route-modal-endpoints");
+    const nameInput = document.getElementById("save-route-name-input");
+    const submitBtn = document.getElementById("btn-confirm-save-route");
+    if (!modal || !nameInput) return;
+
+    if (existingRoute) {
+        editingSavedRouteId = existingRoute.local_id;
+        if (titleEl) titleEl.textContent = "Rename Saved Route";
+        if (endpointsEl) {
+            endpointsEl.textContent = formatSavedRouteEndpoints(
+                existingRoute.start_point_name,
+                existingRoute.end_point_name,
+                existingRoute.total_length_meters
+            );
+        }
+        nameInput.value = existingRoute.name || "";
+        if (submitBtn) submitBtn.innerHTML = '<i class="fa-solid fa-check"></i> Update Name';
+    } else {
+        if (!startMarker || !endMarker) {
+            showToast("Set both a start and destination first.");
+            return;
+        }
+        editingSavedRouteId = null;
+        const startLabel = (document.getElementById("route-start-input")?.value || "").trim() || formatCoordinateInput(getMarkerLatLng(startMarker));
+        const endLabel = (document.getElementById("route-end-input")?.value || "").trim() || formatCoordinateInput(getMarkerLatLng(endMarker));
+        if (titleEl) titleEl.textContent = "Save Route";
+        if (endpointsEl) {
+            endpointsEl.textContent = formatSavedRouteEndpoints(startLabel, endLabel, lastRouteLengthMeters);
+        }
+        nameInput.value = suggestSavedRouteName();
+        if (submitBtn) submitBtn.innerHTML = '<i class="fa-solid fa-bookmark"></i> Save Route';
+    }
+
+    modal.classList.remove("hidden");
+    setTimeout(() => {
+        nameInput.focus();
+        nameInput.select();
+    }, 30);
+}
+
+function closeSaveRouteModal() {
+    const modal = document.getElementById("save-route-modal");
+    if (modal) modal.classList.add("hidden");
+    editingSavedRouteId = null;
+}
+
+function initSavedRouteControls() {
+    const saveBtn = document.getElementById("btn-save-route");
+    const planSaveBtn = document.getElementById("btn-plan-save-route");
+    const cancelBtn = document.getElementById("btn-cancel-save-route");
+    const modal = document.getElementById("save-route-modal");
+    const form = document.getElementById("save-route-form");
+
+    if (saveBtn) {
+        saveBtn.addEventListener("click", () => openSaveRouteModal(null));
+    }
+    if (planSaveBtn) {
+        planSaveBtn.addEventListener("click", () => openSaveRouteModal(null));
+    }
+    if (cancelBtn) {
+        cancelBtn.addEventListener("click", closeSaveRouteModal);
+    }
+    if (modal) {
+        modal.addEventListener("click", (event) => {
+            if (event.target === modal) closeSaveRouteModal();
+        });
+    }
+    if (form) {
+        form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const nameInput = document.getElementById("save-route-name-input");
+            const name = (nameInput?.value || "").trim();
+            if (!name) return;
+            if (editingSavedRouteId) {
+                await renameSavedRoute(editingSavedRouteId, name);
+            } else {
+                await saveCurrentRoute(name);
+            }
+            closeSaveRouteModal();
+        });
+    }
+    document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+            const modalEl = document.getElementById("save-route-modal");
+            if (modalEl && !modalEl.classList.contains("hidden")) {
+                closeSaveRouteModal();
+            }
+        }
+    });
+}
+
+async function loadSavedRoutes() {
+    const userId = getCurrentUserId();
+    const localItems = getLocalSavedRoutes(true).map(item => normalizeSavedRoute(item, item.userId ?? userId));
+    let merged = localItems;
+
+    if (isCloudSyncActiveForSavedRoutes()) {
+        await syncPendingSavedRoutes();
+        const freshLocal = getLocalSavedRoutes(true).map(item => normalizeSavedRoute(item, item.userId ?? userId));
+        merged = freshLocal;
+        const authData = getAuthSession();
+        try {
+            const resp = await fetch(`${API_BASE}/api/saved-routes`, {
+                headers: { "Authorization": `Bearer ${authData.token}` }
+            });
+            if (resp.ok) {
+                const serverItems = await resp.json();
+                const byKey = new Map(freshLocal.map(item => [item.server_id || item.local_id, item]));
+                const serverIds = new Set();
+                (Array.isArray(serverItems) ? serverItems : []).forEach(serverItem => {
+                    serverIds.add(serverItem.id);
+                    const localMatch = byKey.get(serverItem.id);
+                    if (localMatch && (localMatch.deleted || !localMatch.synced)) return;
+                    const normalized = normalizeSavedRoute({
+                        ...serverItem,
+                        local_id: localMatch?.local_id || serverItem.id,
+                        server_id: serverItem.id,
+                        userId,
+                        synced: true,
+                        deleted: false
+                    }, userId);
+                    byKey.set(serverItem.id, normalized);
+                });
+                // Drop already-synced server records that were deleted on another device
+                for (const [key, item] of Array.from(byKey.entries())) {
+                    if (item.synced && item.server_id && item.userId === userId && !serverIds.has(item.server_id)) {
+                        byKey.delete(key);
+                    }
+                }
+                merged = Array.from(byKey.values());
+                saveLocalSavedRoutes(merged);
+            }
+        } catch (err) {
+            console.error("[SavedRoutes] Failed to load saved routes from server:", err);
+        }
+    }
+
+    savedRoutes = merged;
+    renderSavedRoutes();
+    updateSaveRouteButtonState();
+}
+
+async function persistSavedRoute(route) {
+    const items = getLocalSavedRoutes(true);
+    const idx = items.findIndex(item => (item.local_id || item.id) === route.local_id);
+    if (idx >= 0) items[idx] = route;
+    else items.unshift(route);
+    saveLocalSavedRoutes(items);
+    savedRoutes = items;
+
+    if (isCloudSyncActiveForSavedRoutes()) {
+        await syncPendingSavedRoutes();
+    }
+    renderSavedRoutes();
+    updateSaveRouteButtonState();
+}
+
+async function saveCurrentRoute(name) {
+    if (!startMarker || !endMarker) return;
+    const startLatLng = getMarkerLatLng(startMarker);
+    const endLatLng = getMarkerLatLng(endMarker);
+    const startPointName = (document.getElementById("route-start-input")?.value || "").trim() || formatCoordinateInput(startLatLng);
+    const endPointName = (document.getElementById("route-end-input")?.value || "").trim() || formatCoordinateInput(endLatLng);
+    const userId = getCurrentUserId();
+
+    const route = normalizeSavedRoute({
+        local_id: `saved-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        name: name.trim(),
+        start_lat: startLatLng.lat,
+        start_lon: startLatLng.lng,
+        end_lat: endLatLng.lat,
+        end_lon: endLatLng.lng,
+        start_point_name: startPointName,
+        end_point_name: endPointName,
+        waypoints: Array.isArray(currentWaypoints) ? currentWaypoints.map(wp => [Number(wp[0]), Number(wp[1])]) : [],
+        region: activeRegionId || "",
+        total_length_meters: lastRouteLengthMeters,
+        notes: "",
+        userId,
+        synced: false,
+        deleted: false,
+        updated_at: new Date().toISOString()
+    }, userId);
+
+    activeSavedRouteId = route.local_id;
+    setCurrentRouteTitle(route.name);
+    await persistSavedRoute(route);
+    const persisted = savedRoutes.find(item => item.local_id === route.local_id);
+    if (persisted?.synced) {
+        showToast(`Saved "${route.name}" and synced.`);
+    } else if (isCloudSyncActiveForSavedRoutes()) {
+        showToast(`Saved "${route.name}" locally (will sync when online).`);
+    } else {
+        showToast(`Saved "${route.name}".`);
+    }
+}
+
+async function renameSavedRoute(localId, newName) {
+    const trimmed = String(newName || "").trim();
+    if (!trimmed) return;
+    const items = getLocalSavedRoutes(true);
+    const idx = items.findIndex(item => (item.local_id || item.id) === localId);
+    if (idx < 0) return;
+
+    items[idx] = {
+        ...items[idx],
+        name: trimmed,
+        synced: false,
+        updated_at: new Date().toISOString()
+    };
+    saveLocalSavedRoutes(items);
+    savedRoutes = items;
+
+    if (activeSavedRouteId === localId) {
+        setCurrentRouteTitle(trimmed);
+    }
+
+    if (isCloudSyncActiveForSavedRoutes()) {
+        await syncPendingSavedRoutes();
+    }
+    renderSavedRoutes();
+    updateSaveRouteButtonState();
+    showToast(`Renamed route to "${trimmed}".`);
+}
+
+async function deleteSavedRoute(localId) {
+    const route = savedRoutes.find(item => item.local_id === localId && !item.deleted);
+    if (!route) return;
+    if (!confirm(`Delete saved route "${route.name}"?`)) return;
+
+    const items = getLocalSavedRoutes(true);
+    const idx = items.findIndex(item => (item.local_id || item.id) === localId);
+    let remoteDeleted = false;
+
+    if (isCloudSyncActiveForSavedRoutes() && route.server_id) {
+        try {
+            const resp = await fetch(`${API_BASE}/api/saved-routes/${route.server_id}`, {
+                method: "DELETE",
+                headers: { "Authorization": `Bearer ${getAuthSession().token}` }
+            });
+            remoteDeleted = resp.ok || resp.status === 404;
+        } catch (err) {
+            console.error("[SavedRoutes] Failed to delete route from server:", err);
+        }
+    }
+
+    if (idx >= 0) {
+        if (route.server_id && !remoteDeleted) {
+            items[idx] = { ...route, deleted: true, synced: false, operation: "delete" };
+        } else {
+            items.splice(idx, 1);
+        }
+    }
+    saveLocalSavedRoutes(items);
+    savedRoutes = items;
+
+    if (activeSavedRouteId === localId) {
+        activeSavedRouteId = null;
+    }
+    renderSavedRoutes();
+    updateSaveRouteButtonState();
+    showToast(`Deleted "${route.name}".`);
+}
+
+async function syncPendingSavedRoutes() {
+    if (!isCloudSyncActiveForSavedRoutes()) return;
+    const authData = getAuthSession();
+    const userId = authData.record.id;
+    const items = getLocalSavedRoutes(true).map(item => normalizeSavedRoute(item, item.userId ?? userId));
+    const pending = items
+        .filter(item => item.userId === userId || item.userId === null)
+        .filter(item => !item.synced || item.deleted);
+    if (pending.length === 0) return;
+
+    const payload = {
+        routes: pending.map(item => ({
+            local_id: item.local_id,
+            server_id: item.server_id,
+            name: item.name,
+            start_lat: item.start_lat,
+            start_lon: item.start_lon,
+            end_lat: item.end_lat,
+            end_lon: item.end_lon,
+            start_point_name: item.start_point_name,
+            end_point_name: item.end_point_name,
+            waypoints: item.waypoints || [],
+            region: item.region || "",
+            total_length_meters: item.total_length_meters,
+            notes: item.notes || "",
+            operation: item.deleted ? "delete" : "upsert"
+        }))
+    };
+
+    try {
+        const resp = await fetch(`${API_BASE}/api/saved-routes/sync`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Authorization": `Bearer ${authData.token}`
+            },
+            body: JSON.stringify(payload)
+        });
+        if (!resp.ok) {
+            console.error("[SavedRoutes] Sync failed with status:", resp.status);
+            return;
+        }
+        const data = await resp.json();
+        const syncedMap = {};
+        (data.synced_routes || []).forEach(item => {
+            syncedMap[item.local_id] = item.server_id;
+        });
+        const deletedIds = new Set((data.deleted_routes || []).map(item => item.local_id));
+        const updatedItems = items
+            .filter(item => !deletedIds.has(item.local_id))
+            .map(item => {
+                if (syncedMap[item.local_id]) {
+                    return {
+                        ...item,
+                        server_id: syncedMap[item.local_id],
+                        userId,
+                        synced: true,
+                        deleted: false
+                    };
+                }
+                return item;
+            });
+        saveLocalSavedRoutes(updatedItems);
+        savedRoutes = updatedItems;
+    } catch (err) {
+        console.error("[SavedRoutes] Sync error:", err);
+    }
+}
+
+async function applySavedRoute(route) {
+    if (!route) return;
+    if (!unifiedRoutingEnabled && route.region && regionsConfig[route.region] && activeRegionId !== route.region) {
+        switchRegion(route.region, { manual: true });
+    }
+    activeSavedRouteId = route.local_id;
+    activeOfficialRouteType = null;
+    document.querySelectorAll(".preset-item.active").forEach(el => el.classList.remove("active"));
+    switchAppSection("plan");
+
+    await loadPresetRoute(
+        [route.start_lat, route.start_lon],
+        [route.end_lat, route.end_lon],
+        route.waypoints || [],
+        null,
+        route.name,
+        {
+            startLabel: route.start_point_name || "",
+            endLabel: route.end_point_name || ""
+        }
+    );
+
+    activeSavedRouteId = route.local_id;
+    renderSavedRoutes();
+    updateSaveRouteButtonState();
+}
+
+function renderSavedRoutes() {
+    const container = document.getElementById("saved-routes-list");
+    if (!container) return;
+
+    const visible = getVisibleSavedRoutes();
+    container.innerHTML = "";
+
+    if (visible.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "saved-routes-empty";
+        empty.textContent = "No saved routes yet. Set a start and destination in Plan, then tap Save.";
+        container.appendChild(empty);
+        return;
+    }
+
+    visible.forEach(route => {
+        const card = document.createElement("div");
+        card.className = "saved-route-item";
+        if (activeSavedRouteId && (route.local_id === activeSavedRouteId || route.server_id === activeSavedRouteId)) {
+            card.classList.add("active");
+        }
+
+        const mainBtn = document.createElement("button");
+        mainBtn.type = "button";
+        mainBtn.className = "saved-route-main";
+        const metaText = formatSavedRouteEndpoints(route.start_point_name, route.end_point_name, route.total_length_meters);
+        mainBtn.innerHTML = `
+            <span class="saved-route-title"><i class="fa-solid fa-bookmark"></i> ${escapeHtml(route.name)}</span>
+            <span class="saved-route-meta">${escapeHtml(metaText)}</span>
+        `;
+        mainBtn.addEventListener("click", () => applySavedRoute(route));
+
+        const actions = document.createElement("div");
+        actions.className = "saved-route-actions";
+
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "saved-route-action-btn";
+        editBtn.title = "Rename saved route";
+        editBtn.setAttribute("aria-label", `Rename ${route.name}`);
+        editBtn.innerHTML = '<i class="fa-solid fa-pen"></i>';
+        editBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            openSaveRouteModal(route);
+        });
+
+        const deleteBtn = document.createElement("button");
+        deleteBtn.type = "button";
+        deleteBtn.className = "saved-route-action-btn danger";
+        deleteBtn.title = "Delete saved route";
+        deleteBtn.setAttribute("aria-label", `Delete ${route.name}`);
+        deleteBtn.innerHTML = '<i class="fa-solid fa-trash-can"></i>';
+        deleteBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            deleteSavedRoute(route.local_id);
+        });
+
+        actions.append(editBtn, deleteBtn);
+        card.append(mainBtn, actions);
+        container.appendChild(card);
+    });
+}
+
 // Clear drawn routes and markers
 function clearRoute() {
     if (startMarker) {
@@ -2308,6 +2905,10 @@ function clearRoute() {
     if (startNavBtn) {
         startNavBtn.style.display = "";
     }
+    activeSavedRouteId = null;
+    activeOfficialRouteType = null;
+    lastRouteLengthMeters = null;
+    updateSaveRouteButtonState();
     document.querySelectorAll(".history-item").forEach(x => x.classList.remove("active"));
 }
 
@@ -2338,6 +2939,7 @@ function debouncedCalculateRoute() {
 // Call backend API to compute route and render path on map
 async function calculateRoute() {
     if (!startMarker || !endMarker) return;
+    const requestSeq = ++calculateRouteRequestSeq;
 
     const startLatLng = getMarkerLatLng(startMarker);
     const endLatLng = getMarkerLatLng(endMarker);
@@ -2366,6 +2968,7 @@ async function calculateRoute() {
         });
 
         const data = await response.json();
+        if (requestSeq !== calculateRouteRequestSeq) return;
 
         if (data.error) {
             const message = typeof data.error === "string" ? data.error : data.error.message;
@@ -2396,6 +2999,7 @@ async function calculateRoute() {
 
         // Store segments for navigation module
         window.lastRouteSegments = data.segments;
+        lastRouteLengthMeters = Number(data.total_length_meters) || null;
 
         // Update Route Info Panel
         const distanceMiles = (data.total_length_meters / 1609.34).toFixed(2);
@@ -2406,6 +3010,7 @@ async function calculateRoute() {
         setCurrentRouteTitle(currentRouteTitle);
         renderElevationProfile(data.elevation_summary, data.elevation_profile, data.segments);
         document.getElementById("route-info").classList.remove("hidden");
+        updateSaveRouteButtonState();
 
         // Render turn-by-turn directions dynamically
         renderTurnByTurn(null, data.segments);
@@ -2536,8 +3141,12 @@ function drawRoute(segments) {
 }
 
 // Load a preset route by coordinates
-async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType = null, routeTitle = null) {
+async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType = null, routeTitle = null, labels = {}) {
     activePlanMapSource = "planner";
+    activeOfficialRouteType = (routeType === "b180" || routeType === "b360") ? routeType : null;
+    if (!labels.startLabel && !labels.endLabel) {
+        activeSavedRouteId = null;
+    }
     setCurrentRouteTitle(routeTitle);
 
     // Clear existing route markers and waypoints
@@ -2545,6 +3154,9 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
     if (endMarker) { removeMapMarker(endMarker); endMarker = null; }
     clearPolylines();
     clearWaypoints();
+    lastRouteLengthMeters = null;
+    const routeInfoEl = document.getElementById("route-info");
+    if (routeInfoEl) routeInfoEl.classList.add("hidden");
 
     // Check if this is an official exact route
     if (routeType === "b180" || routeType === "b360") {
@@ -2597,11 +3209,13 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
                 }
             });
             document.getElementById("route-info").classList.remove("hidden");
+            lastRouteLengthMeters = distanceMiles * 1609.34;
             const startNavBtn = document.getElementById("btn-start-nav");
             if (startNavBtn) {
                 startNavBtn.style.display = "";
                 startNavBtn.disabled = false;
             }
+            updateSaveRouteButtonState();
             
         } catch (err) {
             console.error("Failed to load official route GeoJSON:", err);
@@ -2624,7 +3238,11 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
         popupHtml: "<strong>Start Point</strong><br>Drag to move"
     });
     setupMarkerEvents("start", startMarker);
-    fetchNearestPlaceImmediately("start", startLatLng);
+    if (labels.startLabel) {
+        updateRouteInputValue("start", labels.startLabel);
+    } else {
+        fetchNearestPlaceImmediately("start", startLatLng);
+    }
 
     // Set Destination
     endMarker = createPinMarker(endLatLng, {
@@ -2633,7 +3251,11 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
         popupHtml: "<strong>Destination</strong><br>Drag to move"
     });
     setupMarkerEvents("end", endMarker);
-    fetchNearestPlaceImmediately("end", endLatLng);
+    if (labels.endLabel) {
+        updateRouteInputValue("end", labels.endLabel);
+    } else {
+        fetchNearestPlaceImmediately("end", endLatLng);
+    }
 
     // Draw waypoints as small, semi-transparent amber circles via MapLibre circle layer
     const wpFeatures = waypoints.map((wp, index) => ({
@@ -2650,6 +3272,7 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
 
     // Render official turn-by-turn directions if applicable
     renderTurnByTurn(routeType);
+    updateSaveRouteButtonState();
 
     // Trigger path calculation
     calculateRoute();
@@ -3012,6 +3635,9 @@ function switchRegion(regionId, { manual = false } = {}) {
         clearPolylines();
         const routeInfo = document.getElementById("route-info");
         if (routeInfo) routeInfo.classList.add("hidden");
+        activeSavedRouteId = null;
+        lastRouteLengthMeters = null;
+        updateSaveRouteButtonState();
     }
 
     if (!unifiedRoutingEnabled || !unifiedResourcesLoaded) {
@@ -4156,6 +4782,7 @@ async function initAuth() {
                 // Auto sync pending local/guest routes on load
                 setTimeout(() => syncPendingRoutes(), 500);
                 setTimeout(() => loadRouteTuningProfiles(), 500);
+                setTimeout(() => loadSavedRoutes(), 500);
             }
         } catch (e) {
             console.error("Failed to parse stored auth session:", e);
@@ -4299,9 +4926,11 @@ function updateAuthUI() {
                 if (this.checked) {
                     syncPendingRoutes();
                     syncPendingRouteTuningProfiles().then(loadRouteTuningProfiles);
+                    syncPendingSavedRoutes().then(loadSavedRoutes);
                 } else {
                     loadHistory();
                     loadRouteTuningProfiles();
+                    loadSavedRoutes();
                 }
             };
         }
@@ -4592,6 +5221,10 @@ function initAuthEventListeners() {
             const localProfiles = getLocalRouteTuningProfiles(true).filter(profile => profile.userId === null && !profile.synced);
             saveLocalRouteTuningProfiles(localProfiles);
             routeTuningProfiles = localProfiles;
+            const localSaved = getLocalSavedRoutes(true).filter(route => route.userId === null && !route.synced);
+            saveLocalSavedRoutes(localSaved);
+            savedRoutes = localSaved;
+            activeSavedRouteId = null;
             activeRouteTuningProfileId = "";
             localStorage.setItem(ACTIVE_ROUTE_TUNING_PROFILE_KEY, "");
             localStorage.removeItem("cloud_sync_enabled"); // Reset toggle settings
@@ -4615,6 +5248,7 @@ function initAuthEventListeners() {
             
             updateAuthUI();
             loadRouteTuningProfiles();
+            loadSavedRoutes();
             showToast("Logged out successfully.");
         });
     }
@@ -4656,6 +5290,8 @@ async function completeLogin(data) {
     await syncPendingRoutes();
     await syncPendingRouteTuningProfiles();
     await loadRouteTuningProfiles();
+    await syncPendingSavedRoutes();
+    await loadSavedRoutes();
     await loadHomeLocation();
     await loadMapLayerSettings();
 }
@@ -6146,6 +6782,7 @@ async function loadHistoryRouteOnMap(routeId) {
         clearElevationProfile();
         
         document.getElementById("route-info").classList.remove("hidden");
+        updateSaveRouteButtonState();
         
     } catch (err) {
         console.error("Error drawing history route:", err);
