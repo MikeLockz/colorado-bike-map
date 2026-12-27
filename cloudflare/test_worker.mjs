@@ -326,14 +326,15 @@ test("shared route URLs inject Open Graph and iMessage image preview meta tags",
   assert.ok(tokenHtml.includes("Creek &quot;Morning&quot; Ride · 4.2 mi — Colorado Bike Map"));
   assert.ok(tokenHtml.includes("Home → Valmont Bike Park · 4.2 mi · ↑ 145 ft"));
 
-  // Stateless fallback link
+  // Stateless fallback link (including $& in route name to verify safe replacement)
   const statelessResp = await worker.fetch(
-    new Request("https://bike.lockdev.com/?start=40.015,-105.270&end=40.030,-105.234&name=Quick+Ride&sn=Pearl+St&en=Valmont"),
+    new Request("https://bike.lockdev.com/?start=40.015,-105.270&end=40.030,-105.234&name=Quick+%24%26+Ride&sn=Pearl+St&en=Valmont"),
     env,
   );
   assert.equal(statelessResp.status, 200);
   assert.equal(statelessResp.headers.get("X-Bike-Edge"), "cloudflare-shared-og");
   const statelessHtml = await statelessResp.text();
   assert.ok(statelessHtml.includes("https://bike.lockdev.com/api/route-preview.png?start=40.015%2C-105.270&amp;end=40.030%2C-105.234"));
-  assert.ok(statelessHtml.includes("Quick Ride — Colorado Bike Map"));
+  assert.ok(statelessHtml.includes("<title>Quick $&amp; Ride — Colorado Bike Map</title>"));
+  assert.ok(!statelessHtml.includes("<title>Quick <title>"));
 });

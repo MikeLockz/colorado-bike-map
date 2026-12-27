@@ -485,8 +485,8 @@ struct MainMapView: View {
             startNearName: viewModel.selectedStartName,
             endNearName: viewModel.selectedDestinationName,
             destinationName: navigationDestinationName,
-            weights: viewModel.weights,
-            offsets: viewModel.routeOffsets.isEmpty ? nil : viewModel.routeOffsets
+            weights: viewModel.effectiveRoutingWeights,
+            offsets: viewModel.effectiveRoutingOffsets.isEmpty ? nil : viewModel.effectiveRoutingOffsets
         )
         isNavigationActive = navigationManager.isActive
         cameraThrottle.reset()

@@ -383,12 +383,12 @@ function buildSharedRouteOgTags({ title, description, imageUrl, canonicalUrl }) 
 function injectOpenGraphTags(html, ogMeta) {
   const ogBlock = buildSharedRouteOgTags(ogMeta);
   const safeTitle = escapeHtmlAttr(ogMeta.title);
-  let updated = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`);
+  let updated = html.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeTitle}</title>`);
   if (OG_BLOCK_RE.test(updated)) {
-    return updated.replace(OG_BLOCK_RE, ogBlock);
+    return updated.replace(OG_BLOCK_RE, () => ogBlock);
   }
   if (updated.includes("</head>")) {
-    return updated.replace("</head>", `    ${ogBlock}\n</head>`);
+    return updated.replace("</head>", () => `    ${ogBlock}\n</head>`);
   }
   return `${ogBlock}\n${updated}`;
 }
@@ -451,6 +451,7 @@ async function resolveSharedRouteOgMeta(request, env, url) {
     const endLabel = String(url.searchParams.get("en") || "").trim().slice(0, 200);
     const wpParam = String(url.searchParams.get("wp") || "").trim();
     const regionParam = String(url.searchParams.get("region") || "").trim().slice(0, 64);
+    const weightsParam = String(url.searchParams.get("w") || "").trim().slice(0, 400);
 
     const previewParams = new URLSearchParams({ start: startParam, end: endParam });
     if (routeName) previewParams.set("name", routeName);
@@ -458,6 +459,7 @@ async function resolveSharedRouteOgMeta(request, env, url) {
     if (endLabel) previewParams.set("en", endLabel);
     if (wpParam) previewParams.set("wp", wpParam);
     if (regionParam) previewParams.set("region", regionParam);
+    if (weightsParam) previewParams.set("w", weightsParam);
 
     const displayName = routeName || (startLabel && endLabel ? `${startLabel} to ${endLabel}` : (endLabel || "Shared Bike Route"));
     const title = `${displayName} — Colorado Bike Map`;

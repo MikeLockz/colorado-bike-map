@@ -50,8 +50,8 @@ def _paeth_predictor(a, b, c):
     return c
 
 
-def decode_png_rgb(data):
-    """Decode a non-interlaced PNG into (width, height, rgb_bytes)."""
+def decode_png_rgb(data, max_width=2048, max_height=2048):
+    """Decode a non-interlaced PNG into (width, height, rgb_bytes) with strict bounds."""
     if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("Invalid PNG header")
 
@@ -70,6 +70,8 @@ def decode_png_rgb(data):
             width, height, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", chunk_data[:13])
             if interlace != 0:
                 raise ValueError("Interlaced PNG unsupported")
+            if width <= 0 or height <= 0 or width > max_width or height > max_height:
+                raise ValueError(f"PNG dimensions out of bounds: {width}x{height}")
         elif chunk_type == b"PLTE":
             palette = chunk_data
         elif chunk_type == b"IDAT":
@@ -89,10 +91,11 @@ def decode_png_rgb(data):
     stride = (width * bits_per_pixel + 7) // 8
     bpp = max(1, (bits_per_pixel + 7) // 8)
 
-    raw = zlib.decompress(b"".join(idat_chunks))
     expected = height * (1 + stride)
-    if len(raw) < expected:
-        raise ValueError("Truncated PNG scanlines")
+    decompressor = zlib.decompressobj()
+    raw = decompressor.decompress(b"".join(idat_chunks), expected + 1)
+    if len(raw) < expected or decompressor.unconsumed_tail:
+        raise ValueError("PNG scanline size mismatch or oversized stream")
 
     prev = bytearray(stride)
     out = bytearray(width * height * 3)
@@ -321,8 +324,11 @@ def _fetch_basemap_tile_rgb(zoom, tx, ty):
         with urllib.request.urlopen(req, timeout=2.5) as resp:
             if resp.status != 200:
                 return None
-            raw = resp.read()
-        w, h, rgb = decode_png_rgb(raw)
+            max_tile_bytes = 512 * 1024
+            raw = resp.read(max_tile_bytes + 1)
+            if len(raw) > max_tile_bytes:
+                return None
+        w, h, rgb = decode_png_rgb(raw, max_width=TILE_SIZE, max_height=TILE_SIZE)
         if w != TILE_SIZE or h != TILE_SIZE:
             return None
         return _apply_dark_map_grade(rgb)

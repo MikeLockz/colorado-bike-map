@@ -1496,6 +1496,8 @@ function initSliders() {
             slider.addEventListener("input", (e) => {
                 const val = parseFloat(e.target.value).toFixed(1);
                 valueSpan.textContent = `${val}x`;
+                activeSharedWeightsOverride = null;
+                activeSharedOffsetsOverride = null;
                 
                 // Recalculate route on the fly when sliders are adjusted
                 if (startMarker && endMarker) {
@@ -1749,8 +1751,8 @@ function initEventListeners() {
         navBtn.addEventListener("click", () => {
             if (window.lastRouteSegments && window.lastRouteSegments.length > 0) {
                 Navigation.start(window.lastRouteSegments, map, {
-                    weights: getWeightsFromSliders(),
-                    offsets: getRouteOffsetsFromEditor()
+                    weights: activeSharedWeightsOverride || getWeightsFromSliders(),
+                    offsets: activeSharedOffsetsOverride || getRouteOffsetsFromEditor()
                 });
             } else {
                 alert("No route to navigate. Compute a route first.");
@@ -2597,6 +2599,19 @@ function buildStatelessShareParams(payload) {
         );
     }
     if (payload.region) params.set("region", String(payload.region).trim().slice(0, 64));
+    if (payload.weights && typeof payload.weights === "object") {
+        const diffPairs = [];
+        for (const [k, v] of Object.entries(payload.weights)) {
+            const num = Number(v);
+            const def = Number(SYSTEM_DEFAULT_WEIGHTS[k] ?? DEFAULT_WEIGHTS[k]);
+            if (Number.isFinite(num) && (!Number.isFinite(def) || Math.abs(num - def) > 1e-4)) {
+                diffPairs.push(`${k}:${num}`);
+            }
+        }
+        if (diffPairs.length > 0) {
+            params.set("w", diffPairs.join(","));
+        }
+    }
     return params;
 }
 
@@ -2839,6 +2854,17 @@ async function loadIncomingSharedRouteFromUrl() {
                 if (parsed) waypoints.push([parsed.lat, parsed.lng]);
             });
         }
+        const parsedWeights = {};
+        const rawWeights = (params.get("w") || "").trim();
+        if (rawWeights) {
+            rawWeights.split(",").slice(0, 24).forEach(pair => {
+                const idx = pair.indexOf(":");
+                if (idx <= 0) return;
+                const key = pair.slice(0, idx).trim();
+                const val = Number(pair.slice(idx + 1).trim());
+                if (key && Number.isFinite(val)) parsedWeights[key] = val;
+            });
+        }
         await applySharedRoutePayload({
             name: (params.get("name") || "").trim() || "Shared Bike Route",
             start_lat: start.lat,
@@ -2848,7 +2874,8 @@ async function loadIncomingSharedRouteFromUrl() {
             start_point_name: (params.get("sn") || "").trim(),
             end_point_name: (params.get("en") || "").trim(),
             waypoints,
-            region: (params.get("region") || "").trim()
+            region: (params.get("region") || "").trim(),
+            weights: Object.keys(parsedWeights).length > 0 ? { ...DEFAULT_WEIGHTS, ...parsedWeights } : undefined
         });
     }
 }

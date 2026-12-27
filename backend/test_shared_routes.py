@@ -154,6 +154,25 @@ class SharedRoutesApiTests(unittest.TestCase):
         bad_stateless = self.client.get("/api/route-preview.png?start=bad&end=40.03,-105.23")
         self.assertEqual(bad_stateless.status_code, 400)
 
+    def test_untrusted_forwarded_host_falls_back_to_canonical_origin(self):
+        fake_record = {
+            "share_token": "AbCdEf123456",
+            "name": "Creek Path",
+            "start_lat": 40.015,
+            "start_lon": -105.270,
+            "end_lat": 40.030,
+            "end_lon": -105.234,
+        }
+        with patch.object(app_module.requests, "get", return_value=self._mock_response(200, {"items": [fake_record]})):
+            resp = self.client.get(
+                "/api/shared-routes/AbCdEf123456",
+                headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.example.com"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            body = resp.get_json()
+            self.assertEqual(body["share_url"], "https://bike.lockdev.com/?share=AbCdEf123456")
+            self.assertEqual(body["preview_image_url"], "https://bike.lockdev.com/api/shared-routes/AbCdEf123456/preview.png")
+
 
 if __name__ == "__main__":
     unittest.main()

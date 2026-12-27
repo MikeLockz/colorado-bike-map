@@ -969,7 +969,16 @@ class MapViewModel {
         isSavingHomeLocation = false
     }
 
+    var effectiveRoutingWeights: [String: Double] {
+        activeSharedWeightsOverride ?? weights
+    }
+
+    var effectiveRoutingOffsets: [String: Double] {
+        activeSharedOffsetsOverride ?? routeOffsets
+    }
+
     func resetWeights() {
+        clearSharedRouteViewState()
         self.weights = defaultRouteWeights()
         self.routeOffsets = [:]
         
@@ -1060,6 +1069,8 @@ class MapViewModel {
 
     @MainActor
     func applyRouteTuningProfile(_ profile: RouteTuningProfile?) {
+        activeSharedWeightsOverride = nil
+        activeSharedOffsetsOverride = nil
         guard let profile else {
             activeRouteTuningProfileId = nil
             UserDefaults.standard.removeObject(forKey: "active_route_tuning_profile_id")
@@ -1510,6 +1521,9 @@ class MapViewModel {
     @MainActor
     @discardableResult
     func handleIncomingShareURL(_ url: URL) async -> Bool {
+        if !isConfigLoaded {
+            await loadConfiguration()
+        }
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
         let queryItems = components.queryItems ?? []
         let lookup: [String: String] = Dictionary(
@@ -1549,6 +1563,19 @@ class MapViewModel {
                 .split(separator: ";")
                 .prefix(25)
                 .compactMap { parseCoordinateText(String($0)) }
+            var parsedWeights: [String: Double]? = nil
+            if let rawW = lookup["w"], !rawW.isEmpty {
+                var merged = defaultRouteWeights()
+                var hadAny = false
+                for pair in rawW.split(separator: ",").prefix(24) {
+                    let parts = pair.split(separator: ":", maxSplits: 1)
+                    if parts.count == 2, let val = Double(parts[1].trimmingCharacters(in: .whitespaces)) {
+                        merged[String(parts[0].trimmingCharacters(in: .whitespaces))] = val
+                        hadAny = true
+                    }
+                }
+                if hadAny { parsedWeights = merged }
+            }
             applySharedRoute(
                 name: lookup["name"] ?? "Shared Bike Route",
                 start: startCoord,
@@ -1557,7 +1584,7 @@ class MapViewModel {
                 endName: lookup["en"] ?? "",
                 waypoints: wpCoords,
                 region: lookup["region"] ?? "",
-                weights: nil,
+                weights: parsedWeights,
                 offsets: nil
             )
             return true

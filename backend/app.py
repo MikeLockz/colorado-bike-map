@@ -7922,12 +7922,23 @@ SHARE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _SHARED_PREVIEW_CACHE = OrderedDict()
 _SHARED_PREVIEW_CACHE_LOCK = threading.Lock()
 _SHARED_PREVIEW_CACHE_MAX = 128
+_PREVIEW_RENDER_SEMAPHORE = threading.BoundedSemaphore(4)
+_TRUSTED_SHARE_HOSTS = {"bike.lockdev.com"}
 
 
 def _get_public_origin():
-    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "https").split(",")[0].strip()
-    host = (request.headers.get("X-Forwarded-Host") or request.host or "bike.lockdev.com").split(",")[0].strip()
-    return f"{proto}://{host}"
+    configured = (os.environ.get("PUBLIC_ORIGIN") or "").strip().rstrip("/")
+    if configured.startswith("https://") or configured.startswith("http://"):
+        return configured
+    raw_host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(",")[0].strip().lower()
+    host_only = raw_host.split(":", 1)[0]
+    if host_only in _TRUSTED_SHARE_HOSTS:
+        return f"https://{raw_host}"
+    if host_only in {"localhost", "127.0.0.1"}:
+        proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "http").split(",")[0].strip().lower()
+        proto = "https" if proto == "https" else "http"
+        return f"{proto}://{raw_host}"
+    return "https://bike.lockdev.com"
 
 
 def _cache_get_preview(key):
@@ -8140,20 +8151,20 @@ def shared_routes():
     if error:
         return jsonify({"error": error}), 400
 
-    if not payload.get("total_length_meters") or not payload.get("elevation_gain_meters"):
-        _, computed_len, computed_elev = _compute_route_geometry_for_share(
-            payload["start_lat"],
-            payload["start_lon"],
-            payload["end_lat"],
-            payload["end_lon"],
-            waypoints=payload.get("waypoints"),
-            weights=payload.get("weights") or None,
-            region_id=payload.get("region") or None,
-        )
-        if not payload.get("total_length_meters") and computed_len:
-            payload["total_length_meters"] = round(computed_len, 1)
-        if not payload.get("elevation_gain_meters") and computed_elev:
-            payload["elevation_gain_meters"] = round(computed_elev, 1)
+    # Always prefer authoritative server-computed distance & elevation when graph is ready
+    _, computed_len, computed_elev = _compute_route_geometry_for_share(
+        payload["start_lat"],
+        payload["start_lon"],
+        payload["end_lat"],
+        payload["end_lon"],
+        waypoints=payload.get("waypoints"),
+        weights=payload.get("weights") or None,
+        region_id=payload.get("region") or None,
+    )
+    if computed_len:
+        payload["total_length_meters"] = round(computed_len, 1)
+    if computed_elev is not None:
+        payload["elevation_gain_meters"] = round(computed_elev, 1)
 
     payload["share_token"] = secrets.token_urlsafe(12)
     pb_url = os.environ.get("POCKETBASE_URL", "http://127.0.0.1:8090")
@@ -8210,31 +8221,36 @@ def shared_route_preview(share_token):
         if status != 200:
             return jsonify({"error": f"PocketBase returned {status}"}), status
 
-        route = shared_route_record_to_api(record)
-        segments, computed_len, computed_elev = _compute_route_geometry_for_share(
-            route["start_lat"],
-            route["start_lon"],
-            route["end_lat"],
-            route["end_lon"],
-            waypoints=route["waypoints"],
-            weights=route["weights"] or None,
-            region_id=route["region"] or None,
-        )
-        png_bytes = render_route_preview_png(
-            name=route["name"],
-            start_lat=route["start_lat"],
-            start_lon=route["start_lon"],
-            end_lat=route["end_lat"],
-            end_lon=route["end_lon"],
-            start_point_name=route["start_point_name"],
-            end_point_name=route["end_point_name"],
-            waypoints=route["waypoints"],
-            segments=segments,
-            total_length_meters=computed_len or route["total_length_meters"],
-            elevation_gain_meters=computed_elev or route["elevation_gain_meters"],
-        )
-        if segments:
-            _cache_put_preview(cache_key, png_bytes)
+        if not _PREVIEW_RENDER_SEMAPHORE.acquire(timeout=5):
+            return jsonify({"error": "Preview renderer busy, please retry"}), 503
+        try:
+            route = shared_route_record_to_api(record)
+            segments, computed_len, computed_elev = _compute_route_geometry_for_share(
+                route["start_lat"],
+                route["start_lon"],
+                route["end_lat"],
+                route["end_lon"],
+                waypoints=route["waypoints"],
+                weights=route["weights"] or None,
+                region_id=route["region"] or None,
+            )
+            png_bytes = render_route_preview_png(
+                name=route["name"],
+                start_lat=route["start_lat"],
+                start_lon=route["start_lon"],
+                end_lat=route["end_lat"],
+                end_lon=route["end_lon"],
+                start_point_name=route["start_point_name"],
+                end_point_name=route["end_point_name"],
+                waypoints=route["waypoints"],
+                segments=segments,
+                total_length_meters=computed_len or route["total_length_meters"],
+                elevation_gain_meters=computed_elev or route["elevation_gain_meters"],
+            )
+            if segments:
+                _cache_put_preview(cache_key, png_bytes)
+        finally:
+            _PREVIEW_RENDER_SEMAPHORE.release()
 
     headers = {
         "Content-Type": "image/png",
@@ -8259,6 +8275,29 @@ def _parse_lat_lon_query_param(raw):
     return lat, lon
 
 
+def _parse_compact_weights_param(raw):
+    if not raw:
+        return None
+    parsed = {}
+    for pair in str(raw).split(",")[:24]:
+        if ":" not in pair:
+            continue
+        k, v = pair.split(":", 1)
+        k = k.strip()
+        if not k:
+            continue
+        try:
+            num = float(v.strip())
+        except ValueError:
+            continue
+        if math.isfinite(num):
+            parsed[k] = num
+    if not parsed:
+        return None
+    validated, err = validate_route_weights(parsed)
+    return None if err else validated
+
+
 @app.route("/api/route-preview.png", methods=["GET", "HEAD"])
 def stateless_route_preview():
     start = _parse_lat_lon_query_param(request.args.get("start"))
@@ -8270,10 +8309,11 @@ def stateless_route_preview():
     start_name = str(request.args.get("sn") or "").strip()[:200]
     end_name = str(request.args.get("en") or "").strip()[:200]
     region = str(request.args.get("region") or "").strip()[:64] or None
+    custom_weights = _parse_compact_weights_param(request.args.get("w"))
     waypoints = []
     raw_wp = str(request.args.get("wp") or "").strip()
     if raw_wp:
-        for item in raw_wp.split(";")[:25]:
+        for item in raw_wp.split(";")[:10]:
             parsed = _parse_lat_lon_query_param(item)
             if parsed:
                 waypoints.append([parsed[0], parsed[1]])
@@ -8286,29 +8326,36 @@ def stateless_route_preview():
         else:
             name = "Shared Bike Route"
 
-    cache_key = f"stateless:{start[0]:.5f},{start[1]:.5f}:{end[0]:.5f},{end[1]:.5f}:{name}:{start_name}:{end_name}:{raw_wp}:{region or ''}"
+    weights_sig = ",".join(f"{k}:{v}" for k, v in sorted((custom_weights or {}).items()))
+    cache_key = f"stateless:{start[0]:.5f},{start[1]:.5f}:{end[0]:.5f},{end[1]:.5f}:{name}:{start_name}:{end_name}:{raw_wp}:{region or ''}:{weights_sig}"
     png_bytes = _cache_get_preview(cache_key)
     if png_bytes is None:
-        segments, computed_len, computed_elev = _compute_route_geometry_for_share(
-            start[0], start[1], end[0], end[1],
-            waypoints=waypoints,
-            region_id=region,
-        )
-        png_bytes = render_route_preview_png(
-            name=name,
-            start_lat=start[0],
-            start_lon=start[1],
-            end_lat=end[0],
-            end_lon=end[1],
-            start_point_name=start_name,
-            end_point_name=end_name,
-            waypoints=waypoints,
-            segments=segments,
-            total_length_meters=computed_len,
-            elevation_gain_meters=computed_elev,
-        )
-        if segments:
-            _cache_put_preview(cache_key, png_bytes)
+        if not _PREVIEW_RENDER_SEMAPHORE.acquire(timeout=5):
+            return jsonify({"error": "Preview renderer busy, please retry"}), 503
+        try:
+            segments, computed_len, computed_elev = _compute_route_geometry_for_share(
+                start[0], start[1], end[0], end[1],
+                waypoints=waypoints,
+                weights=custom_weights,
+                region_id=region,
+            )
+            png_bytes = render_route_preview_png(
+                name=name,
+                start_lat=start[0],
+                start_lon=start[1],
+                end_lat=end[0],
+                end_lon=end[1],
+                start_point_name=start_name,
+                end_point_name=end_name,
+                waypoints=waypoints,
+                segments=segments,
+                total_length_meters=computed_len,
+                elevation_gain_meters=computed_elev,
+            )
+            if segments:
+                _cache_put_preview(cache_key, png_bytes)
+        finally:
+            _PREVIEW_RENDER_SEMAPHORE.release()
 
     headers = {
         "Content-Type": "image/png",
