@@ -28,6 +28,7 @@ class MapViewModel {
     var activeRouteTuningProfileId: String? = UserDefaults.standard.string(forKey: "active_route_tuning_profile_id")
     var savedRoutes: [SavedRoute] = []
     var activeSavedRouteId: String? = nil
+    var activeSavedRouteName: String? = nil
     var homeLocation: HomeLocation?
     var homeLocationError: String?
     var isSavingHomeLocation: Bool = false
@@ -506,6 +507,7 @@ class MapViewModel {
     func selectPreset(_ preset: PresetConfig) {
         selectedPresetName = preset.name
         activeSavedRouteId = nil
+        activeSavedRouteName = nil
         selectedDestinationName = nil
 
         if preset.routeType == "playgrounds" {
@@ -560,6 +562,7 @@ class MapViewModel {
         endLocation = playground.coordinate
         selectedPresetName = nil // clear preset selection
         activeSavedRouteId = nil
+        activeSavedRouteName = nil
         
         // Trigger routing
         Task {
@@ -575,6 +578,7 @@ class MapViewModel {
     func dragStartLocation(to coordinate: CLLocationCoordinate2D) {
         startGeocodeTask?.cancel()
         activeSavedRouteId = nil
+        activeSavedRouteName = nil
         
         if let home = homeLocation,
            coordinateDistance(coordinate, to: home.coordinate) <= 20 {
@@ -613,6 +617,7 @@ class MapViewModel {
         endGeocodeTask?.cancel()
         selectedPresetName = nil
         activeSavedRouteId = nil
+        activeSavedRouteName = nil
         selectedPlayground = nil
         
         if let home = homeLocation,
@@ -652,6 +657,7 @@ class MapViewModel {
         startGeocodeTask?.cancel()
         selectedPresetName = nil
         activeSavedRouteId = nil
+        activeSavedRouteName = nil
         
         if let startName {
             selectedStartName = startName
@@ -698,6 +704,7 @@ class MapViewModel {
         endGeocodeTask?.cancel()
         selectedPresetName = nil
         activeSavedRouteId = nil
+        activeSavedRouteName = nil
         selectedPlayground = nil
         
         let trimmedName = destinationName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1066,7 +1073,7 @@ class MapViewModel {
     // MARK: - Saved Routes
 
     var canSaveCurrentRoute: Bool {
-        startLocation != nil && endLocation != nil
+        startLocation != nil && endLocation != nil && !isWeightsLocked
     }
 
     var matchingSavedRoute: SavedRoute? {
@@ -1084,6 +1091,9 @@ class MapViewModel {
     }
 
     func suggestedSavedRouteName() -> String {
+        if let activeName = activeSavedRouteName, !activeName.isEmpty {
+            return activeName
+        }
         if let preset = selectedPresetName, !preset.isEmpty {
             return preset
         }
@@ -1130,7 +1140,7 @@ class MapViewModel {
 
                 for serverRoute in serverRoutes {
                     if let existing = existingRoutes.first(where: { $0.serverId == serverRoute.id || $0.id == serverRoute.id }) {
-                        if existing.deleted { continue }
+                        if existing.deleted || !existing.synced { continue }
                         existing.serverId = serverRoute.id
                         existing.name = serverRoute.name
                         existing.startLat = serverRoute.startLat
@@ -1243,7 +1253,7 @@ class MapViewModel {
         }
 
         activeSavedRouteId = localId
-        selectedPresetName = trimmedName
+        activeSavedRouteName = trimmedName
 
         if isUserLoggedIn && isCloudSyncEnabled {
             await syncService?.syncPendingSavedRoutes()
@@ -1269,7 +1279,7 @@ class MapViewModel {
         }
 
         if activeSavedRouteId == route.localId || activeSavedRouteId == route.id || activeSavedRouteId == route.serverId {
-            selectedPresetName = trimmed
+            activeSavedRouteName = trimmed
         }
 
         if isUserLoggedIn && isCloudSyncEnabled {
@@ -1311,18 +1321,25 @@ class MapViewModel {
 
         if activeSavedRouteId == route.localId || activeSavedRouteId == route.id || activeSavedRouteId == route.serverId {
             activeSavedRouteId = nil
+            activeSavedRouteName = nil
         }
         savedRoutes.removeAll { $0.id == route.id || ($0.localId != nil && $0.localId == route.localId) }
         await loadSavedRoutes()
     }
 
     func selectSavedRoute(_ route: SavedRoute) {
+        if !unifiedRoutingEnabled && !route.region.isEmpty && activeRegionId != route.region {
+            setActiveRegion(route.region, manual: true)
+        }
         startGeocodeTask?.cancel()
         endGeocodeTask?.cancel()
         selectedPlayground = nil
+        selectedPresetName = nil
         isWeightsLocked = false
+        routeResponse = nil
+        routingError = nil
         activeSavedRouteId = route.localId ?? route.id
-        selectedPresetName = route.name
+        activeSavedRouteName = route.name
         selectedStartName = route.startPointName.isEmpty
             ? String(format: "%.4f, %.4f", route.startLat, route.startLon)
             : route.startPointName
@@ -2242,6 +2259,7 @@ class MapViewModel {
         self.isSessionExpired = false
         self.activeRouteTuningProfileId = nil
         self.activeSavedRouteId = nil
+        self.activeSavedRouteName = nil
         self.homeLocation = nil
         self.homeLocationError = nil
         

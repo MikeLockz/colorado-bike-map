@@ -318,6 +318,8 @@ let weightsEditorProfileId = null;
 let weightsEditorRestoreState = null;
 let savedRoutes = [];
 let activeSavedRouteId = null;
+let activeOfficialRouteType = null;
+let calculateRouteRequestSeq = 0;
 let lastRouteLengthMeters = null;
 let editingSavedRouteId = null;
 
@@ -1440,6 +1442,7 @@ function setRoutePoint(target, latlngLike, options = {}) {
         fetchNearestPlaceImmediately(target, latlng);
     }
     activeSavedRouteId = null;
+    activeOfficialRouteType = null;
     updateSaveRouteButtonState();
     if (startMarker && endMarker) {
         calculateRoute();
@@ -2382,6 +2385,7 @@ function suggestSavedRouteName() {
 function updateSaveRouteButtonState() {
     const hasEndpoints = Boolean(startMarker && endMarker);
     const isHistoryMode = activePlanMapSource === "history";
+    const isOfficialLocked = activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360";
     const routeInfoEl = document.getElementById("route-info");
     const routeInfoVisible = Boolean(routeInfoEl && !routeInfoEl.classList.contains("hidden"));
 
@@ -2390,12 +2394,12 @@ function updateSaveRouteButtonState() {
     const planBar = document.getElementById("plan-save-route-bar");
 
     if (planBar) {
-        const showPlanBar = hasEndpoints && !isHistoryMode && !routeInfoVisible;
+        const showPlanBar = hasEndpoints && !isHistoryMode && !isOfficialLocked && !routeInfoVisible;
         planBar.classList.toggle("hidden", !showPlanBar);
     }
 
     if (!saveBtn) return;
-    if (!hasEndpoints || isHistoryMode) {
+    if (!hasEndpoints || isHistoryMode || isOfficialLocked) {
         saveBtn.style.display = "none";
         return;
     }
@@ -2544,7 +2548,7 @@ async function loadSavedRoutes() {
                 (Array.isArray(serverItems) ? serverItems : []).forEach(serverItem => {
                     serverIds.add(serverItem.id);
                     const localMatch = byKey.get(serverItem.id);
-                    if (localMatch && localMatch.deleted) return;
+                    if (localMatch && (localMatch.deleted || !localMatch.synced)) return;
                     const normalized = normalizeSavedRoute({
                         ...serverItem,
                         local_id: localMatch?.local_id || serverItem.id,
@@ -2619,7 +2623,14 @@ async function saveCurrentRoute(name) {
     activeSavedRouteId = route.local_id;
     setCurrentRouteTitle(route.name);
     await persistSavedRoute(route);
-    showToast(isCloudSyncActiveForSavedRoutes() ? `Saved "${route.name}" and synced.` : `Saved "${route.name}".`);
+    const persisted = savedRoutes.find(item => item.local_id === route.local_id);
+    if (persisted?.synced) {
+        showToast(`Saved "${route.name}" and synced.`);
+    } else if (isCloudSyncActiveForSavedRoutes()) {
+        showToast(`Saved "${route.name}" locally (will sync when online).`);
+    } else {
+        showToast(`Saved "${route.name}".`);
+    }
 }
 
 async function renameSavedRoute(localId, newName) {
@@ -2657,8 +2668,22 @@ async function deleteSavedRoute(localId) {
 
     const items = getLocalSavedRoutes(true);
     const idx = items.findIndex(item => (item.local_id || item.id) === localId);
+    let remoteDeleted = false;
+
+    if (isCloudSyncActiveForSavedRoutes() && route.server_id) {
+        try {
+            const resp = await fetch(`${API_BASE}/api/saved-routes/${route.server_id}`, {
+                method: "DELETE",
+                headers: { "Authorization": `Bearer ${getAuthSession().token}` }
+            });
+            remoteDeleted = resp.ok || resp.status === 404;
+        } catch (err) {
+            console.error("[SavedRoutes] Failed to delete route from server:", err);
+        }
+    }
+
     if (idx >= 0) {
-        if (route.server_id && !isCloudSyncActiveForSavedRoutes()) {
+        if (route.server_id && !remoteDeleted) {
             items[idx] = { ...route, deleted: true, synced: false, operation: "delete" };
         } else {
             items.splice(idx, 1);
@@ -2666,17 +2691,6 @@ async function deleteSavedRoute(localId) {
     }
     saveLocalSavedRoutes(items);
     savedRoutes = items;
-
-    if (isCloudSyncActiveForSavedRoutes() && route.server_id) {
-        try {
-            await fetch(`${API_BASE}/api/saved-routes/${route.server_id}`, {
-                method: "DELETE",
-                headers: { "Authorization": `Bearer ${getAuthSession().token}` }
-            });
-        } catch (err) {
-            console.error("[SavedRoutes] Failed to delete route from server:", err);
-        }
-    }
 
     if (activeSavedRouteId === localId) {
         activeSavedRouteId = null;
@@ -2757,7 +2771,11 @@ async function syncPendingSavedRoutes() {
 
 async function applySavedRoute(route) {
     if (!route) return;
+    if (!unifiedRoutingEnabled && route.region && regionsConfig[route.region] && activeRegionId !== route.region) {
+        switchRegion(route.region, { manual: true });
+    }
     activeSavedRouteId = route.local_id;
+    activeOfficialRouteType = null;
     document.querySelectorAll(".preset-item.active").forEach(el => el.classList.remove("active"));
     switchAppSection("plan");
 
@@ -2888,6 +2906,7 @@ function clearRoute() {
         startNavBtn.style.display = "";
     }
     activeSavedRouteId = null;
+    activeOfficialRouteType = null;
     lastRouteLengthMeters = null;
     updateSaveRouteButtonState();
     document.querySelectorAll(".history-item").forEach(x => x.classList.remove("active"));
@@ -2920,6 +2939,7 @@ function debouncedCalculateRoute() {
 // Call backend API to compute route and render path on map
 async function calculateRoute() {
     if (!startMarker || !endMarker) return;
+    const requestSeq = ++calculateRouteRequestSeq;
 
     const startLatLng = getMarkerLatLng(startMarker);
     const endLatLng = getMarkerLatLng(endMarker);
@@ -2948,6 +2968,7 @@ async function calculateRoute() {
         });
 
         const data = await response.json();
+        if (requestSeq !== calculateRouteRequestSeq) return;
 
         if (data.error) {
             const message = typeof data.error === "string" ? data.error : data.error.message;
@@ -3122,6 +3143,7 @@ function drawRoute(segments) {
 // Load a preset route by coordinates
 async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType = null, routeTitle = null, labels = {}) {
     activePlanMapSource = "planner";
+    activeOfficialRouteType = (routeType === "b180" || routeType === "b360") ? routeType : null;
     if (!labels.startLabel && !labels.endLabel) {
         activeSavedRouteId = null;
     }
@@ -3132,6 +3154,9 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
     if (endMarker) { removeMapMarker(endMarker); endMarker = null; }
     clearPolylines();
     clearWaypoints();
+    lastRouteLengthMeters = null;
+    const routeInfoEl = document.getElementById("route-info");
+    if (routeInfoEl) routeInfoEl.classList.add("hidden");
 
     // Check if this is an official exact route
     if (routeType === "b180" || routeType === "b360") {

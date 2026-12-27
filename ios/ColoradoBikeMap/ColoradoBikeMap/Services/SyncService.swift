@@ -103,7 +103,9 @@ class SyncService {
         )
 
         do {
-            let pendingRoutes = try modelContext.fetch(descriptor)
+            let pendingRoutes = try modelContext.fetch(descriptor).filter {
+                $0.userId == nil || $0.userId == userId
+            }
             guard !pendingRoutes.isEmpty else { return }
 
             for localRoute in pendingRoutes {
@@ -141,7 +143,11 @@ class SyncService {
                 do {
                     let syncedRoute: SavedRoute
                     if let serverId = localRoute.serverId {
-                        syncedRoute = try await apiService.updateSavedRoute(payload, serverId: serverId)
+                        do {
+                            syncedRoute = try await apiService.updateSavedRoute(payload, serverId: serverId)
+                        } catch APIError.notFound {
+                            syncedRoute = try await apiService.createSavedRoute(payload)
+                        }
                     } else {
                         syncedRoute = try await apiService.createSavedRoute(payload)
                     }
@@ -325,7 +331,7 @@ class SyncService {
             }
 
             let savedRouteDescriptor = FetchDescriptor<LocalSavedRoute>(
-                predicate: #Predicate<LocalSavedRoute> { $0.userId != nil }
+                predicate: #Predicate<LocalSavedRoute> { $0.userId != nil && $0.synced == true }
             )
             let userSavedRoutes = try modelContext.fetch(savedRouteDescriptor)
             for savedRoute in userSavedRoutes {

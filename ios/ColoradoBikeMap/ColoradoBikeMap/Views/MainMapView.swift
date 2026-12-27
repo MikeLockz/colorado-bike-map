@@ -1260,7 +1260,7 @@ struct MainMapView: View {
     }
     
     private var routeTitle: String {
-        viewModel.selectedPresetName ?? viewModel.selectedDestinationName ?? viewModel.selectedPlayground?.name ?? "Custom Route"
+        viewModel.activeSavedRouteName ?? viewModel.selectedPresetName ?? viewModel.selectedDestinationName ?? viewModel.selectedPlayground?.name ?? "Custom Route"
     }
 
     private func presentSaveRouteAlert() {

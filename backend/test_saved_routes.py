@@ -64,6 +64,16 @@ class SavedRoutesApiTests(unittest.TestCase):
         }, partial=False)
         self.assertIn("waypoint", err.lower())
 
+        _, err = app_module.sanitize_saved_route_payload({
+            "name": "Too Many Waypoints",
+            "start_lat": 40.0,
+            "start_lon": -105.2,
+            "end_lat": 40.1,
+            "end_lon": -105.3,
+            "waypoints": [[40.01, -105.21]] * 26,
+        }, partial=False)
+        self.assertIn("25", err)
+
         _, err = app_module.sanitize_saved_route_payload({}, partial=True)
         self.assertIn("updatable", err.lower())
 
@@ -121,6 +131,25 @@ class SavedRoutesApiTests(unittest.TestCase):
                 self.assertEqual(resp.get_json()["id"], "sr_1")
                 sent_json = mock_post.call_args.kwargs["json"]
                 self.assertEqual(sent_json["user"], "user_1")
+
+    def test_list_saved_routes_paginates_all_pages(self):
+        page1 = self._mock_response(200, {
+            "page": 1,
+            "totalPages": 2,
+            "items": [{"id": "sr_1", "user": "user_1", "name": "Route 1", "start_lat": 40.0, "start_lon": -105.2, "end_lat": 40.1, "end_lon": -105.3, "updated": "2026-12-26 10:00:00.000Z"}],
+        })
+        page2 = self._mock_response(200, {
+            "page": 2,
+            "totalPages": 2,
+            "items": [{"id": "sr_2", "user": "user_1", "name": "Route 2", "start_lat": 40.0, "start_lon": -105.2, "end_lat": 40.1, "end_lon": -105.3, "updated": "2026-12-26 11:00:00.000Z"}],
+        })
+        with patch.object(app_module, "get_auth_user_id", return_value="user_1"), \
+             patch.object(app_module.requests, "get", side_effect=[page1, page2]) as mock_get:
+            resp = self.client.get("/api/saved-routes", headers=self.auth_headers)
+            self.assertEqual(resp.status_code, 200)
+            data = resp.get_json()
+            self.assertEqual([item["id"] for item in data], ["sr_2", "sr_1"])
+            self.assertEqual(mock_get.call_count, 2)
 
     def test_rename_and_delete_enforces_ownership(self):
         other_record = {"id": "sr_other", "user": "user_2", "name": "Private"}

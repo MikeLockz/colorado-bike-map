@@ -5,6 +5,7 @@ import CoreLocation
 enum APIError: Error, LocalizedError {
     case invalidURL
     case unauthorized
+    case notFound
     case serverError(String)
     case regionError(code: String, message: String)
     case decodingError(Error)
@@ -16,6 +17,8 @@ enum APIError: Error, LocalizedError {
             return "The API URL is invalid."
         case .unauthorized:
             return "Your session has expired. Please sign in again."
+        case .notFound:
+            return "The requested resource was not found."
         case .serverError(let message):
             return "Server error: \(message)"
         case .regionError(_, let message):
@@ -811,6 +814,7 @@ class APIService {
             throw APIError.serverError("Invalid response type")
         }
         guard httpResponse.statusCode != 401 else { throw APIError.unauthorized }
+        guard httpResponse.statusCode != 404 else { throw APIError.notFound }
         guard (200...299).contains(httpResponse.statusCode) else {
             throw APIError.serverError("Invalid HTTP status code: \(httpResponse.statusCode)")
         }

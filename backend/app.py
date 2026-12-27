@@ -6729,8 +6729,10 @@ def sanitize_saved_route_payload(data, partial=False):
             raw_waypoints = []
         if not isinstance(raw_waypoints, list):
             return None, "waypoints must be a list"
+        if len(raw_waypoints) > 25:
+            return None, "At most 25 waypoints are allowed"
         waypoints = []
-        for wp in raw_waypoints[:25]:
+        for wp in raw_waypoints:
             if not isinstance(wp, (list, tuple)) or len(wp) < 2:
                 return None, "Each waypoint must be a [lat, lon] pair"
             lat = _parse_finite_coordinate(wp[0], -90.0, 90.0)
@@ -7717,20 +7719,30 @@ def saved_routes():
 
     if request.method == "GET":
         try:
-            resp = requests.get(
-                f"{pb_url}/api/collections/saved_routes/records",
-                headers=headers,
-                params={
-                    "filter": f"user='{user_id}'",
-                    "perPage": 200
-                },
-                timeout=5
-            )
-            if resp.status_code == 200:
-                items = [saved_route_record_to_api(item) for item in resp.json().get("items", [])]
-                items.sort(key=lambda item: (item.get("updated") or item.get("created") or ""), reverse=True)
-                return jsonify(items)
-            return jsonify({"error": f"PocketBase returned {resp.status_code}: {resp.text}"}), resp.status_code
+            all_items = []
+            page = 1
+            while True:
+                resp = requests.get(
+                    f"{pb_url}/api/collections/saved_routes/records",
+                    headers=headers,
+                    params={
+                        "filter": f"user='{user_id}'",
+                        "page": page,
+                        "perPage": 200
+                    },
+                    timeout=5
+                )
+                if resp.status_code != 200:
+                    return jsonify({"error": f"PocketBase returned {resp.status_code}: {resp.text}"}), resp.status_code
+                body = resp.json()
+                page_items = body.get("items", [])
+                all_items.extend(saved_route_record_to_api(item) for item in page_items)
+                total_pages = int(body.get("totalPages") or 1)
+                if page >= total_pages or not page_items:
+                    break
+                page += 1
+            all_items.sort(key=lambda item: (item.get("updated") or item.get("created") or ""), reverse=True)
+            return jsonify(all_items)
         except Exception as e:
             return jsonify({"error": str(e)}), 500
 
