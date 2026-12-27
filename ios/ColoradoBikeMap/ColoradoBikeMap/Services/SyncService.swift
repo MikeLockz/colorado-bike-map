@@ -85,6 +85,84 @@ class SyncService {
             print("[SyncService] Profile sync error: \(error.localizedDescription)")
         }
     }
+
+    /// Sync locally created, renamed, or deleted saved routes when authenticated and cloud sync is enabled.
+    func syncPendingSavedRoutes() async {
+        guard UserDefaults.standard.object(forKey: "cloud_sync_enabled") as? Bool ?? true else {
+            print("[SyncService] Cloud sync disabled, skipping saved route sync.")
+            return
+        }
+        guard AuthSessionStore.shared.isAuthenticated,
+              let userId = AuthSessionStore.shared.userId else {
+            print("[SyncService] User is not authenticated, skipping saved route sync.")
+            return
+        }
+
+        let descriptor = FetchDescriptor<LocalSavedRoute>(
+            predicate: #Predicate<LocalSavedRoute> { $0.synced == false || $0.deleted == true }
+        )
+
+        do {
+            let pendingRoutes = try modelContext.fetch(descriptor)
+            guard !pendingRoutes.isEmpty else { return }
+
+            for localRoute in pendingRoutes {
+                if localRoute.deleted {
+                    if let serverId = localRoute.serverId {
+                        do {
+                            try await apiService.deleteSavedRoute(serverId: serverId)
+                        } catch {
+                            print("[SyncService] Failed to delete saved route \(serverId): \(error.localizedDescription)")
+                            if case APIError.unauthorized = error {
+                                NotificationCenter.default.post(name: NSNotification.Name("AuthenticationExpired"), object: nil)
+                                return
+                            }
+                            continue
+                        }
+                    }
+                    modelContext.delete(localRoute)
+                    continue
+                }
+
+                let payload = SavedRouteUpsertPayload(
+                    name: localRoute.name,
+                    startLat: localRoute.startLat,
+                    startLon: localRoute.startLon,
+                    endLat: localRoute.endLat,
+                    endLon: localRoute.endLon,
+                    startPointName: localRoute.startPointName,
+                    endPointName: localRoute.endPointName,
+                    waypoints: localRoute.decodedWaypoints,
+                    region: localRoute.region,
+                    totalLengthMeters: localRoute.totalLengthMeters,
+                    notes: localRoute.notes
+                )
+
+                do {
+                    let syncedRoute: SavedRoute
+                    if let serverId = localRoute.serverId {
+                        syncedRoute = try await apiService.updateSavedRoute(payload, serverId: serverId)
+                    } else {
+                        syncedRoute = try await apiService.createSavedRoute(payload)
+                    }
+                    localRoute.serverId = syncedRoute.id
+                    localRoute.userId = userId
+                    localRoute.synced = true
+                    localRoute.deleted = false
+                } catch {
+                    print("[SyncService] Failed to sync saved route \(localRoute.id): \(error.localizedDescription)")
+                    if case APIError.unauthorized = error {
+                        NotificationCenter.default.post(name: NSNotification.Name("AuthenticationExpired"), object: nil)
+                        return
+                    }
+                }
+            }
+
+            try modelContext.save()
+        } catch {
+            print("[SyncService] Saved route sync error: \(error.localizedDescription)")
+        }
+    }
     
     /// Sync any local routes that haven't been synchronized with the remote backend database yet.
     func syncPendingRoutes() async {
@@ -245,9 +323,17 @@ class SyncService {
             for profile in userProfiles {
                 modelContext.delete(profile)
             }
+
+            let savedRouteDescriptor = FetchDescriptor<LocalSavedRoute>(
+                predicate: #Predicate<LocalSavedRoute> { $0.userId != nil }
+            )
+            let userSavedRoutes = try modelContext.fetch(savedRouteDescriptor)
+            for savedRoute in userSavedRoutes {
+                modelContext.delete(savedRoute)
+            }
             
             try modelContext.save()
-            print("[SyncService] Successfully deleted \(userRoutes.count) authenticated user routes and \(userProfiles.count) route tuning profiles.")
+            print("[SyncService] Successfully deleted \(userRoutes.count) authenticated user routes, \(userProfiles.count) route tuning profiles, and \(userSavedRoutes.count) saved routes.")
         } catch {
             print("[SyncService] Failed to clear user data: \(error.localizedDescription)")
         }

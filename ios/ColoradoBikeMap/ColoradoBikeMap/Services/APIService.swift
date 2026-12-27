@@ -716,6 +716,112 @@ class APIService {
         }
     }
 
+    func fetchSavedRoutes() async throws -> [SavedRoute] {
+        guard let baseURL = URL(string: baseURLLabel),
+              let url = URL(string: "/api/saved-routes", relativeTo: baseURL) else {
+            throw APIError.invalidURL
+        }
+
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "GET"
+        AuthSessionStore.shared.applyAuthorization(to: &urlRequest)
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: urlRequest)
+        } catch {
+            throw APIError.requestFailed(error)
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw APIError.serverError("Invalid response type")
+        }
+        guard httpResponse.statusCode != 401 else { throw APIError.unauthorized }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw APIError.serverError("Invalid HTTP status code: \(httpResponse.statusCode)")
+        }
+
+        do {
+            return try JSONDecoder().decode([SavedRoute].self, from: data)
+        } catch {
+            throw APIError.decodingError(error)
+        }
+    }
+
+    func createSavedRoute(_ payload: SavedRouteUpsertPayload) async throws -> SavedRoute {
+        try await sendSavedRoute(payload, method: "POST", routeId: nil)
+    }
+
+    func updateSavedRoute(_ payload: SavedRouteUpsertPayload, serverId: String) async throws -> SavedRoute {
+        try await sendSavedRoute(payload, method: "PATCH", routeId: serverId)
+    }
+
+    func deleteSavedRoute(serverId: String) async throws {
+        guard let baseURL = URL(string: baseURLLabel),
+              let url = URL(string: "/api/saved-routes/\(serverId)", relativeTo: baseURL) else {
+            throw APIError.invalidURL
+        }
+
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "DELETE"
+        AuthSessionStore.shared.applyAuthorization(to: &urlRequest)
+
+        let (_, response): (Data, URLResponse)
+        do {
+            (_, response) = try await URLSession.shared.data(for: urlRequest)
+        } catch {
+            throw APIError.requestFailed(error)
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw APIError.serverError("Invalid response type")
+        }
+        guard httpResponse.statusCode != 401 else { throw APIError.unauthorized }
+        guard (200...299).contains(httpResponse.statusCode) || httpResponse.statusCode == 404 else {
+            throw APIError.serverError("Invalid HTTP status code: \(httpResponse.statusCode)")
+        }
+    }
+
+    private func sendSavedRoute(_ payload: SavedRouteUpsertPayload, method: String, routeId: String?) async throws -> SavedRoute {
+        let path = routeId.map { "/api/saved-routes/\($0)" } ?? "/api/saved-routes"
+        guard let baseURL = URL(string: baseURLLabel),
+              let url = URL(string: path, relativeTo: baseURL) else {
+            throw APIError.invalidURL
+        }
+
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = method
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        AuthSessionStore.shared.applyAuthorization(to: &urlRequest)
+
+        do {
+            urlRequest.httpBody = try JSONEncoder().encode(payload)
+        } catch {
+            throw APIError.requestFailed(error)
+        }
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: urlRequest)
+        } catch {
+            throw APIError.requestFailed(error)
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw APIError.serverError("Invalid response type")
+        }
+        guard httpResponse.statusCode != 401 else { throw APIError.unauthorized }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw APIError.serverError("Invalid HTTP status code: \(httpResponse.statusCode)")
+        }
+
+        do {
+            return try JSONDecoder().decode(SavedRoute.self, from: data)
+        } catch {
+            throw APIError.decodingError(error)
+        }
+    }
+
     func fetchHomeLocation() async throws -> HomeLocation? {
         guard let baseURL = URL(string: baseURLLabel),
               let homeURL = URL(string: "/api/settings/home", relativeTo: baseURL) else {

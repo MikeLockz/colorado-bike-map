@@ -17,7 +17,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     
     <!-- Custom Style -->
-    <link rel="stylesheet" href="style.css?v=20261215-mobile-safe-area">
+    <link rel="stylesheet" href="style.css?v=20261226-saved-routes">
 </head>
 <body>
     <div class="app-container">
@@ -108,10 +108,27 @@
                                 <div id="route-end-suggestions" class="route-place-suggestions hidden" role="listbox" aria-label="Destination suggestions"></div>
                             </div>
                         </div>
+                        <div id="plan-save-route-bar" class="plan-save-route-bar hidden">
+                            <button type="button" id="btn-plan-save-route" class="btn btn-save-route btn-plan-save-route">
+                                <i class="fa-regular fa-bookmark"></i> <span>Save Route</span>
+                            </button>
+                        </div>
                     </div>
                 </details>
 
-                <!-- Routes: reusable route choices and destinations -->
+                <!-- Routes: user-saved routes and loop presets -->
+                <details open class="collapsible-section app-section" id="sec-saved-routes" data-app-section="routes">
+                    <summary>
+                        <span class="summary-title"><i class="fa-solid fa-bookmark"></i> Saved Routes</span>
+                        <i class="fa-solid fa-chevron-down chevron"></i>
+                    </summary>
+                    <div class="section-content">
+                        <div class="saved-routes-list" id="saved-routes-list">
+                            <p class="saved-routes-empty">No saved routes yet. Set a start and destination in Plan, then tap Save.</p>
+                        </div>
+                    </div>
+                </details>
+
                 <details open class="collapsible-section app-section" id="sec-presets" data-app-section="routes">
                     <summary>
                         <span class="summary-title"><i class="fa-solid fa-map"></i> Routes & Presets</span>
@@ -541,7 +558,10 @@
                         </div>
                     </div>
                     
-                    <button id="btn-start-nav" class="btn btn-nav"><i class="fa-solid fa-location-arrow"></i> Start Navigation</button>
+                    <div class="route-info-actions" id="route-info-actions">
+                        <button id="btn-start-nav" class="btn btn-nav"><i class="fa-solid fa-location-arrow"></i> Start Navigation</button>
+                        <button type="button" id="btn-save-route" class="btn btn-save-route" title="Save this route for quick reuse"><i class="fa-regular fa-bookmark"></i> <span id="btn-save-route-label">Save</span></button>
+                    </div>
                     
                     <!-- Turn-by-turn cuesheet for B-180 and B-360 exact paths -->
                     <div id="turn-by-turn-container" class="turn-by-turn-box hidden">
@@ -748,6 +768,27 @@
             </div>
         </div>
 
+        <!-- Save / Rename Route Modal -->
+        <div id="save-route-modal" class="welcome-overlay-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="save-route-modal-title">
+            <div class="welcome-modal-card save-route-modal-card">
+                <div class="welcome-modal-icon">
+                    <i class="fa-solid fa-bookmark"></i>
+                </div>
+                <h2 id="save-route-modal-title">Save Route</h2>
+                <p id="save-route-modal-endpoints" class="welcome-modal-desc"></p>
+                <form id="save-route-form" class="save-route-modal-form">
+                    <div class="form-group">
+                        <label for="save-route-name-input">Route Name</label>
+                        <input type="text" id="save-route-name-input" class="text-input" maxlength="160" placeholder="e.g. Morning Commute" required>
+                    </div>
+                    <div class="save-route-modal-actions">
+                        <button type="button" id="btn-cancel-save-route" class="btn btn-secondary">Cancel</button>
+                        <button type="submit" id="btn-confirm-save-route" class="btn btn-primary"><i class="fa-solid fa-bookmark"></i> Save Route</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
         <!-- Floating Map Style & Locate Me Buttons on Map -->
         <button id="btn-toggle-map-theme" class="map-floating-btn map-theme-floating-btn" title="Switch between Dark and Daylight map">
             <i class="fa-solid fa-sun"></i>
@@ -777,7 +818,7 @@
     <script defer src="/a/script.js" data-website-id="4ee143d9-1b6c-467b-b39d-bb354e5373d5" data-host-url="/a" data-performance="true"></script>
     <script src="mock-permissions.js?v=20261223-geo"></script>
     <script src="vendor/pocketbase.umd.js"></script>
-    <script src="app.js?v=20261223-geo"></script>
+    <script src="app.js?v=20261226-saved-routes"></script>
     <script src="sim.js"></script>
     <script src="navigationMetricsFilter.js"></script>
     <script src="navigation.js"></script>

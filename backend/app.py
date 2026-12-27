@@ -299,6 +299,9 @@ METRIC_ENDPOINT_MAP = {
     "route_tuning_profiles": "tuning_profiles",
     "route_tuning_profile_detail": "tuning_profiles",
     "route_tuning_profiles_sync": "tuning_profiles",
+    "saved_routes": "saved_routes",
+    "saved_route_detail": "saved_routes",
+    "saved_routes_sync": "saved_routes",
     "api_health": "health",
     "graph_status": "graph_status",
     "pocketbase_status": "pocketbase_status",
@@ -6675,6 +6678,115 @@ def route_tuning_record_to_api(record):
         "user": record.get("user")
     }
 
+
+def _parse_finite_coordinate(value, min_val, max_val):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric) or numeric < min_val or numeric > max_val:
+        return None
+    return numeric
+
+
+def sanitize_saved_route_payload(data, partial=False):
+    """Validate and normalize saved route payloads."""
+    if not isinstance(data, dict):
+        return None, "Invalid JSON payload"
+
+    payload = {}
+
+    if not partial or "name" in data:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return None, "Route name is required"
+        payload["name"] = name[:160]
+
+    coord_specs = [
+        ("start_lat", -90.0, 90.0),
+        ("start_lon", -180.0, 180.0),
+        ("end_lat", -90.0, 90.0),
+        ("end_lon", -180.0, 180.0),
+    ]
+    for field, min_val, max_val in coord_specs:
+        if not partial or field in data:
+            parsed = _parse_finite_coordinate(data.get(field), min_val, max_val)
+            if parsed is None:
+                return None, f"{field} must be a valid coordinate"
+            payload[field] = parsed
+
+    if not partial or "start_point_name" in data:
+        payload["start_point_name"] = str(data.get("start_point_name") or "").strip()[:200]
+
+    if not partial or "end_point_name" in data:
+        payload["end_point_name"] = str(data.get("end_point_name") or "").strip()[:200]
+
+    if "waypoints" in data or not partial:
+        raw_waypoints = data.get("waypoints")
+        if raw_waypoints is None:
+            raw_waypoints = []
+        if not isinstance(raw_waypoints, list):
+            return None, "waypoints must be a list"
+        waypoints = []
+        for wp in raw_waypoints[:25]:
+            if not isinstance(wp, (list, tuple)) or len(wp) < 2:
+                return None, "Each waypoint must be a [lat, lon] pair"
+            lat = _parse_finite_coordinate(wp[0], -90.0, 90.0)
+            lon = _parse_finite_coordinate(wp[1], -180.0, 180.0)
+            if lat is None or lon is None:
+                return None, "Each waypoint must contain valid coordinates"
+            waypoints.append([lat, lon])
+        payload["waypoints"] = waypoints
+
+    if not partial or "region" in data:
+        payload["region"] = str(data.get("region") or "").strip()[:64]
+
+    if "total_length_meters" in data:
+        raw_len = data.get("total_length_meters")
+        if raw_len is not None:
+            parsed_len = _parse_finite_coordinate(raw_len, 0.0, 1e8)
+            if parsed_len is None:
+                return None, "total_length_meters must be a non-negative number"
+            payload["total_length_meters"] = parsed_len
+        elif not partial:
+            payload["total_length_meters"] = 0.0
+    elif not partial:
+        payload["total_length_meters"] = 0.0
+
+    if not partial or "notes" in data:
+        payload["notes"] = str(data.get("notes") or "").strip()[:2000]
+
+    if partial and not payload:
+        return None, "No updatable fields provided"
+
+    return payload, None
+
+
+def saved_route_record_to_api(record):
+    raw_waypoints = record.get("waypoints")
+    waypoints = raw_waypoints if isinstance(raw_waypoints, list) else []
+    raw_length = record.get("total_length_meters")
+    total_length_meters = float(raw_length) if isinstance(raw_length, (int, float)) and math.isfinite(raw_length) else None
+    return {
+        "id": record.get("id"),
+        "name": record.get("name") or "Saved Route",
+        "start_lat": record.get("start_lat"),
+        "start_lon": record.get("start_lon"),
+        "end_lat": record.get("end_lat"),
+        "end_lon": record.get("end_lon"),
+        "start_point_name": record.get("start_point_name") or "",
+        "end_point_name": record.get("end_point_name") or "",
+        "waypoints": waypoints,
+        "region": record.get("region") or "",
+        "total_length_meters": total_length_meters,
+        "notes": record.get("notes") or "",
+        "created": record.get("created"),
+        "updated": record.get("updated"),
+        "user": record.get("user")
+    }
+
 def sanitize_navigation_route_update_payload(data):
     """Validate and normalize user-editable navigation route fields."""
     if not isinstance(data, dict):
@@ -7587,6 +7699,203 @@ def route_tuning_profiles_sync():
         "status": "success",
         "synced_profiles": synced_profiles,
         "deleted_profiles": deleted_profiles
+    }), 200
+
+
+@app.route("/api/saved-routes", methods=["GET", "POST", "OPTIONS"])
+def saved_routes():
+    if request.method == "OPTIONS":
+        return jsonify({}), 200
+
+    auth_header = request.headers.get("Authorization")
+    user_id = get_auth_user_id(auth_header)
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    pb_url = os.environ.get("POCKETBASE_URL", "http://127.0.0.1:8090")
+    headers = {"Authorization": auth_header} if auth_header else {}
+
+    if request.method == "GET":
+        try:
+            resp = requests.get(
+                f"{pb_url}/api/collections/saved_routes/records",
+                headers=headers,
+                params={
+                    "filter": f"user='{user_id}'",
+                    "perPage": 200
+                },
+                timeout=5
+            )
+            if resp.status_code == 200:
+                items = [saved_route_record_to_api(item) for item in resp.json().get("items", [])]
+                items.sort(key=lambda item: (item.get("updated") or item.get("created") or ""), reverse=True)
+                return jsonify(items)
+            return jsonify({"error": f"PocketBase returned {resp.status_code}: {resp.text}"}), resp.status_code
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    data = request.json or {}
+    payload, error = sanitize_saved_route_payload(data, partial=False)
+    if error:
+        return jsonify({"error": error}), 400
+    payload["user"] = user_id
+
+    try:
+        resp = requests.post(
+            f"{pb_url}/api/collections/saved_routes/records",
+            json=payload,
+            headers=headers,
+            timeout=5
+        )
+        if resp.status_code in [200, 201]:
+            return jsonify(saved_route_record_to_api(resp.json())), 201
+        return jsonify({"error": f"PocketBase returned {resp.status_code}: {resp.text}"}), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/saved-routes/<saved_route_id>", methods=["PATCH", "DELETE", "OPTIONS"])
+def saved_route_detail(saved_route_id):
+    if request.method == "OPTIONS":
+        return jsonify({}), 200
+
+    auth_header = request.headers.get("Authorization")
+    user_id = get_auth_user_id(auth_header)
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    pb_url = os.environ.get("POCKETBASE_URL", "http://127.0.0.1:8090")
+    headers = {"Authorization": auth_header} if auth_header else {}
+
+    try:
+        existing = requests.get(
+            f"{pb_url}/api/collections/saved_routes/records/{saved_route_id}",
+            headers=headers,
+            timeout=5
+        )
+        if existing.status_code != 200:
+            return jsonify({"error": "Saved route not found"}), 404
+        if existing.json().get("user") != user_id:
+            return jsonify({"error": "Forbidden"}), 403
+
+        if request.method == "DELETE":
+            resp = requests.delete(
+                f"{pb_url}/api/collections/saved_routes/records/{saved_route_id}",
+                headers=headers,
+                timeout=5
+            )
+            if resp.status_code in [200, 204]:
+                return jsonify({"status": "success"})
+            return jsonify({"error": f"PocketBase returned {resp.status_code}: {resp.text}"}), resp.status_code
+
+        payload, error = sanitize_saved_route_payload(request.json or {}, partial=True)
+        if error:
+            return jsonify({"error": error}), 400
+
+        resp = requests.patch(
+            f"{pb_url}/api/collections/saved_routes/records/{saved_route_id}",
+            json=payload,
+            headers=headers,
+            timeout=5
+        )
+        if resp.status_code == 200:
+            return jsonify(saved_route_record_to_api(resp.json()))
+        return jsonify({"error": f"PocketBase returned {resp.status_code}: {resp.text}"}), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/saved-routes/sync", methods=["POST", "OPTIONS"])
+def saved_routes_sync():
+    if request.method == "OPTIONS":
+        return jsonify({}), 200
+
+    auth_header = request.headers.get("Authorization")
+    user_id = get_auth_user_id(auth_header)
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.json or {}
+    routes = data.get("routes", [])
+    if not isinstance(routes, list):
+        return jsonify({"error": "routes must be a list"}), 400
+
+    pb_url = os.environ.get("POCKETBASE_URL", "http://127.0.0.1:8090")
+    headers = {"Authorization": auth_header} if auth_header else {}
+    synced_routes = []
+    deleted_routes = []
+
+    for item in routes:
+        if not isinstance(item, dict):
+            continue
+        local_id = item.get("local_id") or item.get("id")
+        server_id = item.get("server_id")
+        operation = item.get("operation") or ("delete" if item.get("deleted") else "upsert")
+
+        try:
+            if operation == "delete":
+                if server_id:
+                    resp = requests.delete(
+                        f"{pb_url}/api/collections/saved_routes/records/{server_id}",
+                        headers=headers,
+                        timeout=5
+                    )
+                    if resp.status_code not in [200, 204, 404]:
+                        print(f"[-] Failed to delete saved route {server_id}: {resp.status_code} {resp.text}")
+                        continue
+                deleted_routes.append({"local_id": local_id, "server_id": server_id})
+                continue
+
+            payload, error = sanitize_saved_route_payload(item, partial=False)
+            if error:
+                print(f"[-] Invalid saved route {local_id}: {error}")
+                continue
+            payload["user"] = user_id
+
+            if server_id:
+                existing = requests.get(
+                    f"{pb_url}/api/collections/saved_routes/records/{server_id}",
+                    headers=headers,
+                    timeout=5
+                )
+                if existing.status_code == 200 and existing.json().get("user") == user_id:
+                    resp = requests.patch(
+                        f"{pb_url}/api/collections/saved_routes/records/{server_id}",
+                        json=payload,
+                        headers=headers,
+                        timeout=5
+                    )
+                else:
+                    resp = requests.post(
+                        f"{pb_url}/api/collections/saved_routes/records",
+                        json=payload,
+                        headers=headers,
+                        timeout=5
+                    )
+            else:
+                resp = requests.post(
+                    f"{pb_url}/api/collections/saved_routes/records",
+                    json=payload,
+                    headers=headers,
+                    timeout=5
+                )
+
+            if resp.status_code in [200, 201]:
+                record = saved_route_record_to_api(resp.json())
+                synced_routes.append({
+                    "local_id": local_id,
+                    "server_id": record.get("id"),
+                    "route": record
+                })
+            else:
+                print(f"[-] Failed to sync saved route {local_id}: {resp.status_code} {resp.text}")
+        except Exception as e:
+            print(f"[-] Error syncing saved route {local_id}: {e}")
+
+    return jsonify({
+        "status": "success",
+        "synced_routes": synced_routes,
+        "deleted_routes": deleted_routes
     }), 200
 
 @app.route("/api/navigation/sync", methods=["POST", "OPTIONS"])
