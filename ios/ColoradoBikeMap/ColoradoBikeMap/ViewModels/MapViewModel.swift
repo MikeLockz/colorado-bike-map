@@ -29,6 +29,10 @@ class MapViewModel {
     var savedRoutes: [SavedRoute] = []
     var activeSavedRouteId: String? = nil
     var activeSavedRouteName: String? = nil
+    var isSharingRoute: Bool = false
+    var isViewingSharedRoute: Bool = false
+    private var activeSharedWeightsOverride: [String: Double]? = nil
+    private var activeSharedOffsetsOverride: [String: Double]? = nil
     var homeLocation: HomeLocation?
     var homeLocationError: String?
     var isSavingHomeLocation: Bool = false
@@ -508,6 +512,7 @@ class MapViewModel {
         selectedPresetName = preset.name
         activeSavedRouteId = nil
         activeSavedRouteName = nil
+        clearSharedRouteViewState()
         selectedDestinationName = nil
 
         if preset.routeType == "playgrounds" {
@@ -563,6 +568,7 @@ class MapViewModel {
         selectedPresetName = nil // clear preset selection
         activeSavedRouteId = nil
         activeSavedRouteName = nil
+        clearSharedRouteViewState()
         
         // Trigger routing
         Task {
@@ -579,6 +585,7 @@ class MapViewModel {
         startGeocodeTask?.cancel()
         activeSavedRouteId = nil
         activeSavedRouteName = nil
+        clearSharedRouteViewState()
         
         if let home = homeLocation,
            coordinateDistance(coordinate, to: home.coordinate) <= 20 {
@@ -618,6 +625,7 @@ class MapViewModel {
         selectedPresetName = nil
         activeSavedRouteId = nil
         activeSavedRouteName = nil
+        clearSharedRouteViewState()
         selectedPlayground = nil
         
         if let home = homeLocation,
@@ -658,6 +666,7 @@ class MapViewModel {
         selectedPresetName = nil
         activeSavedRouteId = nil
         activeSavedRouteName = nil
+        clearSharedRouteViewState()
         
         if let startName {
             selectedStartName = startName
@@ -705,6 +714,7 @@ class MapViewModel {
         selectedPresetName = nil
         activeSavedRouteId = nil
         activeSavedRouteName = nil
+        clearSharedRouteViewState()
         selectedPlayground = nil
         
         let trimmedName = destinationName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -959,7 +969,16 @@ class MapViewModel {
         isSavingHomeLocation = false
     }
 
+    var effectiveRoutingWeights: [String: Double] {
+        activeSharedWeightsOverride ?? weights
+    }
+
+    var effectiveRoutingOffsets: [String: Double] {
+        activeSharedOffsetsOverride ?? routeOffsets
+    }
+
     func resetWeights() {
+        clearSharedRouteViewState()
         self.weights = defaultRouteWeights()
         self.routeOffsets = [:]
         
@@ -1050,6 +1069,8 @@ class MapViewModel {
 
     @MainActor
     func applyRouteTuningProfile(_ profile: RouteTuningProfile?) {
+        activeSharedWeightsOverride = nil
+        activeSharedOffsetsOverride = nil
         guard let profile else {
             activeRouteTuningProfileId = nil
             UserDefaults.standard.removeObject(forKey: "active_route_tuning_profile_id")
@@ -1328,6 +1349,7 @@ class MapViewModel {
     }
 
     func selectSavedRoute(_ route: SavedRoute) {
+        clearSharedRouteViewState()
         if !unifiedRoutingEnabled && !route.region.isEmpty && activeRegionId != route.region {
             setActiveRegion(route.region, manual: true)
         }
@@ -1349,6 +1371,261 @@ class MapViewModel {
         startLocation = route.startCoordinate
         endLocation = route.endCoordinate
         waypoints = route.waypointCoordinates
+
+        Task {
+            await fetchRoute()
+        }
+    }
+
+    // MARK: - Public Route Sharing
+
+    func clearSharedRouteViewState() {
+        isViewingSharedRoute = false
+        activeSharedWeightsOverride = nil
+        activeSharedOffsetsOverride = nil
+    }
+
+    private func sharePublicOrigin() -> String {
+        let base = apiService.getBaseURL().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if base.contains("localhost") || base.contains("127.0.0.1") {
+            return base
+        }
+        return "https://bike.lockdev.com"
+    }
+
+    func buildStatelessShareURL(
+        name: String,
+        startLat: Double,
+        startLon: Double,
+        endLat: Double,
+        endLon: Double,
+        startPointName: String,
+        endPointName: String,
+        waypoints: [[Double]],
+        region: String
+    ) -> URL? {
+        guard var components = URLComponents(string: sharePublicOrigin() + "/") else { return nil }
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "start", value: String(format: "%.6f,%.6f", startLat, startLon)),
+            URLQueryItem(name: "end", value: String(format: "%.6f,%.6f", endLat, endLon)),
+        ]
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            items.append(URLQueryItem(name: "name", value: String(trimmedName.prefix(160))))
+        }
+        let trimmedStart = startPointName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedStart.isEmpty {
+            items.append(URLQueryItem(name: "sn", value: String(trimmedStart.prefix(200))))
+        }
+        let trimmedEnd = endPointName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedEnd.isEmpty {
+            items.append(URLQueryItem(name: "en", value: String(trimmedEnd.prefix(200))))
+        }
+        if !waypoints.isEmpty {
+            let encodedWaypoints = waypoints.prefix(25).compactMap { wp -> String? in
+                guard wp.count >= 2 else { return nil }
+                return String(format: "%.6f,%.6f", wp[0], wp[1])
+            }.joined(separator: ";")
+            if !encodedWaypoints.isEmpty {
+                items.append(URLQueryItem(name: "wp", value: encodedWaypoints))
+            }
+        }
+        if !region.isEmpty {
+            items.append(URLQueryItem(name: "region", value: String(region.prefix(64))))
+        }
+        components.queryItems = items
+        return components.url
+    }
+
+    @MainActor
+    func createShareURLForCurrentRoute() async -> URL? {
+        guard let start = startLocation, let end = endLocation else { return nil }
+        let startLabel = selectedStartName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let endLabel = (selectedDestinationName ?? selectedPlayground?.name)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let waypointPairs = waypoints.map { [$0.latitude, $0.longitude] }
+        let routeName = suggestedSavedRouteName()
+        let activeWeights = activeSharedWeightsOverride ?? weights
+        let activeOffsets = activeSharedOffsetsOverride ?? routeOffsets
+
+        return await createShareURL(
+            payload: SharedRouteCreatePayload(
+                name: routeName,
+                startLat: start.latitude,
+                startLon: start.longitude,
+                endLat: end.latitude,
+                endLon: end.longitude,
+                startPointName: startLabel,
+                endPointName: endLabel,
+                waypoints: waypointPairs,
+                region: activeRegionId,
+                weights: activeWeights.isEmpty ? nil : activeWeights,
+                offsets: activeOffsets.isEmpty ? nil : activeOffsets,
+                totalLengthMeters: routeResponse?.totalLengthMeters,
+                elevationGainMeters: routeResponse?.elevationSummary?.totalAscentMeters
+            )
+        )
+    }
+
+    @MainActor
+    func createShareURL(for savedRoute: SavedRoute) async -> URL? {
+        await createShareURL(
+            payload: SharedRouteCreatePayload(
+                name: savedRoute.name,
+                startLat: savedRoute.startLat,
+                startLon: savedRoute.startLon,
+                endLat: savedRoute.endLat,
+                endLon: savedRoute.endLon,
+                startPointName: savedRoute.startPointName,
+                endPointName: savedRoute.endPointName,
+                waypoints: savedRoute.waypoints,
+                region: savedRoute.region.isEmpty ? activeRegionId : savedRoute.region,
+                weights: weights.isEmpty ? nil : weights,
+                offsets: routeOffsets.isEmpty ? nil : routeOffsets,
+                totalLengthMeters: savedRoute.totalLengthMeters,
+                elevationGainMeters: nil
+            )
+        )
+    }
+
+    @MainActor
+    private func createShareURL(payload: SharedRouteCreatePayload) async -> URL? {
+        isSharingRoute = true
+        defer { isSharingRoute = false }
+
+        do {
+            let shared = try await apiService.createSharedRoute(payload)
+            if !shared.shareToken.isEmpty,
+               let url = URL(string: "\(sharePublicOrigin())/?share=\(shared.shareToken)") {
+                return url
+            }
+            if let fallbackUrl = URL(string: shared.shareUrl) {
+                return fallbackUrl
+            }
+        } catch {
+            print("Failed to create short share URL, falling back to stateless link: \(error.localizedDescription)")
+        }
+
+        return buildStatelessShareURL(
+            name: payload.name,
+            startLat: payload.startLat,
+            startLon: payload.startLon,
+            endLat: payload.endLat,
+            endLon: payload.endLon,
+            startPointName: payload.startPointName,
+            endPointName: payload.endPointName,
+            waypoints: payload.waypoints,
+            region: payload.region
+        )
+    }
+
+    @MainActor
+    @discardableResult
+    func handleIncomingShareURL(_ url: URL) async -> Bool {
+        if !isConfigLoaded {
+            await loadConfiguration()
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        let queryItems = components.queryItems ?? []
+        let lookup: [String: String] = Dictionary(
+            queryItems.compactMap { item in
+                guard let value = item.value else { return nil }
+                return (item.name, value)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        if let token = lookup["share"]?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            do {
+                let shared = try await apiService.fetchSharedRoute(token: token)
+                applySharedRoute(
+                    name: shared.name,
+                    start: shared.startCoordinate,
+                    end: shared.endCoordinate,
+                    startName: shared.startPointName,
+                    endName: shared.endPointName,
+                    waypoints: shared.waypointCoordinates,
+                    region: shared.region,
+                    weights: shared.weights,
+                    offsets: shared.offsets
+                )
+                return true
+            } catch {
+                print("Failed to load incoming shared route \(token): \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        if let startRaw = lookup["start"],
+           let endRaw = lookup["end"],
+           let startCoord = parseCoordinateText(startRaw),
+           let endCoord = parseCoordinateText(endRaw) {
+            let wpCoords: [CLLocationCoordinate2D] = (lookup["wp"] ?? "")
+                .split(separator: ";")
+                .prefix(25)
+                .compactMap { parseCoordinateText(String($0)) }
+            var parsedWeights: [String: Double]? = nil
+            if let rawW = lookup["w"], !rawW.isEmpty {
+                var merged = defaultRouteWeights()
+                var hadAny = false
+                for pair in rawW.split(separator: ",").prefix(24) {
+                    let parts = pair.split(separator: ":", maxSplits: 1)
+                    if parts.count == 2, let val = Double(parts[1].trimmingCharacters(in: .whitespaces)) {
+                        merged[String(parts[0].trimmingCharacters(in: .whitespaces))] = val
+                        hadAny = true
+                    }
+                }
+                if hadAny { parsedWeights = merged }
+            }
+            applySharedRoute(
+                name: lookup["name"] ?? "Shared Bike Route",
+                start: startCoord,
+                end: endCoord,
+                startName: lookup["sn"] ?? "",
+                endName: lookup["en"] ?? "",
+                waypoints: wpCoords,
+                region: lookup["region"] ?? "",
+                weights: parsedWeights,
+                offsets: nil
+            )
+            return true
+        }
+
+        return false
+    }
+
+    @MainActor
+    private func applySharedRoute(
+        name: String,
+        start: CLLocationCoordinate2D,
+        end: CLLocationCoordinate2D,
+        startName: String,
+        endName: String,
+        waypoints: [CLLocationCoordinate2D],
+        region: String,
+        weights: [String: Double]?,
+        offsets: [String: Double]?
+    ) {
+        if !unifiedRoutingEnabled && !region.isEmpty && activeRegionId != region {
+            setActiveRegion(region, manual: true)
+        }
+        startGeocodeTask?.cancel()
+        endGeocodeTask?.cancel()
+        selectedPlayground = nil
+        selectedPresetName = nil
+        activeSavedRouteId = nil
+        isWeightsLocked = false
+        routeResponse = nil
+        routingError = nil
+
+        isViewingSharedRoute = true
+        activeSharedWeightsOverride = (weights?.isEmpty == false) ? weights : nil
+        activeSharedOffsetsOverride = (offsets?.isEmpty == false) ? offsets : nil
+        activeSavedRouteName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Shared Bike Route" : name
+        selectedStartName = startName.isEmpty ? String(format: "%.4f, %.4f", start.latitude, start.longitude) : startName
+        selectedDestinationName = endName.isEmpty ? String(format: "%.4f, %.4f", end.latitude, end.longitude) : endName
+        startLocation = start
+        endLocation = end
+        self.waypoints = waypoints
 
         Task {
             await fetchRoute()
@@ -1539,6 +1816,8 @@ class MapViewModel {
         
         // Build waypoints coordinate array
         let wpsArray = waypoints.map { [$0.latitude, $0.longitude] }
+        let effectiveWeights = activeSharedWeightsOverride ?? weights
+        let effectiveOffsets = activeSharedOffsetsOverride ?? routeOffsets
         
         let request = RouteRequest(
             region: activeRegionId,
@@ -1547,8 +1826,8 @@ class MapViewModel {
             endLat: end.latitude,
             endLon: end.longitude,
             waypoints: wpsArray,
-            weights: weights,
-            offsets: routeOffsets
+            weights: effectiveWeights,
+            offsets: effectiveOffsets
         )
         
         do {

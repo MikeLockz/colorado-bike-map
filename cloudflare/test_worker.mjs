@@ -278,3 +278,63 @@ test("map styles, tilejson, vector tiles, health, and fail-closed paths", async 
   assert.equal(rootResp.headers.get("X-Content-Type-Options"), "nosniff");
   assert.equal(rootResp.headers.get("X-Bike-Edge"), "cloudflare-assets");
 });
+
+test("shared route URLs inject Open Graph and iMessage image preview meta tags", async () => {
+  const sampleHtml = [
+    "<!DOCTYPE html>",
+    "<html><head>",
+    "<title>Colorado Bike Map</title>",
+    "<!-- OG_TAGS_START -->",
+    '<meta property="og:title" content="Colorado Bike Map">',
+    "<!-- OG_TAGS_END -->",
+    "</head><body>ok</body></html>",
+  ].join("\n");
+
+  const env = {
+    PUBLIC_ORIGIN: "https://bike.lockdev.com",
+    ASSETS: {
+      async fetch() {
+        return new Response(sampleHtml, {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      },
+    },
+    async SHARED_ROUTE_FETCHER(req) {
+      assert.equal(req.url, "https://bike.lockdev.com/api/shared-routes/AbCdEf123456");
+      return new Response(
+        JSON.stringify({
+          share_token: "AbCdEf123456",
+          name: 'Creek "Morning" Ride',
+          start_point_name: "Home",
+          end_point_name: "Valmont Bike Park",
+          total_length_meters: 6759.2,
+          elevation_gain_meters: 44.2,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  };
+
+  // Token-based shared link
+  const tokenResp = await worker.fetch(new Request("https://bike.lockdev.com/?share=AbCdEf123456"), env);
+  assert.equal(tokenResp.status, 200);
+  assert.equal(tokenResp.headers.get("X-Bike-Edge"), "cloudflare-shared-og");
+  const tokenHtml = await tokenResp.text();
+  assert.ok(tokenHtml.includes('property="og:image" content="https://bike.lockdev.com/api/shared-routes/AbCdEf123456/preview.png"'));
+  assert.ok(tokenHtml.includes('name="twitter:card" content="summary_large_image"'));
+  assert.ok(tokenHtml.includes("Creek &quot;Morning&quot; Ride · 4.2 mi — Colorado Bike Map"));
+  assert.ok(tokenHtml.includes("Home → Valmont Bike Park · 4.2 mi · ↑ 145 ft"));
+
+  // Stateless fallback link (including $& in route name to verify safe replacement)
+  const statelessResp = await worker.fetch(
+    new Request("https://bike.lockdev.com/?start=40.015,-105.270&end=40.030,-105.234&name=Quick+%24%26+Ride&sn=Pearl+St&en=Valmont"),
+    env,
+  );
+  assert.equal(statelessResp.status, 200);
+  assert.equal(statelessResp.headers.get("X-Bike-Edge"), "cloudflare-shared-og");
+  const statelessHtml = await statelessResp.text();
+  assert.ok(statelessHtml.includes("https://bike.lockdev.com/api/route-preview.png?start=40.015%2C-105.270&amp;end=40.030%2C-105.234"));
+  assert.ok(statelessHtml.includes("<title>Quick $&amp; Ride — Colorado Bike Map</title>"));
+  assert.ok(!statelessHtml.includes("<title>Quick <title>"));
+});

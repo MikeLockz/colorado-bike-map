@@ -458,4 +458,32 @@ struct ColoradoBikeMapTests {
         #expect(viewModel.matchingSavedRoute == nil)
     }
 
+    @MainActor @Test func mapViewModelBuildsAndParsesStatelessShareURLWithoutAccount() async throws {
+        let viewModel = MapViewModel()
+        viewModel.pocketbaseToken = nil
+        viewModel.currentUserId = nil
+
+        let url = try #require(viewModel.buildStatelessShareURL(
+            name: "Creek Ride",
+            startLat: 40.015,
+            startLon: -105.270,
+            endLat: 40.030,
+            endLon: -105.234,
+            startPointName: "Pearl St",
+            endPointName: "Valmont Bike Park",
+            waypoints: [[40.021, -105.252]],
+            region: "boulder"
+        ))
+        #expect(url.absoluteString.contains("start=40.015000,-105.270000"))
+        #expect(url.absoluteString.contains("end=40.030000,-105.234000"))
+
+        let handled = await viewModel.handleIncomingShareURL(url)
+        #expect(handled == true)
+        #expect(viewModel.isViewingSharedRoute == true)
+        #expect(viewModel.activeSavedRouteName == "Creek Ride")
+        #expect(viewModel.selectedStartName == "Pearl St")
+        #expect(viewModel.selectedDestinationName == "Valmont Bike Park")
+        #expect(viewModel.waypoints.count == 1)
+    }
+
 }

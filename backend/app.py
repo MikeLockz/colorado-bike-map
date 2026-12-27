@@ -8,7 +8,9 @@ import difflib
 import threading
 import hashlib
 import hmac
+import secrets
 import time
+from collections import OrderedDict
 
 try:
     import requests
@@ -28,6 +30,7 @@ except ImportError as e:
 
 app = Flask(__name__)
 
+from route_preview import render_route_preview_png
 from graph_cache import (
     GRAPH_BUILD_VERSION,
     REGIONS,
@@ -302,6 +305,10 @@ METRIC_ENDPOINT_MAP = {
     "saved_routes": "saved_routes",
     "saved_route_detail": "saved_routes",
     "saved_routes_sync": "saved_routes",
+    "shared_routes": "shared_routes",
+    "shared_route_detail": "shared_routes",
+    "shared_route_preview": "shared_routes",
+    "stateless_route_preview": "shared_routes",
     "api_health": "health",
     "graph_status": "graph_status",
     "pocketbase_status": "pocketbase_status",
@@ -7909,6 +7916,455 @@ def saved_routes_sync():
         "synced_routes": synced_routes,
         "deleted_routes": deleted_routes
     }), 200
+
+
+SHARE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_SHARED_PREVIEW_CACHE = OrderedDict()
+_SHARED_PREVIEW_CACHE_LOCK = threading.Lock()
+_SHARED_PREVIEW_CACHE_MAX = 128
+_PREVIEW_RENDER_SEMAPHORE = threading.BoundedSemaphore(4)
+_TRUSTED_SHARE_HOSTS = {"bike.lockdev.com"}
+
+
+def _get_public_origin():
+    configured = (os.environ.get("PUBLIC_ORIGIN") or "").strip().rstrip("/")
+    if configured.startswith("https://") or configured.startswith("http://"):
+        return configured
+    raw_host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(",")[0].strip().lower()
+    host_only = raw_host.split(":", 1)[0]
+    if host_only in _TRUSTED_SHARE_HOSTS:
+        return f"https://{raw_host}"
+    if host_only in {"localhost", "127.0.0.1"}:
+        proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "http").split(",")[0].strip().lower()
+        proto = "https" if proto == "https" else "http"
+        return f"{proto}://{raw_host}"
+    return "https://bike.lockdev.com"
+
+
+def _cache_get_preview(key):
+    with _SHARED_PREVIEW_CACHE_LOCK:
+        val = _SHARED_PREVIEW_CACHE.get(key)
+        if val is not None:
+            _SHARED_PREVIEW_CACHE.move_to_end(key)
+        return val
+
+
+def _cache_put_preview(key, png_bytes):
+    with _SHARED_PREVIEW_CACHE_LOCK:
+        _SHARED_PREVIEW_CACHE[key] = png_bytes
+        _SHARED_PREVIEW_CACHE.move_to_end(key)
+        while len(_SHARED_PREVIEW_CACHE) > _SHARED_PREVIEW_CACHE_MAX:
+            _SHARED_PREVIEW_CACHE.popitem(last=False)
+
+
+def _compute_route_geometry_for_share(start_lat, start_lon, end_lat, end_lon, waypoints=None, weights=None, region_id=None):
+    """Best-effort internal route computation for share metadata and preview rendering."""
+    try:
+        waypoints = waypoints or []
+        custom_weights, weights_error = validate_route_weights(weights)
+        if weights_error:
+            custom_weights = dict(DEFAULT_WEIGHTS)
+        route_point_details = [
+            parse_route_point((start_lat, start_lon), "start"),
+            *[parse_route_point(wp, "waypoint", index) for index, wp in enumerate(waypoints)],
+            parse_route_point((end_lat, end_lon), "destination"),
+        ]
+        resolved_region, resolution_error = resolve_route_region(route_point_details, region_id)
+        if resolution_error:
+            return [], None, None
+        graph = region_graphs.graph_for(resolved_region)
+        if graph is None:
+            return [], None, None
+
+        route_points = [(pt["lat"], pt["lon"]) for pt in route_point_details]
+        if _is_rust_graph(graph):
+            rust_res = graph.route(
+                route_points,
+                {k: float(v) for k, v in custom_weights.items()},
+                MAX_ROUTE_SNAP_DISTANCE_METERS,
+            )
+            if not rust_res.get("ok"):
+                return [], None, None
+            segments = rust_res["segments"]
+            total_length = float(rust_res["total_length_meters"])
+        else:
+            edge_weight = make_edge_weight(custom_weights)
+            min_edge_multiplier = compute_min_edge_multiplier(custom_weights)
+            segments = []
+            total_length = 0.0
+            for p in range(len(route_points) - 1):
+                sub_start_node, sub_start_dist = find_nearest_node(graph, route_points[p])
+                sub_end_node, sub_end_dist = find_nearest_node(graph, route_points[p + 1])
+                if (
+                    sub_start_node is None
+                    or sub_end_node is None
+                    or sub_start_dist > MAX_ROUTE_SNAP_DISTANCE_METERS
+                    or sub_end_dist > MAX_ROUTE_SNAP_DISTANCE_METERS
+                ):
+                    return [], None, None
+                heuristic = make_astar_heuristic(graph, sub_end_node, min_edge_multiplier)
+                path_nodes = nx.astar_path(graph, source=sub_start_node, target=sub_end_node, heuristic=heuristic, weight=edge_weight)
+                for i in range(len(path_nodes) - 1):
+                    u, v = path_nodes[i], path_nodes[i + 1]
+                    edge_data = graph.get_edge_data(u, v) or {}
+                    length = float(edge_data.get("length", 0.0))
+                    total_length += length
+                    segments.append({
+                        "coords": [
+                            [graph.nodes[u]["lat"], graph.nodes[u]["lon"]],
+                            [graph.nodes[v]["lat"], graph.nodes[v]["lon"]],
+                        ],
+                        "type": edge_data.get("type", "residential"),
+                        "name": edge_data.get("name", "Unnamed Path"),
+                        "length": length,
+                    })
+
+        elevation_summary, _ = build_route_elevation_data(segments)
+        elev_gain = None
+        if isinstance(elevation_summary, dict):
+            raw_gain = elevation_summary.get("total_ascent_meters") or elevation_summary.get("ascent_meters")
+            if isinstance(raw_gain, (int, float)) and math.isfinite(raw_gain):
+                elev_gain = float(raw_gain)
+        return segments, total_length, elev_gain
+    except Exception as e:
+        print(f"[-] Share route geometry computation skipped: {e}")
+        return [], None, None
+
+
+def sanitize_shared_route_payload(data):
+    """Validate and normalize public shared-route creation payloads."""
+    if not isinstance(data, dict):
+        return None, "Invalid JSON payload"
+
+    normalized_input = dict(data)
+    if not str(normalized_input.get("name") or "").strip():
+        start_name = str(normalized_input.get("start_point_name") or "").strip()
+        end_name = str(normalized_input.get("end_point_name") or "").strip()
+        if start_name and end_name:
+            normalized_input["name"] = f"{start_name} to {end_name}"[:160]
+        elif end_name:
+            normalized_input["name"] = end_name[:160]
+        else:
+            normalized_input["name"] = "Shared Bike Route"
+
+    payload, error = sanitize_saved_route_payload(normalized_input, partial=False)
+    if error:
+        return None, error
+
+    raw_weights = data.get("weights")
+    if raw_weights is not None:
+        if not isinstance(raw_weights, dict):
+            return None, "weights must be an object"
+        validated_weights, weights_error = validate_route_weights(raw_weights)
+        if weights_error:
+            return None, weights_error
+        payload["weights"] = validated_weights
+    else:
+        payload["weights"] = {}
+
+    raw_offsets = data.get("offsets")
+    if raw_offsets is not None:
+        if not isinstance(raw_offsets, dict):
+            return None, "offsets must be an object"
+        offsets = {}
+        for key, value in raw_offsets.items():
+            if not isinstance(key, str):
+                continue
+            numeric = clamp_number(value, -1000.0, 1000.0)
+            if numeric is not None:
+                offsets[key[:64]] = numeric
+        payload["offsets"] = offsets
+    else:
+        payload["offsets"] = {}
+
+    raw_elev = data.get("elevation_gain_meters")
+    if raw_elev is not None:
+        parsed_elev = _parse_finite_coordinate(raw_elev, 0.0, 1e6)
+        if parsed_elev is None:
+            return None, "elevation_gain_meters must be a non-negative number"
+        payload["elevation_gain_meters"] = parsed_elev
+    else:
+        payload["elevation_gain_meters"] = 0.0
+
+    return payload, None
+
+
+def shared_route_record_to_api(record, base_origin=None):
+    token = record.get("share_token") or ""
+    raw_waypoints = record.get("waypoints")
+    waypoints = raw_waypoints if isinstance(raw_waypoints, list) else []
+    raw_length = record.get("total_length_meters")
+    total_length_meters = float(raw_length) if isinstance(raw_length, (int, float)) and math.isfinite(raw_length) and raw_length > 0 else None
+    raw_elev = record.get("elevation_gain_meters")
+    elevation_gain_meters = float(raw_elev) if isinstance(raw_elev, (int, float)) and math.isfinite(raw_elev) and raw_elev > 0 else None
+    origin = (base_origin or "").rstrip("/")
+    share_url = f"{origin}/?share={token}" if origin and token else f"/?share={token}"
+    preview_url = f"{origin}/api/shared-routes/{token}/preview.png" if origin and token else f"/api/shared-routes/{token}/preview.png"
+    return {
+        "share_token": token,
+        "share_url": share_url,
+        "preview_image_url": preview_url,
+        "name": record.get("name") or "Shared Bike Route",
+        "start_lat": record.get("start_lat"),
+        "start_lon": record.get("start_lon"),
+        "end_lat": record.get("end_lat"),
+        "end_lon": record.get("end_lon"),
+        "start_point_name": record.get("start_point_name") or "",
+        "end_point_name": record.get("end_point_name") or "",
+        "waypoints": waypoints,
+        "region": record.get("region") or "",
+        "weights": record.get("weights") if isinstance(record.get("weights"), dict) else {},
+        "offsets": record.get("offsets") if isinstance(record.get("offsets"), dict) else {},
+        "total_length_meters": total_length_meters,
+        "elevation_gain_meters": elevation_gain_meters,
+        "notes": record.get("notes") or "",
+        "created": record.get("created"),
+    }
+
+
+def _fetch_shared_route_record(pb_url, share_token):
+    if not SHARE_TOKEN_RE.match(share_token or ""):
+        return None, 400
+    resp = requests.get(
+        f"{pb_url}/api/collections/shared_routes/records",
+        params={
+            "filter": f"share_token='{share_token}'",
+            "perPage": 1,
+        },
+        timeout=5,
+    )
+    if resp.status_code != 200:
+        return None, resp.status_code
+    items = resp.json().get("items") or []
+    if not items:
+        return None, 404
+    return items[0], 200
+
+
+@app.route("/api/shared-routes", methods=["POST", "OPTIONS"])
+def shared_routes():
+    if request.method == "OPTIONS":
+        return jsonify({}), 200
+
+    data = request.json or {}
+    payload, error = sanitize_shared_route_payload(data)
+    if error:
+        return jsonify({"error": error}), 400
+
+    # Always prefer authoritative server-computed distance & elevation when graph is ready
+    _, computed_len, computed_elev = _compute_route_geometry_for_share(
+        payload["start_lat"],
+        payload["start_lon"],
+        payload["end_lat"],
+        payload["end_lon"],
+        waypoints=payload.get("waypoints"),
+        weights=payload.get("weights") or None,
+        region_id=payload.get("region") or None,
+    )
+    if computed_len:
+        payload["total_length_meters"] = round(computed_len, 1)
+    if computed_elev is not None:
+        payload["elevation_gain_meters"] = round(computed_elev, 1)
+
+    payload["share_token"] = secrets.token_urlsafe(12)
+    pb_url = os.environ.get("POCKETBASE_URL", "http://127.0.0.1:8090")
+
+    try:
+        resp = requests.post(
+            f"{pb_url}/api/collections/shared_routes/records",
+            json=payload,
+            timeout=5,
+        )
+        if resp.status_code in [200, 201]:
+            return jsonify(shared_route_record_to_api(resp.json(), base_origin=_get_public_origin())), 201
+        return jsonify({"error": f"PocketBase returned {resp.status_code}: {resp.text}"}), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/shared-routes/<share_token>", methods=["GET", "OPTIONS"])
+def shared_route_detail(share_token):
+    if request.method == "OPTIONS":
+        return jsonify({}), 200
+
+    pb_url = os.environ.get("POCKETBASE_URL", "http://127.0.0.1:8090")
+    try:
+        record, status = _fetch_shared_route_record(pb_url, share_token)
+        if status == 400:
+            return jsonify({"error": "Invalid share token"}), 400
+        if status == 404 or not record:
+            return jsonify({"error": "Shared route not found"}), 404
+        if status != 200:
+            return jsonify({"error": f"PocketBase returned {status}"}), status
+        resp = jsonify(shared_route_record_to_api(record, base_origin=_get_public_origin()))
+        resp.headers["Cache-Control"] = "public, max-age=3600"
+        return resp
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/shared-routes/<share_token>/preview.png", methods=["GET", "HEAD"])
+def shared_route_preview(share_token):
+    if not SHARE_TOKEN_RE.match(share_token or ""):
+        return jsonify({"error": "Invalid share token"}), 400
+
+    cache_key = f"token:{share_token}"
+    png_bytes = _cache_get_preview(cache_key)
+    if png_bytes is None:
+        pb_url = os.environ.get("POCKETBASE_URL", "http://127.0.0.1:8090")
+        try:
+            record, status = _fetch_shared_route_record(pb_url, share_token)
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+        if status == 404 or not record:
+            return jsonify({"error": "Shared route not found"}), 404
+        if status != 200:
+            return jsonify({"error": f"PocketBase returned {status}"}), status
+
+        if not _PREVIEW_RENDER_SEMAPHORE.acquire(timeout=5):
+            return jsonify({"error": "Preview renderer busy, please retry"}), 503
+        try:
+            route = shared_route_record_to_api(record)
+            segments, computed_len, computed_elev = _compute_route_geometry_for_share(
+                route["start_lat"],
+                route["start_lon"],
+                route["end_lat"],
+                route["end_lon"],
+                waypoints=route["waypoints"],
+                weights=route["weights"] or None,
+                region_id=route["region"] or None,
+            )
+            png_bytes = render_route_preview_png(
+                name=route["name"],
+                start_lat=route["start_lat"],
+                start_lon=route["start_lon"],
+                end_lat=route["end_lat"],
+                end_lon=route["end_lon"],
+                start_point_name=route["start_point_name"],
+                end_point_name=route["end_point_name"],
+                waypoints=route["waypoints"],
+                segments=segments,
+                total_length_meters=computed_len or route["total_length_meters"],
+                elevation_gain_meters=computed_elev or route["elevation_gain_meters"],
+            )
+            if segments:
+                _cache_put_preview(cache_key, png_bytes)
+        finally:
+            _PREVIEW_RENDER_SEMAPHORE.release()
+
+    headers = {
+        "Content-Type": "image/png",
+        "Content-Length": str(len(png_bytes)),
+        "Cache-Control": "public, max-age=86400, immutable",
+    }
+    if request.method == "HEAD":
+        return Response(b"", status=200, headers=headers)
+    return Response(png_bytes, status=200, headers=headers)
+
+
+def _parse_lat_lon_query_param(raw):
+    if not raw:
+        return None
+    parts = str(raw).split(",")
+    if len(parts) != 2:
+        return None
+    lat = _parse_finite_coordinate(parts[0].strip(), -90.0, 90.0)
+    lon = _parse_finite_coordinate(parts[1].strip(), -180.0, 180.0)
+    if lat is None or lon is None:
+        return None
+    return lat, lon
+
+
+def _parse_compact_weights_param(raw):
+    if not raw:
+        return None
+    parsed = {}
+    for pair in str(raw).split(",")[:24]:
+        if ":" not in pair:
+            continue
+        k, v = pair.split(":", 1)
+        k = k.strip()
+        if not k:
+            continue
+        try:
+            num = float(v.strip())
+        except ValueError:
+            continue
+        if math.isfinite(num):
+            parsed[k] = num
+    if not parsed:
+        return None
+    validated, err = validate_route_weights(parsed)
+    return None if err else validated
+
+
+@app.route("/api/route-preview.png", methods=["GET", "HEAD"])
+def stateless_route_preview():
+    start = _parse_lat_lon_query_param(request.args.get("start"))
+    end = _parse_lat_lon_query_param(request.args.get("end"))
+    if not start or not end:
+        return jsonify({"error": "Valid start and end query coordinates are required"}), 400
+
+    name = str(request.args.get("name") or "").strip()[:160]
+    start_name = str(request.args.get("sn") or "").strip()[:200]
+    end_name = str(request.args.get("en") or "").strip()[:200]
+    region = str(request.args.get("region") or "").strip()[:64] or None
+    custom_weights = _parse_compact_weights_param(request.args.get("w"))
+    waypoints = []
+    raw_wp = str(request.args.get("wp") or "").strip()
+    if raw_wp:
+        for item in raw_wp.split(";")[:10]:
+            parsed = _parse_lat_lon_query_param(item)
+            if parsed:
+                waypoints.append([parsed[0], parsed[1]])
+
+    if not name:
+        if start_name and end_name:
+            name = f"{start_name} to {end_name}"[:160]
+        elif end_name:
+            name = end_name[:160]
+        else:
+            name = "Shared Bike Route"
+
+    weights_sig = ",".join(f"{k}:{v}" for k, v in sorted((custom_weights or {}).items()))
+    cache_key = f"stateless:{start[0]:.5f},{start[1]:.5f}:{end[0]:.5f},{end[1]:.5f}:{name}:{start_name}:{end_name}:{raw_wp}:{region or ''}:{weights_sig}"
+    png_bytes = _cache_get_preview(cache_key)
+    if png_bytes is None:
+        if not _PREVIEW_RENDER_SEMAPHORE.acquire(timeout=5):
+            return jsonify({"error": "Preview renderer busy, please retry"}), 503
+        try:
+            segments, computed_len, computed_elev = _compute_route_geometry_for_share(
+                start[0], start[1], end[0], end[1],
+                waypoints=waypoints,
+                weights=custom_weights,
+                region_id=region,
+            )
+            png_bytes = render_route_preview_png(
+                name=name,
+                start_lat=start[0],
+                start_lon=start[1],
+                end_lat=end[0],
+                end_lon=end[1],
+                start_point_name=start_name,
+                end_point_name=end_name,
+                waypoints=waypoints,
+                segments=segments,
+                total_length_meters=computed_len,
+                elevation_gain_meters=computed_elev,
+            )
+            if segments:
+                _cache_put_preview(cache_key, png_bytes)
+        finally:
+            _PREVIEW_RENDER_SEMAPHORE.release()
+
+    headers = {
+        "Content-Type": "image/png",
+        "Content-Length": str(len(png_bytes)),
+        "Cache-Control": "public, max-age=3600",
+    }
+    if request.method == "HEAD":
+        return Response(b"", status=200, headers=headers)
+    return Response(png_bytes, status=200, headers=headers)
 
 @app.route("/api/navigation/sync", methods=["POST", "OPTIONS"])
 def nav_sync():

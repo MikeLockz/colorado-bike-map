@@ -1373,10 +1373,121 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
 .plan-save-route-bar {
     margin-top: 10px;
+    display: flex;
+    gap: 8px;
+}
+
+.plan-save-route-bar.hidden {
+    display: none;
 }
 
 .btn-plan-save-route {
+    flex: 1 1 auto;
+}
+
+.btn-share-route {
+    width: auto;
+    flex: 0 0 auto;
+    padding: 10px 13px;
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-primary);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.btn-share-route:hover {
+    background: rgba(56, 189, 248, 0.12);
+    border-color: #38bdf8;
+    color: #38bdf8;
+}
+
+.shared-route-banner {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    border-radius: 999px;
+    padding: 3px 10px;
+    margin-bottom: 10px;
+}
+
+.shared-route-banner.hidden {
+    display: none;
+}
+
+.share-route-modal-card {
+    max-width: 440px;
+    text-align: left;
+}
+
+.share-route-modal-card h2 {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+}
+
+.share-route-modal-card .welcome-modal-desc {
+    text-align: center;
+    margin-bottom: 14px;
+}
+
+.share-route-preview-wrap {
     width: 100%;
+    aspect-ratio: 1200 / 630;
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(8, 15, 22, 0.8);
+    margin-bottom: 14px;
+}
+
+.share-route-preview-wrap.hidden {
+    display: none;
+}
+
+.share-route-preview-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.share-route-link-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.share-route-link-section.hidden {
+    display: none;
+}
+
+.share-route-url-row {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+}
+
+.share-route-url-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.share-copy-btn {
+    width: auto;
+    flex: 0 0 auto;
+    padding: 8px 14px;
+    white-space: nowrap;
 }
 
 /* Saved Routes List */

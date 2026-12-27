@@ -29,7 +29,7 @@ jobs:
       - name: Run graph, ownership and bounded-metrics tests
         env:
           PYTHONPATH: backend:.
-        run: python -m unittest backend.test_graph_cache backend.test_multi_region backend.test_guest_route_ownership backend.test_metrics backend.test_data_bundle backend.test_rust_engine backend.test_map_tiles backend.test_navigation_import backend.test_saved_routes -v
+        run: python -m unittest backend.test_graph_cache backend.test_multi_region backend.test_guest_route_ownership backend.test_metrics backend.test_data_bundle backend.test_rust_engine backend.test_map_tiles backend.test_navigation_import backend.test_saved_routes backend.test_shared_routes -v
       - name: Check web syntax, Cloudflare edge worker, and household identity boundaries
         run: |
           node --check frontend/mock-permissions.js
