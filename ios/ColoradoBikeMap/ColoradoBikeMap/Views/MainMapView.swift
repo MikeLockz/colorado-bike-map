@@ -40,6 +40,7 @@ struct MainMapView: View {
     @State private var cameraThrottle = NavigationCameraThrottle()
     @State private var showSaveRouteAlert: Bool = false
     @State private var saveRouteNameInput: String = ""
+    @State private var shareSheetItem: ShareURLItem? = nil
     @FocusState private var focusedField: SearchField?
 
     private var listMaxHeight: CGFloat {
@@ -357,6 +358,10 @@ struct MainMapView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Save this start and destination to your Routes tab for quick reuse.")
+        }
+        .sheet(item: $shareSheetItem) { item in
+            RouteShareSheet(items: [item.url])
+                .presentationDetents([.medium, .large])
         }
     }
 
@@ -926,20 +931,44 @@ struct MainMapView: View {
 
                 if viewModel.canSaveCurrentRoute && !showPlaygroundList && viewModel.startPlaceSuggestions.isEmpty && viewModel.endPlaceSuggestions.isEmpty {
                     let isAlreadySaved = viewModel.matchingSavedRoute != nil
-                    Button(action: presentSaveRouteAlert) {
-                        HStack(spacing: 6) {
-                            Image(systemName: isAlreadySaved ? "bookmark.fill" : "bookmark")
-                            Text(isAlreadySaved ? "Saved Route" : "Save Route")
+                    HStack(spacing: 8) {
+                        Button(action: presentSaveRouteAlert) {
+                            HStack(spacing: 6) {
+                                Image(systemName: isAlreadySaved ? "bookmark.fill" : "bookmark")
+                                Text(isAlreadySaved ? "Saved Route" : "Save Route")
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.primaryMint)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(Color.primaryMint.opacity(isAlreadySaved ? 0.16 : 0.08))
+                            .cornerRadius(8)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primaryMint.opacity(0.35), lineWidth: 1))
                         }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.primaryMint)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(Color.primaryMint.opacity(isAlreadySaved ? 0.16 : 0.08))
-                        .cornerRadius(8)
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primaryMint.opacity(0.35), lineWidth: 1))
+                        .buttonStyle(.plain)
+
+                        Button(action: shareCurrentRoute) {
+                            HStack(spacing: 6) {
+                                if viewModel.isSharingRoute {
+                                    ProgressView()
+                                        .scaleEffect(0.75)
+                                        .tint(.primaryMint)
+                                } else {
+                                    Image(systemName: "square.and.arrow.up")
+                                }
+                                Text("Share")
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.onSurface)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.08))
+                            .cornerRadius(8)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.onSurfaceVariant.opacity(0.25), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isSharingRoute)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -1269,6 +1298,15 @@ struct MainMapView: View {
         showSaveRouteAlert = true
     }
 
+    private func shareCurrentRoute() {
+        focusedField = nil
+        Task {
+            if let url = await viewModel.createShareURLForCurrentRoute() {
+                shareSheetItem = ShareURLItem(url: url)
+            }
+        }
+    }
+
     @ViewBuilder
     private var routeOverviewCard: some View {
         if let route = viewModel.routeResponse {
@@ -1276,8 +1314,17 @@ struct MainMapView: View {
             let minutes = Int(miles * 5)
             let isSaved = viewModel.matchingSavedRoute != nil
             VStack(spacing: 16) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
+                        if viewModel.isViewingSharedRoute {
+                            Label("Shared Route", systemImage: "link")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.mintGlow)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Color.primaryMint.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
                         Text(routeTitle)
                             .font(.system(size: 16, weight: .bold))
                             .foregroundColor(.onSurface)
@@ -1296,11 +1343,31 @@ struct MainMapView: View {
                     Spacer()
 
                     if viewModel.canSaveCurrentRoute {
+                        Button(action: shareCurrentRoute) {
+                            Group {
+                                if viewModel.isSharingRoute {
+                                    ProgressView()
+                                        .scaleEffect(0.75)
+                                        .tint(.primaryMint)
+                                } else {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundColor(.onSurface)
+                                }
+                            }
+                            .frame(width: 40, height: 40)
+                            .background(Color.white.opacity(0.08))
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(Color.onSurfaceVariant.opacity(0.2), lineWidth: 1))
+                        }
+                        .disabled(viewModel.isSharingRoute)
+                        .accessibilityLabel("Share route link")
+
                         Button(action: presentSaveRouteAlert) {
                             Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.system(size: 15, weight: .semibold))
                                 .foregroundColor(isSaved ? .primaryMint : .onSurface)
-                                .frame(width: 42, height: 42)
+                                .frame(width: 40, height: 40)
                                 .background(isSaved ? Color.primaryMint.opacity(0.16) : Color.white.opacity(0.08))
                                 .clipShape(Circle())
                                 .overlay(Circle().stroke(isSaved ? Color.primaryMint.opacity(0.45) : Color.onSurfaceVariant.opacity(0.2), lineWidth: 1))

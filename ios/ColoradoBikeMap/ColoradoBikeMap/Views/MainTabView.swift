@@ -84,6 +84,15 @@ struct MainTabView: View {
                 await viewModel.loadConfiguration()
             }
         }
+        .onOpenURL { url in
+            Task {
+                if await viewModel.handleIncomingShareURL(url) {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+                        selectTab(0)
+                    }
+                }
+            }
+        }
         .onChange(of: viewModel.isSelectingHomeLocation) { _, isSelecting in
             withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
                 selectTab(isSelecting ? 0 : 3)

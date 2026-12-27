@@ -7,6 +7,7 @@ struct RoutesTabView: View {
     @State private var routeToRename: SavedRoute? = nil
     @State private var renameText: String = ""
     @State private var routeToDelete: SavedRoute? = nil
+    @State private var shareSheetItem: ShareURLItem? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -100,6 +101,16 @@ struct RoutesTabView: View {
                                     .buttonStyle(.plain)
 
                                     Menu {
+                                        Button {
+                                            Task {
+                                                if let url = await viewModel.createShareURL(for: savedRoute) {
+                                                    shareSheetItem = ShareURLItem(url: url)
+                                                }
+                                            }
+                                        } label: {
+                                            Label("Share", systemImage: "square.and.arrow.up")
+                                        }
+
                                         Button {
                                             renameText = savedRoute.name
                                             routeToRename = savedRoute
@@ -243,5 +254,24 @@ struct RoutesTabView: View {
                 Text("Remove \"\(route.name)\" from your saved routes?")
             }
         }
+        .sheet(item: $shareSheetItem) { item in
+            RouteShareSheet(items: [item.url])
+                .presentationDetents([.medium, .large])
+        }
     }
+}
+
+struct ShareURLItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct RouteShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

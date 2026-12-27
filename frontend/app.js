@@ -321,7 +321,13 @@ let activeSavedRouteId = null;
 let activeOfficialRouteType = null;
 let calculateRouteRequestSeq = 0;
 let lastRouteLengthMeters = null;
+let lastRouteElevationGainMeters = null;
 let editingSavedRouteId = null;
+let hasIncomingSharedRoute = false;
+let isViewingSharedRoute = false;
+let activeSharedWeightsOverride = null;
+let activeSharedOffsetsOverride = null;
+let currentSharePayload = null;
 
 
 // Initialize app when DOM loads
@@ -333,7 +339,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     initAppNavigation();
     await loadBackendConfig();
     initDebugMode();
-    initWelcomeModal();
+    hasIncomingSharedRoute = hasSharedRouteQueryParams();
+    if (hasIncomingSharedRoute) {
+        await loadIncomingSharedRouteFromUrl();
+    } else {
+        initWelcomeModal();
+    }
     initializeHistoryDetailControls();
     loadCrossings();
     loadPlaygrounds();
@@ -1378,6 +1389,7 @@ function setupMarkerEvents(target, marker) {
     
     marker.on("dragend", () => {
         activeSavedRouteId = null;
+        clearSharedRouteViewState();
         if (target === "end") {
             setCurrentRouteTitle();
         }
@@ -1443,6 +1455,7 @@ function setRoutePoint(target, latlngLike, options = {}) {
     }
     activeSavedRouteId = null;
     activeOfficialRouteType = null;
+    clearSharedRouteViewState();
     updateSaveRouteButtonState();
     if (startMarker && endMarker) {
         calculateRoute();
@@ -1641,7 +1654,9 @@ function initEventListeners() {
             updateClearButton("start", false);
             hideAutocompleteSuggestions("start");
             activeSavedRouteId = null;
+            clearSharedRouteViewState();
             lastRouteLengthMeters = null;
+            lastRouteElevationGainMeters = null;
             if (!endMarker) {
                 clearPolylines();
                 document.getElementById("route-info").classList.add("hidden");
@@ -1658,7 +1673,9 @@ function initEventListeners() {
             updateClearButton("end", false);
             hideAutocompleteSuggestions("end");
             activeSavedRouteId = null;
+            clearSharedRouteViewState();
             lastRouteLengthMeters = null;
+            lastRouteElevationGainMeters = null;
             setCurrentRouteTitle();
             clearPolylines();
             document.getElementById("route-info").classList.add("hidden");
@@ -2391,11 +2408,16 @@ function updateSaveRouteButtonState() {
 
     const saveBtn = document.getElementById("btn-save-route");
     const saveLabel = document.getElementById("btn-save-route-label");
+    const shareBtn = document.getElementById("btn-share-route");
     const planBar = document.getElementById("plan-save-route-bar");
 
     if (planBar) {
         const showPlanBar = hasEndpoints && !isHistoryMode && !isOfficialLocked && !routeInfoVisible;
         planBar.classList.toggle("hidden", !showPlanBar);
+    }
+
+    if (shareBtn) {
+        shareBtn.style.display = (!hasEndpoints || isHistoryMode || isOfficialLocked) ? "none" : "";
     }
 
     if (!saveBtn) return;
@@ -2523,8 +2545,312 @@ function initSavedRouteControls() {
             if (modalEl && !modalEl.classList.contains("hidden")) {
                 closeSaveRouteModal();
             }
+            const shareModalEl = document.getElementById("share-route-modal");
+            if (shareModalEl && !shareModalEl.classList.contains("hidden")) {
+                closeShareRouteModal();
+            }
         }
     });
+
+    initShareRouteControls();
+}
+
+// --- Public Route Sharing (Works Without an Account) ---
+
+function clearSharedRouteViewState() {
+    isViewingSharedRoute = false;
+    activeSharedWeightsOverride = null;
+    activeSharedOffsetsOverride = null;
+    const banner = document.getElementById("shared-route-banner");
+    if (banner) banner.classList.add("hidden");
+}
+
+function setSharedRouteBannerVisible(visible) {
+    const banner = document.getElementById("shared-route-banner");
+    if (banner) banner.classList.toggle("hidden", !visible);
+}
+
+function hasSharedRouteQueryParams() {
+    const params = new URLSearchParams(window.location.search);
+    const token = (params.get("share") || "").trim();
+    if (/^[A-Za-z0-9_-]{8,64}$/.test(token)) return true;
+    const start = parseCoordinateInput(params.get("start") || "");
+    const end = parseCoordinateInput(params.get("end") || "");
+    return Boolean(start && end);
+}
+
+function buildStatelessShareParams(payload) {
+    const params = new URLSearchParams({
+        start: `${Number(payload.start_lat).toFixed(6)},${Number(payload.start_lon).toFixed(6)}`,
+        end: `${Number(payload.end_lat).toFixed(6)},${Number(payload.end_lon).toFixed(6)}`
+    });
+    if (payload.name) params.set("name", String(payload.name).trim().slice(0, 160));
+    if (payload.start_point_name) params.set("sn", String(payload.start_point_name).trim().slice(0, 200));
+    if (payload.end_point_name) params.set("en", String(payload.end_point_name).trim().slice(0, 200));
+    if (Array.isArray(payload.waypoints) && payload.waypoints.length > 0) {
+        params.set(
+            "wp",
+            payload.waypoints
+                .slice(0, 25)
+                .map(wp => `${Number(wp[0]).toFixed(6)},${Number(wp[1]).toFixed(6)}`)
+                .join(";")
+        );
+    }
+    if (payload.region) params.set("region", String(payload.region).trim().slice(0, 64));
+    return params;
+}
+
+function getSharePublicOrigin() {
+    if (window.location.origin && window.location.origin !== "null") {
+        return window.location.origin;
+    }
+    return "https://bike.lockdev.com";
+}
+
+function buildSharePayloadFromCurrentPlan() {
+    if (!startMarker || !endMarker) return null;
+    const startLatLng = getMarkerLatLng(startMarker);
+    const endLatLng = getMarkerLatLng(endMarker);
+    const startPointName = (document.getElementById("route-start-input")?.value || "").trim() || formatCoordinateInput(startLatLng);
+    const endPointName = (document.getElementById("route-end-input")?.value || "").trim() || formatCoordinateInput(endLatLng);
+    return {
+        name: suggestSavedRouteName(),
+        start_lat: startLatLng.lat,
+        start_lon: startLatLng.lng,
+        end_lat: endLatLng.lat,
+        end_lon: endLatLng.lng,
+        start_point_name: startPointName,
+        end_point_name: endPointName,
+        waypoints: Array.isArray(currentWaypoints) ? currentWaypoints.map(wp => [Number(wp[0]), Number(wp[1])]) : [],
+        region: activeRegionId || "",
+        weights: activeSharedWeightsOverride || getWeightsFromSliders(),
+        offsets: activeSharedOffsetsOverride || getRouteOffsetsFromEditor(),
+        total_length_meters: lastRouteLengthMeters,
+        elevation_gain_meters: lastRouteElevationGainMeters
+    };
+}
+
+function buildSharePayloadFromSavedRoute(route) {
+    if (!route) return null;
+    return {
+        name: route.name || "Shared Bike Route",
+        start_lat: route.start_lat,
+        start_lon: route.start_lon,
+        end_lat: route.end_lat,
+        end_lon: route.end_lon,
+        start_point_name: route.start_point_name || "",
+        end_point_name: route.end_point_name || "",
+        waypoints: Array.isArray(route.waypoints) ? route.waypoints : [],
+        region: route.region || activeRegionId || "",
+        weights: getWeightsFromSliders(),
+        offsets: getRouteOffsetsFromEditor(),
+        total_length_meters: route.total_length_meters || null
+    };
+}
+
+function closeShareRouteModal() {
+    const modal = document.getElementById("share-route-modal");
+    if (modal) modal.classList.add("hidden");
+    currentSharePayload = null;
+}
+
+async function openShareRouteModal(routePayload) {
+    if (!routePayload) {
+        showToast("Set both a start and destination to share a route.");
+        return;
+    }
+    const modal = document.getElementById("share-route-modal");
+    const loadingEl = document.getElementById("share-route-loading");
+    const linkSection = document.getElementById("share-route-link-section");
+    const previewWrap = document.getElementById("share-route-preview-wrap");
+    const previewImg = document.getElementById("share-route-preview-img");
+    const urlInput = document.getElementById("share-route-url-input");
+    const nativeBtn = document.getElementById("btn-native-share-url");
+    if (!modal || !urlInput) return;
+
+    modal.classList.remove("hidden");
+    if (loadingEl) loadingEl.classList.remove("hidden");
+    if (linkSection) linkSection.classList.add("hidden");
+    if (previewWrap) previewWrap.classList.add("hidden");
+
+    const origin = getSharePublicOrigin();
+    let shareUrl = "";
+    let previewUrl = "";
+
+    try {
+        const resp = await fetch(`${API_BASE}/api/shared-routes`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(routePayload)
+        });
+        if (resp.ok) {
+            const data = await resp.json();
+            if (data.share_token) {
+                shareUrl = `${origin}/?share=${encodeURIComponent(data.share_token)}`;
+                previewUrl = `${API_BASE}/api/shared-routes/${encodeURIComponent(data.share_token)}/preview.png`;
+            }
+        }
+    } catch (err) {
+        console.warn("[ShareRoute] Short share API unavailable, falling back to stateless link:", err);
+    }
+
+    if (!shareUrl) {
+        const params = buildStatelessShareParams(routePayload);
+        shareUrl = `${origin}/?${params.toString()}`;
+        previewUrl = `${API_BASE}/api/route-preview.png?${params.toString()}`;
+    }
+
+    currentSharePayload = {
+        title: `${routePayload.name || "Shared Bike Route"} — Colorado Bike Map`,
+        text: routePayload.start_point_name && routePayload.end_point_name
+            ? `${routePayload.start_point_name} → ${routePayload.end_point_name}`
+            : "Check out this bike route on Colorado Bike Map",
+        url: shareUrl
+    };
+
+    urlInput.value = shareUrl;
+    if (previewImg && previewWrap && previewUrl) {
+        previewImg.onload = () => previewWrap.classList.remove("hidden");
+        previewImg.onerror = () => previewWrap.classList.add("hidden");
+        previewImg.src = previewUrl;
+    }
+    if (nativeBtn) {
+        nativeBtn.classList.toggle("hidden", typeof navigator.share !== "function");
+    }
+    if (loadingEl) loadingEl.classList.add("hidden");
+    if (linkSection) linkSection.classList.remove("hidden");
+}
+
+function initShareRouteControls() {
+    const shareBtn = document.getElementById("btn-share-route");
+    const planShareBtn = document.getElementById("btn-plan-share-route");
+    const modal = document.getElementById("share-route-modal");
+    const closeBtn = document.getElementById("btn-close-share-modal");
+    const copyBtn = document.getElementById("btn-copy-share-url");
+    const nativeBtn = document.getElementById("btn-native-share-url");
+
+    if (shareBtn) {
+        shareBtn.addEventListener("click", () => openShareRouteModal(buildSharePayloadFromCurrentPlan()));
+    }
+    if (planShareBtn) {
+        planShareBtn.addEventListener("click", () => openShareRouteModal(buildSharePayloadFromCurrentPlan()));
+    }
+    if (closeBtn) {
+        closeBtn.addEventListener("click", closeShareRouteModal);
+    }
+    if (modal) {
+        modal.addEventListener("click", (event) => {
+            if (event.target === modal) closeShareRouteModal();
+        });
+    }
+    if (copyBtn) {
+        copyBtn.addEventListener("click", async () => {
+            const urlInput = document.getElementById("share-route-url-input");
+            const url = urlInput?.value || currentSharePayload?.url || "";
+            if (!url) return;
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(url);
+                } else if (urlInput) {
+                    urlInput.select();
+                    document.execCommand("copy");
+                }
+                showToast("Share link copied to clipboard!");
+            } catch (_) {
+                if (urlInput) {
+                    urlInput.select();
+                }
+                showToast("Select and copy the share link above.");
+            }
+        });
+    }
+    if (nativeBtn) {
+        nativeBtn.addEventListener("click", async () => {
+            if (!currentSharePayload || typeof navigator.share !== "function") return;
+            try {
+                await navigator.share(currentSharePayload);
+            } catch (err) {
+                if (err?.name !== "AbortError") {
+                    console.warn("[ShareRoute] navigator.share failed:", err);
+                }
+            }
+        });
+    }
+}
+
+async function applySharedRoutePayload(route) {
+    if (!route) return;
+    if (!unifiedRoutingEnabled && route.region && regionsConfig[route.region] && activeRegionId !== route.region) {
+        switchRegion(route.region, { manual: true });
+    }
+    activeSavedRouteId = null;
+    activeOfficialRouteType = null;
+    isViewingSharedRoute = true;
+    activeSharedWeightsOverride = (route.weights && Object.keys(route.weights).length > 0) ? route.weights : null;
+    activeSharedOffsetsOverride = (route.offsets && Object.keys(route.offsets).length > 0) ? route.offsets : null;
+
+    document.querySelectorAll(".preset-item.active").forEach(el => el.classList.remove("active"));
+    switchAppSection("plan");
+
+    await loadPresetRoute(
+        [route.start_lat, route.start_lon],
+        [route.end_lat, route.end_lon],
+        route.waypoints || [],
+        null,
+        route.name || "Shared Bike Route",
+        {
+            startLabel: route.start_point_name || "",
+            endLabel: route.end_point_name || ""
+        }
+    );
+    setSharedRouteBannerVisible(true);
+    updateSaveRouteButtonState();
+}
+
+async function loadIncomingSharedRouteFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    const token = (params.get("share") || "").trim();
+
+    if (token && /^[A-Za-z0-9_-]{8,64}$/.test(token)) {
+        try {
+            const resp = await fetch(`${API_BASE}/api/shared-routes/${encodeURIComponent(token)}`);
+            if (resp.ok) {
+                const route = await resp.json();
+                await applySharedRoutePayload(route);
+                return;
+            }
+            showToast("That shared route link could not be found.");
+        } catch (err) {
+            console.error("[ShareRoute] Failed to load shared route:", err);
+            showToast("Unable to load shared route right now.");
+        }
+        initWelcomeModal();
+        return;
+    }
+
+    const start = parseCoordinateInput(params.get("start") || "");
+    const end = parseCoordinateInput(params.get("end") || "");
+    if (start && end) {
+        const waypoints = [];
+        const rawWp = (params.get("wp") || "").trim();
+        if (rawWp) {
+            rawWp.split(";").slice(0, 25).forEach(item => {
+                const parsed = parseCoordinateInput(item);
+                if (parsed) waypoints.push([parsed.lat, parsed.lng]);
+            });
+        }
+        await applySharedRoutePayload({
+            name: (params.get("name") || "").trim() || "Shared Bike Route",
+            start_lat: start.lat,
+            start_lon: start.lng,
+            end_lat: end.lat,
+            end_lon: end.lng,
+            start_point_name: (params.get("sn") || "").trim(),
+            end_point_name: (params.get("en") || "").trim(),
+            waypoints,
+            region: (params.get("region") || "").trim()
+        });
+    }
 }
 
 async function loadSavedRoutes() {
@@ -2771,6 +3097,7 @@ async function syncPendingSavedRoutes() {
 
 async function applySavedRoute(route) {
     if (!route) return;
+    clearSharedRouteViewState();
     if (!unifiedRoutingEnabled && route.region && regionsConfig[route.region] && activeRegionId !== route.region) {
         switchRegion(route.region, { manual: true });
     }
@@ -2831,6 +3158,17 @@ function renderSavedRoutes() {
         const actions = document.createElement("div");
         actions.className = "saved-route-actions";
 
+        const shareBtn = document.createElement("button");
+        shareBtn.type = "button";
+        shareBtn.className = "saved-route-action-btn";
+        shareBtn.title = "Share route link";
+        shareBtn.setAttribute("aria-label", `Share ${route.name}`);
+        shareBtn.innerHTML = '<i class="fa-solid fa-arrow-up-from-bracket"></i>';
+        shareBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            openShareRouteModal(buildSharePayloadFromSavedRoute(route));
+        });
+
         const editBtn = document.createElement("button");
         editBtn.type = "button";
         editBtn.className = "saved-route-action-btn";
@@ -2853,7 +3191,7 @@ function renderSavedRoutes() {
             deleteSavedRoute(route.local_id);
         });
 
-        actions.append(editBtn, deleteBtn);
+        actions.append(shareBtn, editBtn, deleteBtn);
         card.append(mainBtn, actions);
         container.appendChild(card);
     });
@@ -2907,7 +3245,9 @@ function clearRoute() {
     }
     activeSavedRouteId = null;
     activeOfficialRouteType = null;
+    clearSharedRouteViewState();
     lastRouteLengthMeters = null;
+    lastRouteElevationGainMeters = null;
     updateSaveRouteButtonState();
     document.querySelectorAll(".history-item").forEach(x => x.classList.remove("active"));
 }
@@ -2943,7 +3283,7 @@ async function calculateRoute() {
 
     const startLatLng = getMarkerLatLng(startMarker);
     const endLatLng = getMarkerLatLng(endMarker);
-    const weights = getWeightsFromSliders();
+    const weights = activeSharedWeightsOverride || getWeightsFromSliders();
 
     const requestBody = {
         start_lat: startLatLng.lat,
@@ -2952,7 +3292,7 @@ async function calculateRoute() {
         end_lon: endLatLng.lng,
         waypoints: currentWaypoints,
         weights: weights,
-        offsets: getRouteOffsetsFromEditor(),
+        offsets: activeSharedOffsetsOverride || getRouteOffsetsFromEditor(),
         region: activeRegionId
     };
 
@@ -3000,6 +3340,7 @@ async function calculateRoute() {
         // Store segments for navigation module
         window.lastRouteSegments = data.segments;
         lastRouteLengthMeters = Number(data.total_length_meters) || null;
+        lastRouteElevationGainMeters = Number(data.elevation_summary?.total_ascent_meters) || null;
 
         // Update Route Info Panel
         const distanceMiles = (data.total_length_meters / 1609.34).toFixed(2);
@@ -3718,6 +4059,7 @@ function renderPresets(regionId) {
         `;
         
         btn.addEventListener("click", () => {
+            clearSharedRouteViewState();
             document.querySelectorAll(".preset-item").forEach(el => el.classList.remove("active"));
             btn.classList.add("active");
 

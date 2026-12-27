@@ -4,6 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Colorado Bike Map</title>
+    <!-- OG_TAGS_START -->
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="Colorado Bike Map">
+    <meta property="og:title" content="Colorado Bike Map">
+    <meta property="og:description" content="Plan low-stress bike routes across the Colorado Front Range using separated paths and quiet streets.">
+    <meta name="twitter:card" content="summary_large_image">
+    <!-- OG_TAGS_END -->
     
     <!-- MapLibre GL JS CSS (vendored 5.x) -->
     <link rel="stylesheet" href="vendor/maplibre-gl.css" />
@@ -17,7 +24,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     
     <!-- Custom Style -->
-    <link rel="stylesheet" href="style.css?v=20261226-saved-routes">
+    <link rel="stylesheet" href="style.css?v=20261226-share-routes">
 </head>
 <body>
     <div class="app-container">
@@ -111,6 +118,9 @@
                         <div id="plan-save-route-bar" class="plan-save-route-bar hidden">
                             <button type="button" id="btn-plan-save-route" class="btn btn-save-route btn-plan-save-route">
                                 <i class="fa-regular fa-bookmark"></i> <span>Save Route</span>
+                            </button>
+                            <button type="button" id="btn-plan-share-route" class="btn btn-share-route" title="Share this route link">
+                                <i class="fa-solid fa-arrow-up-from-bracket"></i> <span>Share</span>
                             </button>
                         </div>
                     </div>
@@ -530,6 +540,10 @@
 
                 <!-- Route Summary Panel -->
                 <div class="route-info-box app-section hidden" id="route-info" data-app-section="plan">
+                    <div id="shared-route-banner" class="shared-route-banner hidden">
+                        <i class="fa-solid fa-share-nodes"></i>
+                        <span>Shared Route</span>
+                    </div>
                     <h2><i class="fa-solid fa-route"></i> <span id="route-summary-title">Custom Route</span></h2>
                     <div class="info-grid">
                         <div class="info-item">
@@ -561,6 +575,7 @@
                     <div class="route-info-actions" id="route-info-actions">
                         <button id="btn-start-nav" class="btn btn-nav"><i class="fa-solid fa-location-arrow"></i> Start Navigation</button>
                         <button type="button" id="btn-save-route" class="btn btn-save-route" title="Save this route for quick reuse"><i class="fa-regular fa-bookmark"></i> <span id="btn-save-route-label">Save</span></button>
+                        <button type="button" id="btn-share-route" class="btn btn-share-route" title="Share route link" aria-label="Share route"><i class="fa-solid fa-arrow-up-from-bracket"></i></button>
                     </div>
                     
                     <!-- Turn-by-turn cuesheet for B-180 and B-360 exact paths -->
@@ -789,6 +804,31 @@
             </div>
         </div>
 
+        <!-- Share Route Modal -->
+        <div id="share-route-modal" class="welcome-overlay-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="share-route-modal-title">
+            <div class="welcome-modal-card share-route-modal-card">
+                <h2 id="share-route-modal-title"><i class="fa-solid fa-arrow-up-from-bracket"></i> Share Route</h2>
+                <p id="share-route-modal-desc" class="welcome-modal-desc">Anyone with this link can view the exact route — no account required.</p>
+                <div id="share-route-preview-wrap" class="share-route-preview-wrap hidden">
+                    <img id="share-route-preview-img" class="share-route-preview-img" alt="Route share card preview" />
+                </div>
+                <div id="share-route-loading" class="location-loading hidden">
+                    <div class="spinner flex-center"></div>
+                    <span>Creating shareable link...</span>
+                </div>
+                <div id="share-route-link-section" class="share-route-link-section hidden">
+                    <div class="share-route-url-row">
+                        <input type="text" id="share-route-url-input" class="text-input share-route-url-input" readonly aria-label="Shareable route link">
+                        <button type="button" id="btn-copy-share-url" class="btn btn-primary share-copy-btn"><i class="fa-regular fa-copy"></i> Copy</button>
+                    </div>
+                    <div class="save-route-modal-actions">
+                        <button type="button" id="btn-native-share-url" class="btn btn-primary hidden"><i class="fa-solid fa-share-from-square"></i> Share...</button>
+                        <button type="button" id="btn-close-share-modal" class="btn btn-secondary">Done</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <!-- Floating Map Style & Locate Me Buttons on Map -->
         <button id="btn-toggle-map-theme" class="map-floating-btn map-theme-floating-btn" title="Switch between Dark and Daylight map">
             <i class="fa-solid fa-sun"></i>
@@ -818,7 +858,7 @@
     <script defer src="/a/script.js" data-website-id="4ee143d9-1b6c-467b-b39d-bb354e5373d5" data-host-url="/a" data-performance="true"></script>
     <script src="mock-permissions.js?v=20261223-geo"></script>
     <script src="vendor/pocketbase.umd.js"></script>
-    <script src="app.js?v=20261226-saved-routes"></script>
+    <script src="app.js?v=20261226-share-routes"></script>
     <script src="sim.js"></script>
     <script src="navigationMetricsFilter.js"></script>
     <script src="navigation.js"></script>

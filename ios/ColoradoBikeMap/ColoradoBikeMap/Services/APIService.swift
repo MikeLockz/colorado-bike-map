@@ -826,6 +826,77 @@ class APIService {
         }
     }
 
+    func createSharedRoute(_ payload: SharedRouteCreatePayload) async throws -> SharedRouteResponse {
+        guard let baseURL = URL(string: baseURLLabel),
+              let url = URL(string: "/api/shared-routes", relativeTo: baseURL) else {
+            throw APIError.invalidURL
+        }
+
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAnalyticsHeaders(&urlRequest)
+
+        do {
+            urlRequest.httpBody = try JSONEncoder().encode(payload)
+        } catch {
+            throw APIError.requestFailed(error)
+        }
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: urlRequest)
+        } catch {
+            throw APIError.requestFailed(error)
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw APIError.serverError("Invalid response type")
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw APIError.serverError("Invalid HTTP status code: \(httpResponse.statusCode)")
+        }
+
+        do {
+            return try JSONDecoder().decode(SharedRouteResponse.self, from: data)
+        } catch {
+            throw APIError.decodingError(error)
+        }
+    }
+
+    func fetchSharedRoute(token: String) async throws -> SharedRouteResponse {
+        let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? token
+        guard let baseURL = URL(string: baseURLLabel),
+              let url = URL(string: "/api/shared-routes/\(encoded)", relativeTo: baseURL) else {
+            throw APIError.invalidURL
+        }
+
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "GET"
+        applyAnalyticsHeaders(&urlRequest)
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: urlRequest)
+        } catch {
+            throw APIError.requestFailed(error)
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw APIError.serverError("Invalid response type")
+        }
+        guard httpResponse.statusCode != 404 else { throw APIError.notFound }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw APIError.serverError("Invalid HTTP status code: \(httpResponse.statusCode)")
+        }
+
+        do {
+            return try JSONDecoder().decode(SharedRouteResponse.self, from: data)
+        } catch {
+            throw APIError.decodingError(error)
+        }
+    }
+
     func fetchHomeLocation() async throws -> HomeLocation? {
         guard let baseURL = URL(string: baseURLLabel),
               let homeURL = URL(string: "/api/settings/home", relativeTo: baseURL) else {

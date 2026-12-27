@@ -1135,3 +1135,90 @@ struct SavedRouteUpsertPayload: Codable {
         case notes
     }
 }
+
+// MARK: - Public Shared Routes Models
+
+struct SharedRouteCreatePayload: Codable {
+    let name: String
+    let startLat: Double
+    let startLon: Double
+    let endLat: Double
+    let endLon: Double
+    let startPointName: String
+    let endPointName: String
+    let waypoints: [[Double]]
+    let region: String
+    let weights: [String: Double]?
+    let offsets: [String: Double]?
+    let totalLengthMeters: Double?
+    let elevationGainMeters: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case startLat = "start_lat"
+        case startLon = "start_lon"
+        case endLat = "end_lat"
+        case endLon = "end_lon"
+        case startPointName = "start_point_name"
+        case endPointName = "end_point_name"
+        case waypoints
+        case region
+        case weights
+        case offsets
+        case totalLengthMeters = "total_length_meters"
+        case elevationGainMeters = "elevation_gain_meters"
+    }
+}
+
+struct SharedRouteResponse: Codable, Hashable {
+    let shareToken: String
+    let shareUrl: String
+    let previewImageUrl: String?
+    let name: String
+    let startLat: Double
+    let startLon: Double
+    let endLat: Double
+    let endLon: Double
+    let startPointName: String
+    let endPointName: String
+    let waypoints: [[Double]]
+    let region: String
+    let weights: [String: Double]?
+    let offsets: [String: Double]?
+    let totalLengthMeters: Double?
+    let elevationGainMeters: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case shareToken = "share_token"
+        case shareUrl = "share_url"
+        case previewImageUrl = "preview_image_url"
+        case name
+        case startLat = "start_lat"
+        case startLon = "start_lon"
+        case endLat = "end_lat"
+        case endLon = "end_lon"
+        case startPointName = "start_point_name"
+        case endPointName = "end_point_name"
+        case waypoints
+        case region
+        case weights
+        case offsets
+        case totalLengthMeters = "total_length_meters"
+        case elevationGainMeters = "elevation_gain_meters"
+    }
+
+    var startCoordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: startLat, longitude: startLon)
+    }
+
+    var endCoordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: endLat, longitude: endLon)
+    }
+
+    var waypointCoordinates: [CLLocationCoordinate2D] {
+        waypoints.compactMap { wp in
+            guard wp.count >= 2 else { return nil }
+            return CLLocationCoordinate2D(latitude: wp[0], longitude: wp[1])
+        }
+    }
+}

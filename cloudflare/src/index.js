@@ -35,6 +35,9 @@ const VERSION_PATTERN = /^br-[a-f0-9]{10}$/;
 const STYLE_PATH_RE = /^\/map-styles\/([a-z0-9_-]+)\.json$/;
 const TILEJSON_PATH_RE = /^\/tiles\/([^/]+)\/bike-routes\/tilejson\.json$/;
 const TILE_PBF_PATH_RE = /^\/tiles\/([^/]+)\/bike-routes\/(\d+)\/(\d+)\/(\d+)\.pbf$/;
+const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const LAT_LON_PAIR_RE = /^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/;
+const OG_BLOCK_RE = /<!--\s*OG_TAGS_START\s*-->[\s\S]*?<!--\s*OG_TAGS_END\s*-->/;
 
 // In-isolate caches (bounded, per-version archive readers + short TTL active pointer).
 const archiveCache = new Map();
@@ -344,6 +347,170 @@ async function handleVectorTile(request, env, ctx, version, zStr, xStr, yStr) {
   return resp;
 }
 
+function escapeHtmlAttr(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function buildSharedRouteOgTags({ title, description, imageUrl, canonicalUrl }) {
+  const safeTitle = escapeHtmlAttr(title);
+  const safeDesc = escapeHtmlAttr(description);
+  const safeImg = escapeHtmlAttr(imageUrl);
+  const safeUrl = escapeHtmlAttr(canonicalUrl);
+  return [
+    "<!-- OG_TAGS_START -->",
+    `    <meta property="og:type" content="website">`,
+    `    <meta property="og:site_name" content="Colorado Bike Map">`,
+    `    <meta property="og:title" content="${safeTitle}">`,
+    `    <meta property="og:description" content="${safeDesc}">`,
+    `    <meta property="og:url" content="${safeUrl}">`,
+    `    <meta property="og:image" content="${safeImg}">`,
+    `    <meta property="og:image:type" content="image/png">`,
+    `    <meta property="og:image:width" content="1200">`,
+    `    <meta property="og:image:height" content="630">`,
+    `    <meta name="twitter:card" content="summary_large_image">`,
+    `    <meta name="twitter:title" content="${safeTitle}">`,
+    `    <meta name="twitter:description" content="${safeDesc}">`,
+    `    <meta name="twitter:image" content="${safeImg}">`,
+    "    <!-- OG_TAGS_END -->",
+  ].join("\n");
+}
+
+function injectOpenGraphTags(html, ogMeta) {
+  const ogBlock = buildSharedRouteOgTags(ogMeta);
+  const safeTitle = escapeHtmlAttr(ogMeta.title);
+  let updated = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`);
+  if (OG_BLOCK_RE.test(updated)) {
+    return updated.replace(OG_BLOCK_RE, ogBlock);
+  }
+  if (updated.includes("</head>")) {
+    return updated.replace("</head>", `    ${ogBlock}\n</head>`);
+  }
+  return `${ogBlock}\n${updated}`;
+}
+
+async function resolveSharedRouteOgMeta(request, env, url) {
+  const origin = resolvePublicOrigin(request, env);
+  const shareToken = (url.searchParams.get("share") || "").trim();
+
+  if (shareToken && SHARE_TOKEN_RE.test(shareToken)) {
+    const encodedToken = encodeURIComponent(shareToken);
+    const imageUrl = `${origin}/api/shared-routes/${encodedToken}/preview.png`;
+    const canonicalUrl = `${origin}/?share=${encodedToken}`;
+    let title = "Shared Bike Route — Colorado Bike Map";
+    let description = "View this low-stress bike route on Colorado Bike Map.";
+
+    try {
+      const fetcher = typeof env?.SHARED_ROUTE_FETCHER === "function" ? env.SHARED_ROUTE_FETCHER : fetch;
+      const metaReq = new Request(`${origin}/api/shared-routes/${encodedToken}`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(2500) : undefined,
+      });
+      const metaResp = await fetcher(metaReq);
+      if (metaResp && metaResp.ok) {
+        const route = await metaResp.json();
+        const routeName = String(route?.name || "Shared Bike Route").trim() || "Shared Bike Route";
+        const meters = Number(route?.total_length_meters);
+        const milesText = Number.isFinite(meters) && meters > 0 ? `${(meters / 1609.34).toFixed(1)} mi` : "";
+        const elevMeters = Number(route?.elevation_gain_meters);
+        const elevText = Number.isFinite(elevMeters) && elevMeters > 1 ? `↑ ${Math.round(elevMeters * 3.28084)} ft` : "";
+        const startLabel = String(route?.start_point_name || "").trim();
+        const endLabel = String(route?.end_point_name || "").trim();
+
+        title = milesText
+          ? `${routeName} · ${milesText} — Colorado Bike Map`
+          : `${routeName} — Colorado Bike Map`;
+
+        const parts = [];
+        if (startLabel && endLabel) {
+          parts.push(`${startLabel} → ${endLabel}`);
+        }
+        if (milesText) parts.push(milesText);
+        if (elevText) parts.push(elevText);
+        description = parts.length > 0
+          ? `${parts.join(" · ")} — View on Colorado Bike Map`
+          : "View this low-stress bike route on Colorado Bike Map.";
+      }
+    } catch {
+      // Fall back cleanly to generic title/description while still serving the preview PNG URL
+    }
+
+    return { title, description, imageUrl, canonicalUrl };
+  }
+
+  const startParam = (url.searchParams.get("start") || "").trim();
+  const endParam = (url.searchParams.get("end") || "").trim();
+  if (LAT_LON_PAIR_RE.test(startParam) && LAT_LON_PAIR_RE.test(endParam)) {
+    const routeName = String(url.searchParams.get("name") || "").trim().slice(0, 160);
+    const startLabel = String(url.searchParams.get("sn") || "").trim().slice(0, 200);
+    const endLabel = String(url.searchParams.get("en") || "").trim().slice(0, 200);
+    const wpParam = String(url.searchParams.get("wp") || "").trim();
+    const regionParam = String(url.searchParams.get("region") || "").trim().slice(0, 64);
+
+    const previewParams = new URLSearchParams({ start: startParam, end: endParam });
+    if (routeName) previewParams.set("name", routeName);
+    if (startLabel) previewParams.set("sn", startLabel);
+    if (endLabel) previewParams.set("en", endLabel);
+    if (wpParam) previewParams.set("wp", wpParam);
+    if (regionParam) previewParams.set("region", regionParam);
+
+    const displayName = routeName || (startLabel && endLabel ? `${startLabel} to ${endLabel}` : (endLabel || "Shared Bike Route"));
+    const title = `${displayName} — Colorado Bike Map`;
+    const description = startLabel && endLabel
+      ? `${startLabel} → ${endLabel} — View this low-stress bike route on Colorado Bike Map.`
+      : "View this low-stress bike route on Colorado Bike Map.";
+
+    return {
+      title,
+      description,
+      imageUrl: `${origin}/api/route-preview.png?${previewParams.toString()}`,
+      canonicalUrl: `${origin}/?${previewParams.toString()}`,
+    };
+  }
+
+  return null;
+}
+
+async function handleRootWithSharedPreview(request, env, url) {
+  const ogMeta = await resolveSharedRouteOgMeta(request, env, url);
+  const assetReq = new Request(new URL("/", url.origin), {
+    method: "GET",
+    headers: request.headers,
+  });
+  const assetResp = await env.ASSETS.fetch(assetReq);
+
+  if (!ogMeta || !assetResp.ok) {
+    const fallbackResp = new Response(request.method === "HEAD" ? null : assetResp.body, assetResp);
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+      fallbackResp.headers.set(k, v);
+    }
+    fallbackResp.headers.set("X-Bike-Edge", "cloudflare-assets");
+    return fallbackResp;
+  }
+
+  const html = await assetResp.text();
+  const renderedHtml = injectOpenGraphTags(html, ogMeta);
+  const headers = new Headers(assetResp.headers);
+  headers.delete("Content-Length");
+  headers.delete("ETag");
+  headers.set("Content-Type", "text/html; charset=utf-8");
+  headers.set("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    headers.set(k, v);
+  }
+  headers.set("X-Bike-Edge", "cloudflare-shared-og");
+
+  return new Response(request.method === "HEAD" ? null : renderedHtml, {
+    status: 200,
+    headers,
+  });
+}
+
 async function handleEdgeHealth(request, env) {
   const activeVersion = await resolveActiveTileVersion(env);
   let r2Available = false;
@@ -433,6 +600,9 @@ export default {
     }
 
     if (env?.ASSETS) {
+      if ((path === "/" || path === "/index.html") && (url.searchParams.has("share") || (url.searchParams.has("start") && url.searchParams.has("end")))) {
+        return handleRootWithSharedPreview(request, env, url);
+      }
       const assetResp = await env.ASSETS.fetch(request);
       const out = new Response(assetResp.body, assetResp);
       for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
