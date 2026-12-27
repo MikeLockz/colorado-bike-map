@@ -510,8 +510,8 @@ async function loadBackendConfig() {
         // on mobile browsers can never prevent UI controls from becoming interactive.
         initSliders();
         initEventListeners();
-        if (!(savedRegion && regionsConfig[savedRegion])) {
-            selectInitialRegionFromLocation();
+        if (!(savedRegion && regionsConfig[savedRegion]) && !hasSharedRouteQueryParams()) {
+            initialRegionLookupPromise = selectInitialRegionFromLocation();
         }
         await loadRouteTuningProfiles();
         await loadSavedRoutes();
@@ -3926,8 +3926,11 @@ function populateRegionSelector() {
     });
 }
 
+let initialRegionLookupPromise = null;
+
 function selectInitialRegionFromLocation() {
     return new Promise(async (resolve) => {
+        const startGeneration = regionSwitchGeneration;
         let settled = false;
         let safetyTimer = null;
         const finish = (regionId) => {
@@ -3937,12 +3940,18 @@ function selectInitialRegionFromLocation() {
                 clearTimeout(safetyTimer);
                 safetyTimer = null;
             }
-            if (regionId && regionId !== activeRegionId) {
+            const userOrRouteTookOver =
+                regionSwitchGeneration !== startGeneration ||
+                hasIncomingSharedRoute ||
+                isViewingSharedRoute ||
+                Boolean(startMarker) ||
+                Boolean(endMarker);
+            if (!userOrRouteTookOver && regionId && regionId !== activeRegionId) {
                 switchRegion(regionId, { manual: false });
             }
             resolve();
         };
-        if (!navigator.geolocation) {
+        if (!navigator.geolocation || hasSharedRouteQueryParams()) {
             finish(defaultRegionId);
             return;
         }
@@ -3967,7 +3976,7 @@ function selectInitialRegionFromLocation() {
         try {
             navigator.geolocation.getCurrentPosition(
                 (position) => {
-                    recordFreshBrowserPosition(position);
+                    recordFreshBrowserPosition(position, { highAccuracy: false });
                     finish(getRegionForCoords(position.coords.latitude, position.coords.longitude) || defaultRegionId);
                 },
                 () => finish(defaultRegionId),
@@ -4236,17 +4245,23 @@ function getActiveMockGeolocationState() {
 }
 
 let lastFreshBrowserPosition = null;
-let lastFreshBrowserPositionTs = 0;
+let lastFreshBrowserPositionHighAccuracy = false;
 
-function recordFreshBrowserPosition(position) {
+function recordFreshBrowserPosition(position, { highAccuracy = false } = {}) {
     if (!position || !position.coords) return;
+    if (!highAccuracy) return;
+    const accuracy = Number(position.coords.accuracy);
+    if (Number.isFinite(accuracy) && accuracy > 75) return;
+    const posTs = Number(position.timestamp);
+    if (!Number.isFinite(posTs) || posTs <= 0) return;
     lastFreshBrowserPosition = position;
-    lastFreshBrowserPositionTs = Date.now();
+    lastFreshBrowserPositionHighAccuracy = true;
 }
 
 function getRecentBrowserPosition(maxAgeMs = 15000) {
-    if (!lastFreshBrowserPosition) return null;
-    if ((Date.now() - lastFreshBrowserPositionTs) > maxAgeMs) return null;
+    if (!lastFreshBrowserPosition || !lastFreshBrowserPositionHighAccuracy) return null;
+    const posTs = Number(lastFreshBrowserPosition.timestamp);
+    if (!Number.isFinite(posTs) || (Date.now() - posTs) > maxAgeMs) return null;
     return lastFreshBrowserPosition;
 }
 
@@ -4266,38 +4281,52 @@ function formatGeolocationDiagnostic(error, permissionState = null) {
     return parts.join(" · ");
 }
 
-function callSingleBrowserPosition(onSuccess, onError, options) {
+function callSingleBrowserPosition(onSuccess, onError, options, { armWatchdogImmediately = false } = {}) {
     let settled = false;
+    let safetyTimer = null;
     const timeoutMs = Number.isFinite(Number(options?.timeout)) ? Number(options.timeout) : 10000;
-    // Guard against iOS Safari/WebKit silently stalling getCurrentPosition callbacks
-    // (e.g. after returning from Settings or while CoreLocation is unresponsive).
-    const safetyTimer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        onError({
-            code: 3,
-            message: "Browser location request did not respond in time.",
-            PERMISSION_DENIED: 1,
-            POSITION_UNAVAILABLE: 2,
-            TIMEOUT: 3
-        });
-    }, timeoutMs + 2500);
+    const highAccuracy = Boolean(options?.enableHighAccuracy);
+
+    const armSafetyTimer = () => {
+        if (settled || safetyTimer !== null) return;
+        // Guard against iOS Safari/WebKit silently stalling getCurrentPosition callbacks
+        // when permission is already decided (never while awaiting an interactive prompt).
+        safetyTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            safetyTimer = null;
+            onError({
+                code: 3,
+                message: "Browser location request did not respond in time.",
+                PERMISSION_DENIED: 1,
+                POSITION_UNAVAILABLE: 2,
+                TIMEOUT: 3
+            });
+        }, timeoutMs + 2500);
+    };
 
     const finishSuccess = (pos) => {
         if (settled) return;
         settled = true;
-        clearTimeout(safetyTimer);
-        recordFreshBrowserPosition(pos);
+        if (safetyTimer !== null) {
+            clearTimeout(safetyTimer);
+            safetyTimer = null;
+        }
+        recordFreshBrowserPosition(pos, { highAccuracy });
         onSuccess(pos);
     };
 
     const finishError = (err) => {
         if (settled) return;
         settled = true;
-        clearTimeout(safetyTimer);
+        if (safetyTimer !== null) {
+            clearTimeout(safetyTimer);
+            safetyTimer = null;
+        }
         onError(err);
     };
 
+    // Invoke getCurrentPosition synchronously first so iOS Safari preserves user-gesture activation.
     try {
         navigator.geolocation.getCurrentPosition(finishSuccess, finishError, options);
     } catch (err) {
@@ -4308,6 +4337,23 @@ function callSingleBrowserPosition(onSuccess, onError, options) {
             POSITION_UNAVAILABLE: 2,
             TIMEOUT: 3
         });
+        return;
+    }
+
+    if (armWatchdogImmediately) {
+        armSafetyTimer();
+    } else if (navigator.permissions && navigator.permissions.query) {
+        navigator.permissions.query({ name: "geolocation" }).then((status) => {
+            if (status && status.state !== "prompt") {
+                armSafetyTimer();
+            }
+        }).catch(() => {
+            if (localStorage.getItem("geolocation_granted") === "true") {
+                armSafetyTimer();
+            }
+        });
+    } else if (localStorage.getItem("geolocation_granted") === "true") {
+        armSafetyTimer();
     }
 }
 
@@ -4321,11 +4367,17 @@ function requestBrowserPosition(onSuccess, onError, options = {}) {
         return;
     }
 
+    const {
+        fallbackMaximumAge = 300000,
+        fallbackTimeout = 12000,
+        ...geoOptions
+    } = options;
+
     const highAccuracyOptions = {
         enableHighAccuracy: true,
         maximumAge: 10000,
         timeout: 8000,
-        ...options
+        ...geoOptions
     };
     const mockState = getActiveMockGeolocationState();
 
@@ -4343,9 +4395,10 @@ function requestBrowserPosition(onSuccess, onError, options = {}) {
                     onError,
                     {
                         enableHighAccuracy: false,
-                        maximumAge: 300000,
-                        timeout: 12000
-                    }
+                        maximumAge: fallbackMaximumAge,
+                        timeout: fallbackTimeout
+                    },
+                    { armWatchdogImmediately: true }
                 );
                 return;
             }
@@ -4414,13 +4467,21 @@ async function checkExistingPermission() {
 }
 
 // Automatically locate the user in the background (used when permission was already granted)
-function autoLocateUser() {
+async function autoLocateUser() {
     const mockState = getActiveMockGeolocationState();
     if (mockState === "default" && !window.isSecureContext) {
         prepopulatePoints();
         return;
     }
     showToast("Locating your starting position...");
+
+    if (initialRegionLookupPromise) {
+        try {
+            await initialRegionLookupPromise;
+        } catch (_) {
+            // Continue even if startup region lookup failed
+        }
+    }
 
     const applyAutoLocatedPosition = (position) => {
         const lat = position.coords.latitude;

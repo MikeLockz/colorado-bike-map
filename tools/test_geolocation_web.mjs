@@ -186,14 +186,15 @@ test('requestBrowserPosition retries with enableHighAccuracy: false on timeout, 
     assert.equal(storage.getItem('geolocation_denied'), null);
 });
 
-test('requestBrowserPosition recovers via stall guard if browser never invokes high-accuracy callback', async () => {
+test('requestBrowserPosition recovers via stall guard when granted, and does NOT prematurely abort during prompt', async () => {
     const start = appSource.indexOf('function isGeolocationPermissionDenied(error)');
     const end = appSource.indexOf('// Automatically locate the user in the background', start);
 
+    // Case 1: permission already granted -> watchdog arms and falls back cleanly on silent stall
     const calls = [];
     const scheduled = [];
     const sandbox = {
-        localStorage: makeStorage(),
+        localStorage: makeStorage({ geolocation_granted: 'true' }),
         URLSearchParams,
         Date,
         window: { location: { search: '' } },
@@ -208,11 +209,14 @@ test('requestBrowserPosition recovers via stall guard if browser never invokes h
         },
         console: { warn() {} },
         navigator: {
+            permissions: {
+                async query() { return { state: 'granted' }; },
+            },
             geolocation: {
                 getCurrentPosition(success, _error, opts) {
                     calls.push(opts);
                     if (!opts.enableHighAccuracy) {
-                        success({ coords: { latitude: 40.02, longitude: -105.28 } });
+                        success({ coords: { latitude: 40.02, longitude: -105.28, accuracy: 20 }, timestamp: Date.now() });
                     }
                     // High-accuracy intentionally hangs without calling success or error
                 },
@@ -225,14 +229,43 @@ test('requestBrowserPosition recovers via stall guard if browser never invokes h
     sandbox.requestBrowserPosition((pos) => { resolvedPos = pos; }, () => {}, { timeout: 500 });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].enableHighAccuracy, true);
+    // Allow microtask for permissions.query to arm watchdog
+    await Promise.resolve();
     assert.equal(scheduled.length, 1);
     assert.equal(scheduled[0].ms, 3000);
 
-    // Trigger stall guard timer
+    // Trigger stall guard timer -> triggers low-accuracy fallback
     scheduled[0].fn();
     assert.equal(calls.length, 2);
     assert.equal(calls[1].enableHighAccuracy, false);
     assert.equal(resolvedPos.coords.latitude, 40.02);
+
+    // Case 2: permission is 'prompt' -> watchdog does NOT arm prematurely while user decides
+    const promptScheduled = [];
+    const promptSandbox = {
+        localStorage: makeStorage(),
+        URLSearchParams,
+        Date,
+        window: { location: { search: '' } },
+        setTimeout(fn, ms) {
+            promptScheduled.push({ fn, ms });
+            return promptScheduled.length;
+        },
+        clearTimeout() {},
+        console: { warn() {} },
+        navigator: {
+            permissions: {
+                async query() { return { state: 'prompt' }; },
+            },
+            geolocation: {
+                getCurrentPosition() {},
+            },
+        },
+    };
+    vm.runInNewContext(appSource.slice(start, end), promptSandbox);
+    promptSandbox.requestBrowserPosition(() => {}, () => {}, { timeout: 500 });
+    await Promise.resolve();
+    assert.equal(promptScheduled.length, 0);
 });
 
 test('requestBrowserPosition does NOT retry on PERMISSION_DENIED', async () => {

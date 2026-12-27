@@ -90,7 +90,7 @@ const Navigation = (() => {
                         (err) => {
                             onPositionError(err, mapInstance);
                         },
-                        { enableHighAccuracy: true, maximumAge: 10000, timeout: 8000 }
+                        { enableHighAccuracy: true, maximumAge: 10000, timeout: 8000, fallbackMaximumAge: 15000 }
                     );
                 } else if (window.showLocationSettingsModal) {
                     window.showLocationSettingsModal();
@@ -132,6 +132,7 @@ const Navigation = (() => {
                 return;
             }
             state.usedLowAccuracyWatchFallback = false;
+            state.lastAcceptedPositionTs = 0;
             state.watchId = navigator.geolocation.watchPosition(
                 (pos) => onPositionUpdate(pos, mapInstance),
                 (err) => onPositionError(err, mapInstance),
@@ -229,6 +230,14 @@ const Navigation = (() => {
     // --- GPS Handling ---
     function onPositionUpdate(pos, mapInstance) {
         if (!state.active) return;
+
+        const posTs = Number(pos?.timestamp);
+        if (Number.isFinite(posTs) && state.lastAcceptedPositionTs && posTs < state.lastAcceptedPositionTs) {
+            return;
+        }
+        if (Number.isFinite(posTs) && posTs > 0) {
+            state.lastAcceptedPositionTs = posTs;
+        }
 
         localStorage.setItem("geolocation_granted", "true");
         localStorage.removeItem("geolocation_denied");
@@ -329,7 +338,8 @@ const Navigation = (() => {
             }
         } else {
             // If high-accuracy watchPosition times out or is unavailable before first lock,
-            // switch once to low-accuracy so indoor / Wi-Fi positioning can still acquire a fix.
+            // issue a one-shot low-accuracy lookup for a quick initial lock while keeping
+            // the high-accuracy watch running for turn-by-turn precision once GPS acquires.
             if (
                 state.active &&
                 !state.position &&
@@ -339,16 +349,17 @@ const Navigation = (() => {
                 'geolocation' in navigator
             ) {
                 state.usedLowAccuracyWatchFallback = true;
-                if (state.watchId !== null) {
-                    navigator.geolocation.clearWatch(state.watchId);
-                }
-                state.watchId = navigator.geolocation.watchPosition(
-                    (pos) => onPositionUpdate(pos, mapInstance),
-                    (fallbackErr) => onPositionError(fallbackErr, mapInstance),
+                navigator.geolocation.getCurrentPosition(
+                    (pos) => {
+                        if (state.active && !state.position) {
+                            onPositionUpdate(pos, mapInstance);
+                        }
+                    },
+                    () => {},
                     {
                         enableHighAccuracy: false,
                         maximumAge: 15000,
-                        timeout: 15000
+                        timeout: 12000
                     }
                 );
                 return;
