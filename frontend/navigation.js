@@ -57,6 +57,8 @@ const Navigation = (() => {
         state.rerouteOffsets = rerouteParams?.offsets ?? null;
         state.offRouteCount = 0;
         state.isRerouting = false;
+        state.sessionToken = (state.sessionToken || 0) + 1;
+        const activeSessionToken = state.sessionToken;
         ANNOUNCED_PRE.clear();
         ANNOUNCED_CONFIRM.clear();
 
@@ -84,11 +86,13 @@ const Navigation = (() => {
                 if ('geolocation' in navigator) {
                     requestFn(
                         (pos) => {
+                            if (!state.active || state.sessionToken !== activeSessionToken) return;
                             showToast("GPS location acquired!");
                             onPositionUpdate(pos, mapInstance);
                         },
                         (err) => {
-                            onPositionError(err, mapInstance);
+                            if (!state.active || state.sessionToken !== activeSessionToken) return;
+                            onPositionError(err, mapInstance, activeSessionToken);
                         },
                         { enableHighAccuracy: true, maximumAge: 10000, timeout: 8000, fallbackMaximumAge: 15000 }
                     );
@@ -134,8 +138,14 @@ const Navigation = (() => {
             state.usedLowAccuracyWatchFallback = false;
             state.lastAcceptedPositionTs = 0;
             state.watchId = navigator.geolocation.watchPosition(
-                (pos) => onPositionUpdate(pos, mapInstance),
-                (err) => onPositionError(err, mapInstance),
+                (pos) => {
+                    if (!state.active || state.sessionToken !== activeSessionToken) return;
+                    onPositionUpdate(pos, mapInstance);
+                },
+                (err) => {
+                    if (!state.active || state.sessionToken !== activeSessionToken) return;
+                    onPositionError(err, mapInstance, activeSessionToken);
+                },
                 {
                     enableHighAccuracy: true,
                     maximumAge: 3000,
@@ -210,6 +220,8 @@ const Navigation = (() => {
         state.destination = null;
         state.offRouteCount = 0;
         state.isRerouting = false;
+        state.sessionToken = (state.sessionToken || 0) + 1;
+        const activeSessionToken = state.sessionToken;
         ANNOUNCED_PRE.clear();
         ANNOUNCED_CONFIRM.clear();
     }
@@ -239,8 +251,12 @@ const Navigation = (() => {
             state.lastAcceptedPositionTs = posTs;
         }
 
-        localStorage.setItem("geolocation_granted", "true");
-        localStorage.removeItem("geolocation_denied");
+        try {
+            localStorage.setItem("geolocation_granted", "true");
+            localStorage.removeItem("geolocation_denied");
+        } catch (storageErr) {
+            console.warn('Geolocation state not persisted:', storageErr);
+        }
         if (typeof window.updateLocateButtonVisuals === 'function') {
             window.updateLocateButtonVisuals();
         }
@@ -323,11 +339,16 @@ const Navigation = (() => {
         logTick(smoothLat, smoothLng, accuracy, speed);
     }
 
-    function onPositionError(err, mapInstance) {
+    function onPositionError(err, mapInstance, sessionToken = state.sessionToken) {
+        if (!state.active || sessionToken !== state.sessionToken) return;
         console.warn('GPS error:', err?.code, err?.message);
         if (err && err.code === 1) { // PERMISSION_DENIED
-            localStorage.setItem("geolocation_denied", "true");
-            localStorage.removeItem("geolocation_granted");
+            try {
+                localStorage.setItem("geolocation_denied", "true");
+                localStorage.removeItem("geolocation_granted");
+            } catch (storageErr) {
+                console.warn('Geolocation state not persisted:', storageErr);
+            }
             if (typeof window.updateLocateButtonVisuals === 'function') {
                 window.updateLocateButtonVisuals();
             }
@@ -342,6 +363,7 @@ const Navigation = (() => {
             // the high-accuracy watch running for turn-by-turn precision once GPS acquires.
             if (
                 state.active &&
+                state.sessionToken === sessionToken &&
                 !state.position &&
                 !state.usedLowAccuracyWatchFallback &&
                 err &&
@@ -351,7 +373,7 @@ const Navigation = (() => {
                 state.usedLowAccuracyWatchFallback = true;
                 navigator.geolocation.getCurrentPosition(
                     (pos) => {
-                        if (state.active && !state.position) {
+                        if (state.active && state.sessionToken === sessionToken && !state.position) {
                             onPositionUpdate(pos, mapInstance);
                         }
                     },
@@ -656,6 +678,8 @@ const Navigation = (() => {
         state.currentManeuverIdx = 0;
         state.offRouteCount = 0;
         state.isRerouting = false;
+        state.sessionToken = (state.sessionToken || 0) + 1;
+        const activeSessionToken = state.sessionToken;
         ANNOUNCED_PRE.clear();
         ANNOUNCED_CONFIRM.clear();
         if (window.drawRoute) window.drawRoute(newSegments);
@@ -733,9 +757,11 @@ const Navigation = (() => {
         }
 
         // 2. Compass Status
+        const urlParams = new URLSearchParams(window.location?.search || '');
+        const isDebugOrSim = urlParams.has('debug') || urlParams.has('sim');
         const compassStateEl = document.getElementById('perm-status-compass');
         const compassBtn = document.getElementById('btn-fix-compass');
-        const compassMockState = localStorage.getItem("mock_compass_state") || "default";
+        const compassMockState = isDebugOrSim ? (localStorage.getItem("mock_compass_state") || "default") : "default";
 
         if (state._hasDeviceHeading || compassMockState === 'granted') {
             compassStateEl.className = 'perm-state status-granted';
@@ -760,7 +786,7 @@ const Navigation = (() => {
         // 3. Wake Lock Status
         const wakeStateEl = document.getElementById('perm-status-wakelock');
         const wakeBtn = document.getElementById('btn-fix-wakelock');
-        const wakeMockState = localStorage.getItem("mock_wakelock_state") || "default";
+        const wakeMockState = isDebugOrSim ? (localStorage.getItem("mock_wakelock_state") || "default") : "default";
 
         if (state.wakeLock || wakeMockState === 'granted') {
             wakeStateEl.className = 'perm-state status-granted';
