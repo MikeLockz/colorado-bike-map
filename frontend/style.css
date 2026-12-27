@@ -2315,6 +2315,20 @@ input[type="range"]::-webkit-slider-thumb:hover {
     max-width: 440px;
 }
 
+.location-settings-diagnostic {
+    width: 100%;
+    margin: -4px 0 14px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(255, 179, 0, 0.08);
+    border: 1px solid rgba(255, 179, 0, 0.22);
+    color: #ffd573;
+    font-size: 12px;
+    line-height: 1.4;
+    text-align: left;
+    word-break: break-word;
+}
+
 .warning-icon {
     background: linear-gradient(135deg, rgba(255, 179, 0, 0.15) 0%, rgba(255, 179, 0, 0.05) 100%);
     border: 1px solid rgba(255, 179, 0, 0.25);

@@ -5,6 +5,13 @@
 (function () {
     'use strict';
 
+    // Only intercept browser permission/sensor APIs when explicitly in ?debug or ?sim mode.
+    // Leaving native navigator.geolocation / navigator.permissions / navigator.wakeLock
+    // completely untouched in production avoids browser-specific quirks (especially iOS Safari)
+    // and prevents stale localStorage mock overrides from blocking real users.
+    const urlParams = new URLSearchParams(window.location?.search || '');
+    if (!urlParams.has('sim') && !urlParams.has('debug')) return;
+
     console.log('%c[MOCK] Permissions Mocking System initialized', 'color: #64ffda; font-weight: bold;');
 
     // Helper to log mocking actions in styling colors

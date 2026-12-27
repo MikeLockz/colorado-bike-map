@@ -24,7 +24,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     
     <!-- Custom Style -->
-    <link rel="stylesheet" href="style.css?v=20261226-share-routes">
+    <link rel="stylesheet" href="style.css?v=20261227-mobile-geo">
 </head>
 <body>
     <div class="app-container">
@@ -696,7 +696,8 @@
                     <i class="fa-solid fa-location-pin-lock"></i>
                 </div>
                 <h2>Enable Location Access</h2>
-                <p class="welcome-modal-desc">Location access is blocked. To center the map and plan routes from your current position, please enable location in your browser settings.</p>
+                <p class="welcome-modal-desc">Location access is blocked. To center the map and plan routes from your current position, please enable location in your browser and device settings.</p>
+                <p id="location-settings-diagnostic" class="location-settings-diagnostic hidden"></p>
                 
                 <!-- Browser Tabs -->
                 <div class="settings-tabs">
@@ -706,11 +707,11 @@
                 
                 <!-- Tab Content: iOS Safari -->
                 <div id="tab-content-ios" class="tab-content active">
-                    <div style="font-size: 12px; font-weight: bold; color: var(--accent-color); margin-bottom: 8px;">Option A: Website Settings</div>
+                    <div style="font-size: 12px; font-weight: bold; color: var(--accent-color); margin-bottom: 8px;">Option A: Safari Website Settings</div>
                     <ol class="settings-steps" style="margin-bottom: 16px;">
                         <li>
                             <span class="step-num">1</span>
-                            <span class="step-text">Tap the <strong>aA</strong> icon in the address bar.</span>
+                            <span class="step-text">Tap the <strong>Page Menu</strong> (or <strong>aA</strong>) icon in the address bar.</span>
                         </li>
                         <li>
                             <span class="step-num">2</span>
@@ -721,7 +722,7 @@
                             <span class="step-text">Change <strong>Location</strong> to <strong>Allow</strong>.</span>
                         </li>
                     </ol>
-                    <div style="font-size: 12px; font-weight: bold; color: var(--accent-color); margin-bottom: 8px;">Option B: iOS System Location Services (If blocked)</div>
+                    <div style="font-size: 12px; font-weight: bold; color: var(--accent-color); margin-bottom: 8px;">Option B: iOS System Location Services (Required even if Option A is Allow)</div>
                     <ol class="settings-steps">
                         <li>
                             <span class="step-num">1</span>
@@ -733,7 +734,7 @@
                         </li>
                         <li>
                             <span class="step-num">3</span>
-                            <span class="step-text">Scroll down, tap <strong>Safari Websites</strong>, and select <strong>While Using the App</strong>.</span>
+                            <span class="step-text">Scroll down, tap <strong>Safari Websites</strong>, select <strong>While Using the App</strong>, and enable <strong>Precise Location</strong>.</span>
                         </li>
                     </ol>
                 </div>
@@ -856,11 +857,11 @@
     
     <!-- Custom JS -->
     <script defer src="/a/script.js" data-website-id="4ee143d9-1b6c-467b-b39d-bb354e5373d5" data-host-url="/a" data-performance="true"></script>
-    <script src="mock-permissions.js?v=20261223-geo"></script>
+    <script src="mock-permissions.js?v=20261227-mobile-geo"></script>
     <script src="vendor/pocketbase.umd.js"></script>
-    <script src="app.js?v=20261226-share-routes"></script>
+    <script src="app.js?v=20261227-mobile-geo"></script>
     <script src="sim.js"></script>
     <script src="navigationMetricsFilter.js"></script>
-    <script src="navigation.js"></script>
+    <script src="navigation.js?v=20261227-mobile-geo"></script>
 </body>
 </html>

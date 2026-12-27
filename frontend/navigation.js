@@ -57,6 +57,8 @@ const Navigation = (() => {
         state.rerouteOffsets = rerouteParams?.offsets ?? null;
         state.offRouteCount = 0;
         state.isRerouting = false;
+        state.sessionToken = (state.sessionToken || 0) + 1;
+        const activeSessionToken = state.sessionToken;
         ANNOUNCED_PRE.clear();
         ANNOUNCED_CONFIRM.clear();
 
@@ -78,23 +80,24 @@ const Navigation = (() => {
         const btnFixGps = document.getElementById('btn-fix-gps');
         if (btnFixGps) {
             btnFixGps.onclick = () => {
-                const gpsDenied = localStorage.getItem("geolocation_denied") === "true";
-                if (gpsDenied) {
-                    if (window.showLocationSettingsModal) {
-                        window.showLocationSettingsModal();
-                    }
-                } else {
-                    if ('geolocation' in navigator) {
-                        navigator.geolocation.getCurrentPosition(
-                            (pos) => {
-                                showToast("GPS location acquired!");
-                                onPositionUpdate(pos, mapInstance);
-                            },
-                            (err) => {
-                                onPositionError(err, mapInstance);
-                            }
-                        );
-                    }
+                const requestFn = typeof window.requestBrowserPosition === 'function'
+                    ? window.requestBrowserPosition
+                    : (ok, err, opts) => navigator.geolocation.getCurrentPosition(ok, err, opts);
+                if ('geolocation' in navigator) {
+                    requestFn(
+                        (pos) => {
+                            if (!state.active || state.sessionToken !== activeSessionToken) return;
+                            showToast("GPS location acquired!");
+                            onPositionUpdate(pos, mapInstance);
+                        },
+                        (err) => {
+                            if (!state.active || state.sessionToken !== activeSessionToken) return;
+                            onPositionError(err, mapInstance, activeSessionToken);
+                        },
+                        { enableHighAccuracy: true, maximumAge: 10000, timeout: 8000, fallbackMaximumAge: 15000 }
+                    );
+                } else if (window.showLocationSettingsModal) {
+                    window.showLocationSettingsModal();
                 }
             };
         }
@@ -124,15 +127,25 @@ const Navigation = (() => {
 
         // Start GPS
         if ('geolocation' in navigator) {
-            const mockState = localStorage.getItem("mock_geolocation_state") || "default";
+            const urlParams = new URLSearchParams(window.location?.search || '');
+            const isDebugOrSim = urlParams.has('debug') || urlParams.has('sim');
+            const mockState = isDebugOrSim ? (localStorage.getItem("mock_geolocation_state") || "default") : "default";
             if (mockState === "default" && !window.isSecureContext) {
                 showToast('Insecure Context: Geolocation requires HTTPS or localhost on mobile.');
                 stop(mapInstance);
                 return;
             }
+            state.usedLowAccuracyWatchFallback = false;
+            state.lastAcceptedPositionTs = 0;
             state.watchId = navigator.geolocation.watchPosition(
-                (pos) => onPositionUpdate(pos, mapInstance),
-                (err) => onPositionError(err, mapInstance),
+                (pos) => {
+                    if (!state.active || state.sessionToken !== activeSessionToken) return;
+                    onPositionUpdate(pos, mapInstance);
+                },
+                (err) => {
+                    if (!state.active || state.sessionToken !== activeSessionToken) return;
+                    onPositionError(err, mapInstance, activeSessionToken);
+                },
                 {
                     enableHighAccuracy: true,
                     maximumAge: 3000,
@@ -207,6 +220,8 @@ const Navigation = (() => {
         state.destination = null;
         state.offRouteCount = 0;
         state.isRerouting = false;
+        state.sessionToken = (state.sessionToken || 0) + 1;
+        const activeSessionToken = state.sessionToken;
         ANNOUNCED_PRE.clear();
         ANNOUNCED_CONFIRM.clear();
     }
@@ -227,6 +242,24 @@ const Navigation = (() => {
     // --- GPS Handling ---
     function onPositionUpdate(pos, mapInstance) {
         if (!state.active) return;
+
+        const posTs = Number(pos?.timestamp);
+        if (Number.isFinite(posTs) && state.lastAcceptedPositionTs && posTs < state.lastAcceptedPositionTs) {
+            return;
+        }
+        if (Number.isFinite(posTs) && posTs > 0) {
+            state.lastAcceptedPositionTs = posTs;
+        }
+
+        try {
+            localStorage.setItem("geolocation_granted", "true");
+            localStorage.removeItem("geolocation_denied");
+        } catch (storageErr) {
+            console.warn('Geolocation state not persisted:', storageErr);
+        }
+        if (typeof window.updateLocateButtonVisuals === 'function') {
+            window.updateLocateButtonVisuals();
+        }
 
         const lat = pos.coords.latitude;
         const lng = pos.coords.longitude;
@@ -306,21 +339,59 @@ const Navigation = (() => {
         logTick(smoothLat, smoothLng, accuracy, speed);
     }
 
-    function onPositionError(err, mapInstance) {
-        console.warn('GPS error:', err.message);
-        if (err.code === 1) { // PERMISSION_DENIED
-            showToast('Location permission denied. Enable GPS to navigate.');
+    function onPositionError(err, mapInstance, sessionToken = state.sessionToken) {
+        if (!state.active || sessionToken !== state.sessionToken) return;
+        console.warn('GPS error:', err?.code, err?.message);
+        if (err && err.code === 1) { // PERMISSION_DENIED
+            try {
+                localStorage.setItem("geolocation_denied", "true");
+                localStorage.removeItem("geolocation_granted");
+            } catch (storageErr) {
+                console.warn('Geolocation state not persisted:', storageErr);
+            }
+            if (typeof window.updateLocateButtonVisuals === 'function') {
+                window.updateLocateButtonVisuals();
+            }
+            showToast('Location permission denied. Check Safari & iPhone Location Services.');
             stop(mapInstance);
             if (window.showLocationSettingsModal) {
-                window.showLocationSettingsModal();
+                window.showLocationSettingsModal(err);
             }
         } else {
+            // If high-accuracy watchPosition times out or is unavailable before first lock,
+            // issue a one-shot low-accuracy lookup for a quick initial lock while keeping
+            // the high-accuracy watch running for turn-by-turn precision once GPS acquires.
+            if (
+                state.active &&
+                state.sessionToken === sessionToken &&
+                !state.position &&
+                !state.usedLowAccuracyWatchFallback &&
+                err &&
+                (err.code === 2 || err.code === 3) &&
+                'geolocation' in navigator
+            ) {
+                state.usedLowAccuracyWatchFallback = true;
+                navigator.geolocation.getCurrentPosition(
+                    (pos) => {
+                        if (state.active && state.sessionToken === sessionToken && !state.position) {
+                            onPositionUpdate(pos, mapInstance);
+                        }
+                    },
+                    () => {},
+                    {
+                        enableHighAccuracy: false,
+                        maximumAge: 15000,
+                        timeout: 12000
+                    }
+                );
+                return;
+            }
             // Update banner to inform user
             const textEl = document.getElementById('nav-maneuver-text');
             if (textEl && !state.position) {
                 textEl.textContent = 'Waiting for GPS signal...';
             }
-            showToast(`GPS Error: ${err.message}`);
+            showToast(`GPS Error: ${err?.message || 'Unable to acquire location'}`);
             updateNavPermissionsPanel();
         }
     }
@@ -607,6 +678,8 @@ const Navigation = (() => {
         state.currentManeuverIdx = 0;
         state.offRouteCount = 0;
         state.isRerouting = false;
+        state.sessionToken = (state.sessionToken || 0) + 1;
+        const activeSessionToken = state.sessionToken;
         ANNOUNCED_PRE.clear();
         ANNOUNCED_CONFIRM.clear();
         if (window.drawRoute) window.drawRoute(newSegments);
@@ -684,9 +757,11 @@ const Navigation = (() => {
         }
 
         // 2. Compass Status
+        const urlParams = new URLSearchParams(window.location?.search || '');
+        const isDebugOrSim = urlParams.has('debug') || urlParams.has('sim');
         const compassStateEl = document.getElementById('perm-status-compass');
         const compassBtn = document.getElementById('btn-fix-compass');
-        const compassMockState = localStorage.getItem("mock_compass_state") || "default";
+        const compassMockState = isDebugOrSim ? (localStorage.getItem("mock_compass_state") || "default") : "default";
 
         if (state._hasDeviceHeading || compassMockState === 'granted') {
             compassStateEl.className = 'perm-state status-granted';
@@ -711,7 +786,7 @@ const Navigation = (() => {
         // 3. Wake Lock Status
         const wakeStateEl = document.getElementById('perm-status-wakelock');
         const wakeBtn = document.getElementById('btn-fix-wakelock');
-        const wakeMockState = localStorage.getItem("mock_wakelock_state") || "default";
+        const wakeMockState = isDebugOrSim ? (localStorage.getItem("mock_wakelock_state") || "default") : "default";
 
         if (state.wakeLock || wakeMockState === 'granted') {
             wakeStateEl.className = 'perm-state status-granted';
