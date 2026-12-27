@@ -78,23 +78,22 @@ const Navigation = (() => {
         const btnFixGps = document.getElementById('btn-fix-gps');
         if (btnFixGps) {
             btnFixGps.onclick = () => {
-                const gpsDenied = localStorage.getItem("geolocation_denied") === "true";
-                if (gpsDenied) {
-                    if (window.showLocationSettingsModal) {
-                        window.showLocationSettingsModal();
-                    }
-                } else {
-                    if ('geolocation' in navigator) {
-                        navigator.geolocation.getCurrentPosition(
-                            (pos) => {
-                                showToast("GPS location acquired!");
-                                onPositionUpdate(pos, mapInstance);
-                            },
-                            (err) => {
-                                onPositionError(err, mapInstance);
-                            }
-                        );
-                    }
+                const requestFn = typeof window.requestBrowserPosition === 'function'
+                    ? window.requestBrowserPosition
+                    : (ok, err, opts) => navigator.geolocation.getCurrentPosition(ok, err, opts);
+                if ('geolocation' in navigator) {
+                    requestFn(
+                        (pos) => {
+                            showToast("GPS location acquired!");
+                            onPositionUpdate(pos, mapInstance);
+                        },
+                        (err) => {
+                            onPositionError(err, mapInstance);
+                        },
+                        { enableHighAccuracy: true, maximumAge: 10000, timeout: 8000 }
+                    );
+                } else if (window.showLocationSettingsModal) {
+                    window.showLocationSettingsModal();
                 }
             };
         }
@@ -124,12 +123,15 @@ const Navigation = (() => {
 
         // Start GPS
         if ('geolocation' in navigator) {
-            const mockState = localStorage.getItem("mock_geolocation_state") || "default";
+            const urlParams = new URLSearchParams(window.location?.search || '');
+            const isDebugOrSim = urlParams.has('debug') || urlParams.has('sim');
+            const mockState = isDebugOrSim ? (localStorage.getItem("mock_geolocation_state") || "default") : "default";
             if (mockState === "default" && !window.isSecureContext) {
                 showToast('Insecure Context: Geolocation requires HTTPS or localhost on mobile.');
                 stop(mapInstance);
                 return;
             }
+            state.usedLowAccuracyWatchFallback = false;
             state.watchId = navigator.geolocation.watchPosition(
                 (pos) => onPositionUpdate(pos, mapInstance),
                 (err) => onPositionError(err, mapInstance),
@@ -228,6 +230,12 @@ const Navigation = (() => {
     function onPositionUpdate(pos, mapInstance) {
         if (!state.active) return;
 
+        localStorage.setItem("geolocation_granted", "true");
+        localStorage.removeItem("geolocation_denied");
+        if (typeof window.updateLocateButtonVisuals === 'function') {
+            window.updateLocateButtonVisuals();
+        }
+
         const lat = pos.coords.latitude;
         const lng = pos.coords.longitude;
         const accuracy = pos.coords.accuracy;
@@ -307,20 +315,50 @@ const Navigation = (() => {
     }
 
     function onPositionError(err, mapInstance) {
-        console.warn('GPS error:', err.message);
-        if (err.code === 1) { // PERMISSION_DENIED
-            showToast('Location permission denied. Enable GPS to navigate.');
+        console.warn('GPS error:', err?.code, err?.message);
+        if (err && err.code === 1) { // PERMISSION_DENIED
+            localStorage.setItem("geolocation_denied", "true");
+            localStorage.removeItem("geolocation_granted");
+            if (typeof window.updateLocateButtonVisuals === 'function') {
+                window.updateLocateButtonVisuals();
+            }
+            showToast('Location permission denied. Check Safari & iPhone Location Services.');
             stop(mapInstance);
             if (window.showLocationSettingsModal) {
-                window.showLocationSettingsModal();
+                window.showLocationSettingsModal(err);
             }
         } else {
+            // If high-accuracy watchPosition times out or is unavailable before first lock,
+            // switch once to low-accuracy so indoor / Wi-Fi positioning can still acquire a fix.
+            if (
+                state.active &&
+                !state.position &&
+                !state.usedLowAccuracyWatchFallback &&
+                err &&
+                (err.code === 2 || err.code === 3) &&
+                'geolocation' in navigator
+            ) {
+                state.usedLowAccuracyWatchFallback = true;
+                if (state.watchId !== null) {
+                    navigator.geolocation.clearWatch(state.watchId);
+                }
+                state.watchId = navigator.geolocation.watchPosition(
+                    (pos) => onPositionUpdate(pos, mapInstance),
+                    (fallbackErr) => onPositionError(fallbackErr, mapInstance),
+                    {
+                        enableHighAccuracy: false,
+                        maximumAge: 15000,
+                        timeout: 15000
+                    }
+                );
+                return;
+            }
             // Update banner to inform user
             const textEl = document.getElementById('nav-maneuver-text');
             if (textEl && !state.position) {
                 textEl.textContent = 'Waiting for GPS signal...';
             }
-            showToast(`GPS Error: ${err.message}`);
+            showToast(`GPS Error: ${err?.message || 'Unable to acquire location'}`);
             updateNavPermissionsPanel();
         }
     }
