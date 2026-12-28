@@ -170,21 +170,30 @@ This directory contains a suite of CLI tools and test scripts used to build, ins
   # Ship pushed main -> Cloudflare Edge (R2 + Worker) + lockdev-apps (release.yml + deploy-apps.yml) + verify live
   python3 tools/ship.py deploy
 
+  # Smart auto-deploy: ship Edge and auto-skip lockdev-apps when only tiles/styles/web/docs/iOS changed (~20s)
+  python3 tools/ship.py deploy --auto
+
+  # Deploy Cloudflare Edge only (alias for --skip-apps)
+  python3 tools/ship.py deploy --edge-only
+
   # Also refresh local Docker (:8081) and build/install/launch iPhone 17 Pro Simulator
   python3 tools/ship.py deploy --local --sim
 
   # Quick standalone build + install + launch on iPhone 17 Pro Simulator
   python3 tools/ship.py ios-sim
   ```
-* **Notes:** Uses `CLOUDFLARE_API_TOKEN` in CI or falls back automatically to local Wrangler OAuth (`cloudflare/deploy.py --apply`). iOS auto-refreshes live styles and tiles on launch/foreground via `HEAD /map-styles/{dark,daylight}.json` (`ETag`), so Xcode (`⌘R`) is only needed when Swift code under `ios/` changes.
+* **Notes:** Uses `CLOUDFLARE_API_TOKEN` in CI or falls back automatically to local Wrangler OAuth (`cloudflare/deploy.py --apply`), with automatic 20s Cloudflare propagation retries during live verification. `status` distinguishes non-runtime/tile-only lag on `prod apps host` from runtime drift when Cloudflare Edge is live on `HEAD`. iOS auto-refreshes live styles and tiles on launch/foreground via `HEAD /map-styles/{dark,daylight}.json` (`ETag`), so Xcode (`⌘R`) is only needed when Swift code under `ios/` changes.
 
 ### [data_bundle.py](data_bundle.py)
-* **Purpose:** Packs, publishes, and fetches the SHA-256 verified Front Range OSM/GIS/elevation/PMTiles data bundle (`backend/data_bundle.json`) via GitHub Releases.
+* **Purpose:** Packs, verifies, and fetches the SHA-256 verified Front Range OSM/GIS/elevation/PMTiles data bundle (`backend/data_bundle.json`) via GitHub Releases, including fast standalone `bike-routes.pmtiles` overrides (`pack-tiles`).
 * **Usage:**
   ```bash
-  # Publish updated local backend datasets & bike-routes.pmtiles to a new GitHub Release
-  python3 tools/data_bundle.py publish --version 2026-12-16-v6 --manifest backend/data_bundle.json
+  # Fast tile-only update: pack standalone ~2.3 MiB bike-routes.pmtiles override without repacking the base .tar.zst
+  python3 tools/data_bundle.py pack-tiles --version 2026-12-28-v8 --manifest backend/data_bundle.json
 
-  # Fetch and verify the manifest's bundle into backend/
+  # Full dataset update: pack slimmed OSM/GIS/elevation/PMTiles into a new .tar.zst bundle
+  python3 tools/data_bundle.py pack --tag front-range-data-2026-12-28-v6 --manifest backend/data_bundle.json
+
+  # Fetch and verify the manifest's bundle into backend/ (skips base .tar.zst download if only standalone PMTiles changed)
   python3 tools/data_bundle.py fetch --manifest backend/data_bundle.json --dest backend
   ```
