@@ -1249,6 +1249,131 @@ class MultiscaleCorridorGeneralizationTests(unittest.TestCase):
             ["LOWELL BLVD", "Broomfield Trail"],
         )
 
+    def test_dual_curb_lanes_preserve_same_side_across_intersections_without_zigzag(self):
+        # Two blocks of dual curb-edge bike lanes (north curb vs south curb, 16 m apart)
+        # separated by a 15 m cross-street gap. Block 1 north is slightly longer, block 2 south
+        # is slightly longer, but chain-level grouping keeps the ENTIRE continuous curb together.
+        n1 = self._feat(
+            [[-105.08000, 39.95015], [-105.07600, 39.95015]],  # ~340 m
+            cat="lanes",
+            sub="",
+            tier=3,
+            name="120th Ave",
+            label_name="120th Ave",
+        )
+        n2 = self._feat(
+            [[-105.07582, 39.95015], [-105.07250, 39.95015]],  # ~285 m (15 m gap after n1)
+            cat="lanes",
+            sub="",
+            tier=3,
+            name="120th Ave",
+            label_name="120th Ave",
+        )
+        s1 = self._feat(
+            [[-105.07980, 39.95000], [-105.07600, 39.95000]],  # ~325 m (16 m south of n1)
+            cat="lanes",
+            sub="",
+            tier=3,
+            name="120th Ave",
+            label_name="120th Ave",
+        )
+        s2 = self._feat(
+            [[-105.07582, 39.95000], [-105.07240, 39.95000]],  # ~293 m (slightly longer than n2)
+            cat="lanes",
+            sub="",
+            tier=3,
+            name="120th Ave",
+            label_name="120th Ave",
+        )
+        out = tile_generalization.apply_multiscale_corridor_generalization(
+            {"type": "FeatureCollection", "features": [s2, n1, s1, n2]}
+        )
+        z12_lats = {
+            round(f["geometry"]["coordinates"][0][1], 5)
+            for f in out["features"]
+            if f["tippecanoe"]["minzoom"] <= 12
+        }
+        # Both blocks at z12 must stay on ONE single curb instead of flipping north <-> south
+        self.assertEqual(len(z12_lats), 1)
+        # All 4 segments are preserved at z15+
+        self.assertEqual(len(out["features"]), 4)
+
+    def test_topological_bridge_restoration_heals_short_deferred_component_bridge(self):
+        # Continuous E-W paved spine with a short 28 m middle segment next to a parallel lane.
+        # Pass 2c must restore the 28 m bridge at z12 so the paved spine never splits into two
+        # disconnected components at overview zoom.
+        parallel_lane = self._feat(
+            [[-105.07920, 39.95018], [-105.07888, 39.95018]],
+            cat="lanes",
+            sub="",
+            tier=2,
+            name="Main St",
+            label_name="Main St",
+        )
+        west_trail = self._feat(
+            [[-105.08400, 39.95000], [-105.07920, 39.95000]],
+            cat="paths",
+            sub="paved",
+            tier=3,
+            name="Greenway",
+            label_name="Greenway",
+        )
+        mid_bridge = self._feat(
+            [[-105.07920, 39.95000], [-105.07888, 39.95000]],  # ~27 m bridge within 20 m of lane
+            cat="paths",
+            sub="paved",
+            tier=3,
+            name="Greenway Bridge",
+            label_name="Greenway",
+        )
+        east_trail = self._feat(
+            [[-105.07888, 39.95000], [-105.07400, 39.95000]],
+            cat="paths",
+            sub="paved",
+            tier=3,
+            name="Greenway",
+            label_name="Greenway",
+        )
+        out = tile_generalization.apply_multiscale_corridor_generalization(
+            {"type": "FeatureCollection", "features": [parallel_lane, west_trail, mid_bridge, east_trail]}
+        )
+        bridge_feats = [f for f in out["features"] if f["properties"]["name"] == "Greenway Bridge"]
+        self.assertTrue(any(f["tippecanoe"]["minzoom"] <= 12 for f in bridge_feats))
+
+    def test_truncated_whisker_deferred_when_continuation_defers_to_z15(self):
+        # Main spine + a 25 m sidepath whisker attached at one end whose continuation runs parallel
+        # to the main spine (so the continuation defers to z15, leaving a dangling 25 m whisker).
+        spine = self._feat(
+            [[-105.08400, 39.95000], [-105.07600, 39.95000]],
+            cat="lanes",
+            sub="",
+            tier=2,
+            name="Arterial",
+            label_name="Arterial",
+        )
+        whisker = self._feat(
+            [[-105.08000, 39.95000], [-105.08000, 39.95022]],  # ~24 m perpendicular stub
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="Connector Stub",
+            label_name="",
+        )
+        deferred_cont = self._feat(
+            [[-105.08000, 39.95022], [-105.07700, 39.95022]],  # ~255 m parallel 24 m north of spine -> z15
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="Parallel Sidewalk",
+            label_name="",
+        )
+        out = tile_generalization.apply_multiscale_corridor_generalization(
+            {"type": "FeatureCollection", "features": [spine, whisker, deferred_cont]}
+        )
+        whisker_out = [f for f in out["features"] if f["properties"]["name"] == "Connector Stub"]
+        self.assertEqual(len(whisker_out), 1)
+        self.assertEqual(whisker_out[0]["tippecanoe"]["minzoom"], 15)
+
 
 class ForbiddenHighwayFilterTests(unittest.TestCase):
     def _write_json(self, directory, filename, payload):

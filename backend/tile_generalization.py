@@ -882,6 +882,7 @@ def apply_multiscale_corridor_generalization(
 
     emitted = []  # list of (orig_idx, run_idx, feature_dict)
     emitted_was_deferred = []
+    emitted_orig_base_z = []
 
     # Spatial indices built from surviving higher-prominence z<=14 corridors
     # for continuity-first same-side selection and dead-end/orphan checks.
@@ -966,11 +967,15 @@ def apply_multiscale_corridor_generalization(
             }
             emitted.append((orig_idx, 0, f_out))
             emitted_was_deferred.append(False)
+            emitted_orig_base_z.append(base_z)
             stats[f"unchanged_z{base_z}"] += 1
             return
 
-        # Distinct featured routes never suppress each other; same-slug parallel tracks can collapse.
+        # Distinct featured routes never suppress each other; same-slug parallel tracks collapse
+        # cleanly at z12-z14 (using 42 m at z13 so dual/braided tracks collapse while Pass 2c
+        # restores any true featured-route connectivity bridges).
         req_tag = featured_slug if featured_slug else None
+        eff_z13_r = min(z13_radius_m, 42.0) if featured_slug else z13_radius_m
 
         sub_pts, seg_lens, seg_dirs, cos_lat = _subdivide_line(coords, sample_step_m=10.0)
         seg_minzooms = []
@@ -1012,7 +1017,7 @@ def apply_multiscale_corridor_generalization(
                 and grid_z13.has_parallel_abreast(
                     mx,
                     my,
-                    z13_radius_m,
+                    eff_z13_r,
                     cos_lat,
                     tx,
                     ty,
@@ -1075,6 +1080,7 @@ def apply_multiscale_corridor_generalization(
             }
             emitted.append((orig_idx, run_idx, f_out))
             emitted_was_deferred.append(was_def)
+            emitted_orig_base_z.append(base_z)
 
             if run_z <= 11:
                 grid_z11.add_line(run_coords, step_m=15.0, tag=featured_slug)
@@ -1252,9 +1258,47 @@ def apply_multiscale_corridor_generalization(
                     for cur in comp:
                         sp_pre_orphan[cur] = True
 
-        # Group connected, tangent-aligned same-side segments into chains so every block along
-        # the same side of a street shares one consistent chain-level priority and never flips
-        # back and forth between north and south curbs mid-corridor.
+        # Group connected, tangent-aligned same-side segments into chains (including strict
+        # collinear cross-street gaps <= 22 m with lateral offset < 4 m) so multi-block
+        # detached sidewalks stay on one consistent curb across intersections.
+        sp_cross_adj = defaultdict(set)
+        ep_cross_inv = 1.0 / 0.0003
+        ep_cross_grid = defaultdict(list)
+        for i, it in enumerate(wave_sp_items):
+            if sp_pre_orphan[i] or sp_all_cov[i] or sp_edge_nodes[i] is None:
+                continue
+            coords = it["coords"]
+            st, et = sp_end_tangents[i]
+            # Outward tangents point away from the polyline
+            ep_cross_grid[(int(math.floor(float(coords[0][0]) * ep_cross_inv)), int(math.floor(float(coords[0][1]) * ep_cross_inv)))].append(
+                (float(coords[0][0]), float(coords[0][1]), -st[0], -st[1], i)
+            )
+            ep_cross_grid[(int(math.floor(float(coords[-1][0]) * ep_cross_inv)), int(math.floor(float(coords[-1][1]) * ep_cross_inv)))].append(
+                (float(coords[-1][0]), float(coords[-1][1]), et[0], et[1], i)
+            )
+        for (cx, cy), pts in ep_cross_grid.items():
+            for lon_a, lat_a, ta_x, ta_y, ia in pts:
+                if ta_x == 0.0 and ta_y == 0.0:
+                    continue
+                sx = 111320.0 * math.cos(math.radians(lat_a))
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for lon_b, lat_b, tb_x, tb_y, ib in ep_cross_grid.get((cx + dcx, cy + dcy), ()):
+                            if ib <= ia:
+                                continue
+                            dx = (lon_b - lon_a) * sx
+                            dy = (lat_b - lat_a) * 110540.0
+                            dist = math.hypot(dx, dy)
+                            if dist <= 5.0 or dist > 22.0:
+                                continue
+                            ux, uy = dx / dist, dy / dist
+                            if (ta_x * ux + ta_y * uy) >= 0.90 and (tb_x * (-ux) + tb_y * (-uy)) >= 0.90:
+                                perp_a = abs(dx * (-ta_y) + dy * ta_x)
+                                perp_b = abs((-dx) * (-tb_y) + (-dy) * tb_x)
+                                if max(perp_a, perp_b) < 4.0:
+                                    sp_cross_adj[ia].add(ib)
+                                    sp_cross_adj[ib].add(ia)
+
         chain_id = [-1] * n_sp
         chains = []
         for i in range(n_sp):
@@ -1283,6 +1327,10 @@ def apply_multiscale_corridor_generalization(
                         if abs(tx * ntx + ty * nty) >= 0.65:
                             chain_id[nb] = cid
                             stack.append(nb)
+                for nb in sp_cross_adj.get(cur, ()):
+                    if chain_id[nb] == -1:
+                        chain_id[nb] = cid
+                        stack.append(nb)
             chains.append(comp)
 
         chain_keys = {}
@@ -1359,6 +1407,7 @@ def apply_multiscale_corridor_generalization(
                 }
                 emitted.append((orig_idx, 0, f_out))
                 emitted_was_deferred.append(True)
+                emitted_orig_base_z.append(base_z)
                 stats["orphan_deferred_z15"] += 1
                 continue
             _emit_generalized_item(
@@ -1381,8 +1430,105 @@ def apply_multiscale_corridor_generalization(
 
         pri_wave = waves_primary.get(wave_z)
         if pri_wave:
-            pri_wave.sort(key=lambda entry: entry[0])
-            for _, it in pri_wave:
+            # Group connected/collinear same-side chains of non-featured lanes & paved paths
+            # so multi-block dual curb-edge lanes/paths share one consistent chain priority and
+            # never zigzag across streets block-by-block.
+            pri_items = [it for _, it in pri_wave]
+            n_pri = len(pri_items)
+            p_adj = defaultdict(set)
+            p_ep_inv = 1.0 / 0.0003
+            p_ep_grid = defaultdict(list)
+            p_eligible = [
+                not it["featured_slug"] and it["cat"] in ("lanes", "paths")
+                for it in pri_items
+            ]
+            for i, it in enumerate(pri_items):
+                if not p_eligible[i]:
+                    continue
+                coords = it["coords"]
+                st = _endpoint_unit_tangent(coords, at_end=False)
+                et = _endpoint_unit_tangent(coords, at_end=True)
+                style = (it["cat"], it["sub"])
+                p_ep_grid[(int(math.floor(float(coords[0][0]) * p_ep_inv)), int(math.floor(float(coords[0][1]) * p_ep_inv)))].append(
+                    (float(coords[0][0]), float(coords[0][1]), -st[0], -st[1], style, i)
+                )
+                p_ep_grid[(int(math.floor(float(coords[-1][0]) * p_ep_inv)), int(math.floor(float(coords[-1][1]) * p_ep_inv)))].append(
+                    (float(coords[-1][0]), float(coords[-1][1]), et[0], et[1], style, i)
+                )
+            for (cx, cy), pts in p_ep_grid.items():
+                for lon_a, lat_a, ta_x, ta_y, style_a, ia in pts:
+                    if ta_x == 0.0 and ta_y == 0.0:
+                        continue
+                    sx = 111320.0 * math.cos(math.radians(lat_a))
+                    for dcx in (-1, 0, 1):
+                        for dcy in (-1, 0, 1):
+                            for lon_b, lat_b, tb_x, tb_y, style_b, ib in p_ep_grid.get((cx + dcx, cy + dcy), ()):
+                                if ib <= ia or style_b != style_a:
+                                    continue
+                                dx = (lon_b - lon_a) * sx
+                                dy = (lat_b - lat_a) * 110540.0
+                                dist = math.hypot(dx, dy)
+                                if dist <= 5.0:
+                                    if (ta_x * tb_x + ta_y * tb_y) <= -0.65:
+                                        p_adj[ia].add(ib)
+                                        p_adj[ib].add(ia)
+                                elif dist <= 22.0:
+                                    ux, uy = dx / dist, dy / dist
+                                    if (ta_x * ux + ta_y * uy) >= 0.90 and (tb_x * (-ux) + tb_y * (-uy)) >= 0.90:
+                                        perp_a = abs(dx * (-ta_y) + dy * ta_x)
+                                        perp_b = abs((-dx) * (-tb_y) + (-dy) * tb_x)
+                                        if max(perp_a, perp_b) < 4.0:
+                                            p_adj[ia].add(ib)
+                                            p_adj[ib].add(ia)
+
+            p_cid = [-1] * n_pri
+            p_chain_keys = {}
+            for i in range(n_pri):
+                if p_cid[i] != -1 or not p_eligible[i]:
+                    continue
+                cid = len(p_chain_keys)
+                comp = []
+                stack = [i]
+                p_cid[i] = cid
+                while stack:
+                    cur = stack.pop()
+                    comp.append(cur)
+                    for nb in p_adj.get(cur, ()):
+                        if p_cid[nb] == -1:
+                            p_cid[nb] = cid
+                            stack.append(nb)
+                tot_len = sum(pri_items[k]["length_m"] for k in comp)
+                min_tier = min(pri_items[k]["tier"] for k in comp)
+                min_fac = min(pri_items[k]["fac_rank"] for k in comp)
+                has_name = min(pri_items[k]["has_name"] for k in comp)
+                c_pts = [pt for k in comp for pt in pri_items[k]["coords"]]
+                avg_lon = sum(float(p[0]) for p in c_pts) / len(c_pts)
+                avg_lat = sum(float(p[1]) for p in c_pts) / len(c_pts)
+                dx_span = (max(float(p[0]) for p in c_pts) - min(float(p[0]) for p in c_pts)) * math.cos(math.radians(avg_lat))
+                dy_span = max(float(p[1]) for p in c_pts) - min(float(p[1]) for p in c_pts)
+                c_side = round(avg_lon, 5) if dy_span >= dx_span else -round(avg_lat, 5)
+                p_chain_keys[cid] = (
+                    1,  # non-featured
+                    min_tier,
+                    min_fac,
+                    0 if tot_len >= 600.0 else 1,
+                    has_name,
+                    -round(tot_len, -1),
+                    c_side,
+                    min(pri_items[k]["orig_idx"] for k in comp),
+                )
+
+            pri_ordered = []
+            for idx_p, (base_pkey, it) in enumerate(pri_wave):
+                cid = p_cid[idx_p]
+                if cid != -1:
+                    sort_k = (*p_chain_keys[cid], it["orig_idx"])
+                else:
+                    sort_k = (*base_pkey, it["orig_idx"])
+                pri_ordered.append((sort_k, it))
+
+            pri_ordered.sort(key=lambda entry: entry[0])
+            for _, it in pri_ordered:
                 _emit_generalized_item(
                     it["orig_idx"],
                     it["feat"],
@@ -1410,6 +1556,650 @@ def apply_multiscale_corridor_generalization(
                     it["cat"],
                     register_as_primary=False,
                 )
+
+    # Pass 2c: Post-wave topological bridge & T-junction restoration (z=12 -> z=13 -> z=14).
+    # Restores short/non-parallel deferred runs (orig_base_z <= z < cur_minzoom) that bridge
+    # two disconnected surviving components, reconnect a featured-route gap, or heal a
+    # generalization-induced T-junction undershoot — strictly guarded against creating new
+    # >= 40 m parallel doubles at overview zooms z12-z13.
+    n_emitted = len(emitted)
+    emitted_lens = [polyline_length_m(emitted[i][2]["geometry"]["coordinates"]) for i in range(n_emitted)]
+    emitted_tangents = [
+        (
+            _endpoint_unit_tangent(emitted[i][2]["geometry"]["coordinates"], at_end=False),
+            _endpoint_unit_tangent(emitted[i][2]["geometry"]["coordinates"], at_end=True),
+        )
+        for i in range(n_emitted)
+    ]
+
+    def _point_dist_m(p1, p2):
+        cos_l = math.cos(math.radians(0.5 * (float(p1[1]) + float(p2[1]))))
+        return math.hypot(
+            (float(p2[0]) - float(p1[0])) * 111320.0 * cos_l,
+            (float(p2[1]) - float(p1[1])) * 110540.0,
+        )
+
+    def _build_comp_map(indices, ep_snap_m=6.0, tj_snap_m=5.0):
+        """Return (idx -> comp_id, comp_id -> [idx, ...], seg_grid_pts) over `indices`."""
+        m = len(indices)
+        if m == 0:
+            return {}, {}, defaultdict(list)
+        parent = list(range(m))
+        rank = [0] * m
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a, b):
+            ra, rb = find(a), find(b)
+            if ra == rb:
+                return
+            if rank[ra] < rank[rb]:
+                ra, rb = rb, ra
+            parent[rb] = ra
+            if rank[ra] == rank[rb]:
+                rank[ra] += 1
+
+        pt_inv = 1.0 / 0.00025
+        pt_grid = defaultdict(list)
+        # Index both endpoints and interior sample points (for T-junction snapping)
+        for li, e_idx in enumerate(indices):
+            coords = emitted[e_idx][2]["geometry"]["coordinates"]
+            for pt in (coords[0], coords[-1]):
+                lon, lat = float(pt[0]), float(pt[1])
+                sx = 111320.0 * math.cos(math.radians(lat))
+                r2 = ep_snap_m * ep_snap_m
+                cx, cy = int(math.floor(lon * pt_inv)), int(math.floor(lat * pt_inv))
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for px, py, oli, is_ep in pt_grid.get((cx + dcx, cy + dcy), ()):
+                            lim2 = r2 if is_ep else (tj_snap_m * tj_snap_m)
+                            if ((px - lon) * sx) ** 2 + ((py - lat) * 110540.0) ** 2 <= lim2:
+                                union(li, oli)
+            sub_p, _, _, _ = _subdivide_line(coords, sample_step_m=12.0)
+            for k_pt, pt in enumerate(sub_p):
+                is_ep = k_pt == 0 or k_pt == len(sub_p) - 1
+                lon, lat = float(pt[0]), float(pt[1])
+                pt_grid[(int(math.floor(lon * pt_inv)), int(math.floor(lat * pt_inv)))].append(
+                    (lon, lat, li, is_ep)
+                )
+
+        # Second pass for endpoints added before interior points of later lines
+        if tj_snap_m > 0:
+            tj2 = tj_snap_m * tj_snap_m
+            for li, e_idx in enumerate(indices):
+                coords = emitted[e_idx][2]["geometry"]["coordinates"]
+                for pt in (coords[0], coords[-1]):
+                    lon, lat = float(pt[0]), float(pt[1])
+                    sx = 111320.0 * math.cos(math.radians(lat))
+                    cx, cy = int(math.floor(lon * pt_inv)), int(math.floor(lat * pt_inv))
+                    for dcx in (-1, 0, 1):
+                        for dcy in (-1, 0, 1):
+                            for px, py, oli, is_ep in pt_grid.get((cx + dcx, cy + dcy), ()):
+                                if oli == li:
+                                    continue
+                                if ((px - lon) * sx) ** 2 + ((py - lat) * 110540.0) ** 2 <= tj2:
+                                    union(li, oli)
+
+        root_to_cid = {}
+        idx_to_cid = {}
+        cid_to_members = defaultdict(list)
+        for li, e_idx in enumerate(indices):
+            r = find(li)
+            cid = root_to_cid.get(r)
+            if cid is None:
+                cid = len(root_to_cid)
+                root_to_cid[r] = cid
+            idx_to_cid[e_idx] = cid
+            cid_to_members[cid].append(e_idx)
+        return idx_to_cid, cid_to_members, pt_grid
+
+    def _parallel_overlap_m(coords, o_grid, min_perp_m=5.0, max_perp_m=40.0):
+        """Measure length (m) of coords running abreast within [min_perp_m, max_perp_m] of o_grid."""
+        if not o_grid.cells or len(coords) < 2:
+            return 0.0
+        sub_p, s_lens, s_dirs, cos_l = _subdivide_line(coords, sample_step_m=12.0)
+        ov = 0.0
+        for a, b, slen, (tx, ty) in zip(sub_p, sub_p[1:], s_lens, s_dirs):
+            if tx == 0.0 and ty == 0.0:
+                continue
+            mx = 0.5 * (a[0] + b[0])
+            my = 0.5 * (a[1] + b[1])
+            if o_grid.has_parallel_abreast(
+                mx, my, max_perp_m, cos_l, tx, ty, min_alignment=0.84, max_along_m=4.0
+            ):
+                if min_perp_m <= 0.0 or not o_grid.has_parallel_abreast(
+                    mx, my, min_perp_m, cos_l, tx, ty, min_alignment=0.84, max_along_m=2.0
+                ):
+                    ov += slen
+        return ov
+
+    for target_z in (12, 13, 14):
+        if target_z >= ceil_z or target_z < floor_z:
+            continue
+        vis_indices = [
+            i for i in range(n_emitted)
+            if int((emitted[i][2].get("tippecanoe") or {}).get("minzoom") or 15) <= target_z
+            and str((emitted[i][2].get("properties") or {}).get("route_category") or "") != "connectors"
+        ]
+        deferred_cands = [
+            i for i in range(n_emitted)
+            if emitted_orig_base_z[i] <= target_z
+            and int((emitted[i][2].get("tippecanoe") or {}).get("minzoom") or 15) > target_z
+            and str((emitted[i][2].get("properties") or {}).get("route_category") or "") != "connectors"
+        ]
+        if not vis_indices or not deferred_cands:
+            continue
+
+        idx_to_cid, cid_to_members, _ = _build_comp_map(vis_indices, ep_snap_m=6.0, tj_snap_m=5.0)
+        # Union-find over current components so restoring a bridge merges components dynamically
+        comp_parent = {cid: cid for cid in cid_to_members}
+
+        def _cfind(c):
+            while comp_parent[c] != c:
+                comp_parent[c] = comp_parent[comp_parent[c]]
+                c = comp_parent[c]
+            return c
+
+        def _cunion(c1, c2):
+            r1, r2 = _cfind(c1), _cfind(c2)
+            if r1 != r2:
+                comp_parent[r2] = r1
+
+        # Spatial grid of surviving <= target_z vertices + tangents for fast endpoint touch queries
+        vis_pt_inv = 1.0 / 0.00025
+        vis_pt_grid = defaultdict(list)  # (cx, cy) -> [(lon, lat, e_idx, tx, ty)]
+        vis_grid_z = _OrientedSpatialGrid(cell_deg=0.0006)
+        for e_idx in vis_indices:
+            coords = emitted[e_idx][2]["geometry"]["coordinates"]
+            vis_grid_z.add_line(coords, step_m=15.0)
+            sub_p, _, s_dirs, _ = _subdivide_line(coords, sample_step_m=10.0)
+            for k_pt, pt in enumerate(sub_p):
+                tx, ty = s_dirs[min(k_pt, len(s_dirs) - 1)] if s_dirs else (0.0, 0.0)
+                lon, lat = float(pt[0]), float(pt[1])
+                vis_pt_grid[(int(math.floor(lon * vis_pt_inv)), int(math.floor(lat * vis_pt_inv)))].append(
+                    (lon, lat, e_idx, tx, ty)
+                )
+
+        def _touching_vis(pt, snap_m=7.0):
+            lon, lat = float(pt[0]), float(pt[1])
+            sx = 111320.0 * math.cos(math.radians(lat))
+            r2 = snap_m * snap_m
+            cx, cy = int(math.floor(lon * vis_pt_inv)), int(math.floor(lat * vis_pt_inv))
+            hits = []
+            for dcx in (-1, 0, 1):
+                for dcy in (-1, 0, 1):
+                    for px, py, o_idx, tx, ty in vis_pt_grid.get((cx + dcx, cy + dcy), ()):
+                        if ((px - lon) * sx) ** 2 + ((py - lat) * 110540.0) ** 2 <= r2:
+                            hits.append((o_idx, tx, ty))
+            return hits
+
+        def _promote_run(e_idx, reason_key):
+            emitted[e_idx][2]["tippecanoe"]["minzoom"] = target_z
+            coords = emitted[e_idx][2]["geometry"]["coordinates"]
+            vis_grid_z.add_line(coords, step_m=15.0)
+            sub_p, _, s_dirs, _ = _subdivide_line(coords, sample_step_m=10.0)
+            for k_pt, pt in enumerate(sub_p):
+                tx, ty = s_dirs[min(k_pt, len(s_dirs) - 1)] if s_dirs else (0.0, 0.0)
+                lon, lat = float(pt[0]), float(pt[1])
+                vis_pt_grid[(int(math.floor(lon * vis_pt_inv)), int(math.floor(lat * vis_pt_inv)))].append(
+                    (lon, lat, e_idx, tx, ty)
+                )
+            stats[reason_key] += 1
+
+        # Pre-pass: Per-slug featured-route bridge restoration.
+        # Restores deferred segments of a featured route that reconnect two disconnected
+        # components of that SAME featured slug (snap=15 m), guarded against creating
+        # >= 40 m same-slug parallel doubles at z<=13.
+        feat_vis_by_slug = defaultdict(list)
+        feat_def_by_slug = defaultdict(list)
+        for i in vis_indices:
+            slug = str((emitted[i][2].get("properties") or {}).get("featured_route") or "")
+            if slug:
+                feat_vis_by_slug[slug].append(i)
+        for i in deferred_cands:
+            slug = str((emitted[i][2].get("properties") or {}).get("featured_route") or "")
+            if slug:
+                feat_def_by_slug[slug].append(i)
+        feat_promoted = set()
+        for slug, def_list in feat_def_by_slug.items():
+            vis_slug = feat_vis_by_slug.get(slug, [])
+            if len(vis_slug) < 2:
+                continue
+            s_i2c, s_c2m, _ = _build_comp_map(vis_slug, ep_snap_m=15.0, tj_snap_m=10.0)
+            if len(s_c2m) < 2:
+                continue
+            s_parent = {c: c for c in s_c2m}
+
+            def _sfind(c):
+                while s_parent[c] != c:
+                    s_parent[c] = s_parent[s_parent[c]]
+                    c = s_parent[c]
+                return c
+
+            slug_grid = _OrientedSpatialGrid(cell_deg=0.0006)
+            slug_pts = []
+            for vi in vis_slug:
+                vc = emitted[vi][2]["geometry"]["coordinates"]
+                slug_grid.add_line(vc, step_m=12.0)
+                slug_pts.append((vc[0], vc[-1], vi))
+
+            # BFS shortest-path bridge search through deferred segments of this featured slug
+            # (up to 4 hops, <= 240 m total) so multi-segment deferred gaps on US 36 Bikeway,
+            # Broomfield Trail, Boulder Creek, SE Community Loop, etc. reconnect cleanly.
+            def_ep_inv = 1.0 / 0.0003
+            def_ep_grid = defaultdict(list)
+            for e_idx in def_list:
+                ec = emitted[e_idx][2]["geometry"]["coordinates"]
+                for pt in (ec[0], ec[-1]):
+                    def_ep_grid[(int(math.floor(float(pt[0]) * def_ep_inv)), int(math.floor(float(pt[1]) * def_ep_inv)))].append(
+                        (float(pt[0]), float(pt[1]), e_idx)
+                    )
+            def_adj = defaultdict(set)
+            for e_idx in def_list:
+                ec = emitted[e_idx][2]["geometry"]["coordinates"]
+                for pt in (ec[0], ec[-1]):
+                    lon, lat = float(pt[0]), float(pt[1])
+                    sx = 111320.0 * math.cos(math.radians(lat))
+                    cx, cy = int(math.floor(lon * def_ep_inv)), int(math.floor(lat * def_ep_inv))
+                    for dcx in (-1, 0, 1):
+                        for dcy in (-1, 0, 1):
+                            for px, py, o_idx in def_ep_grid.get((cx + dcx, cy + dcy), ()):
+                                if o_idx != e_idx and ((px - lon) * sx) ** 2 + ((py - lat) * 110540.0) ** 2 <= 225.0:
+                                    def_adj[e_idx].add(o_idx)
+
+            def_touch_comps = {}
+            for e_idx in def_list:
+                ec = emitted[e_idx][2]["geometry"]["coordinates"]
+                touched = set()
+                for p_s, p_e, vi in slug_pts:
+                    if (
+                        _point_dist_m(ec[0], p_s) <= 15.0
+                        or _point_dist_m(ec[0], p_e) <= 15.0
+                        or _point_dist_m(ec[-1], p_s) <= 15.0
+                        or _point_dist_m(ec[-1], p_e) <= 15.0
+                    ):
+                        touched.add(_sfind(s_i2c[vi]))
+                if touched:
+                    def_touch_comps[e_idx] = touched
+
+            # Iteratively find shortest 1..4-hop deferred bridges joining two distinct slug components
+            for _iter in range(len(def_list)):
+                best_path = None  # (total_len, [e_idx, ...], c1, c2)
+                for start_e, start_cs in def_touch_comps.items():
+                    if start_e in feat_promoted:
+                        continue
+                    s_roots = {_sfind(c) for c in start_cs}
+                    # 1-hop direct bridge
+                    if len(s_roots) >= 2:
+                        ln = emitted_lens[start_e]
+                        if ln <= 240.0 and (best_path is None or ln < best_path[0]):
+                            r_list = sorted(s_roots)
+                            best_path = (ln, [start_e], r_list[0], r_list[1])
+                        continue
+                    if not s_roots:
+                        continue
+                    src_c = next(iter(s_roots))
+                    # Multi-hop BFS up to 4 hops, <= 240 m
+                    q = [(emitted_lens[start_e], [start_e])]
+                    seen_e = {start_e}
+                    while q:
+                        cur_len, path = q.pop(0)
+                        if best_path is not None and cur_len >= best_path[0]:
+                            continue
+                        if len(path) >= 4:
+                            continue
+                        last_e = path[-1]
+                        for nb in def_adj.get(last_e, ()):
+                            if nb in seen_e or nb in feat_promoted:
+                                continue
+                            new_len = cur_len + emitted_lens[nb]
+                            if new_len > 240.0:
+                                continue
+                            seen_e.add(nb)
+                            new_path = path + [nb]
+                            nb_roots = {_sfind(c) for c in def_touch_comps.get(nb, ())}
+                            other_roots = nb_roots - {src_c}
+                            if other_roots:
+                                if best_path is None or new_len < best_path[0]:
+                                    best_path = (new_len, new_path, src_c, next(iter(other_roots)))
+                            else:
+                                q.append((new_len, new_path))
+
+                if best_path is None:
+                    break
+                _, path_idxs, c1, c2 = best_path
+                # Parallel guard at z<=13
+                if target_z <= 13:
+                    tot_ov = sum(
+                        _parallel_overlap_m(emitted[pi][2]["geometry"]["coordinates"], slug_grid, min_perp_m=5.0, max_perp_m=40.0)
+                        for pi in path_idxs
+                    )
+                    if tot_ov >= 38.0:
+                        # Mark first segment skipped to avoid infinite loop
+                        for pi in path_idxs:
+                            feat_promoted.add(pi)
+                        continue
+                for e_idx in path_idxs:
+                    _promote_run(e_idx, f"featured_bridge_restored_z{target_z}")
+                    feat_promoted.add(e_idx)
+                    ec = emitted[e_idx][2]["geometry"]["coordinates"]
+                    slug_grid.add_line(ec, step_m=12.0)
+                    s_i2c[e_idx] = _sfind(c1)
+                    g_cs = {_cfind(idx_to_cid[o]) for o, _, _ in _touching_vis(ec[0], snap_m=14.0) if o in idx_to_cid}
+                    g_ce = {_cfind(idx_to_cid[o]) for o, _, _ in _touching_vis(ec[-1], snap_m=14.0) if o in idx_to_cid}
+                    all_gc = list(g_cs | g_ce)
+                    if all_gc:
+                        idx_to_cid[e_idx] = all_gc[0]
+                        for ogc in all_gc[1:]:
+                            _cunion(all_gc[0], ogc)
+                r1, r2 = _sfind(c1), _sfind(c2)
+                if r1 != r2:
+                    s_parent[r2] = r1
+
+        # Prioritize featured routes first, then shorter bridge segments
+        deferred_cands = [i for i in deferred_cands if i not in feat_promoted]
+        deferred_cands.sort(
+            key=lambda i: (
+                0 if (emitted[i][2].get("properties") or {}).get("featured_route") else 1,
+                emitted_lens[i],
+                i,
+            )
+        )
+
+        # Rule A: 1-hop component bridges (and T-junction undershoot reconnects)
+        promoted_set = set(feat_promoted)
+        remaining_cands = []
+        for e_idx in deferred_cands:
+            f_out = emitted[e_idx][2]
+            props = f_out.get("properties") or {}
+            coords = f_out["geometry"]["coordinates"]
+            ln = emitted_lens[e_idx]
+            is_feat = bool(props.get("featured_route"))
+            if not is_feat and ln > 160.0:
+                remaining_cands.append(e_idx)
+                continue
+
+            hits_s = _touching_vis(coords[0], snap_m=7.5 if not is_feat else 14.0)
+            hits_e = _touching_vis(coords[-1], snap_m=7.5 if not is_feat else 14.0)
+            if not hits_s or not hits_e:
+                remaining_cands.append(e_idx)
+                continue
+
+            cids_s = {_cfind(idx_to_cid[o]) for o, _, _ in hits_s if o in idx_to_cid}
+            cids_e = {_cfind(idx_to_cid[o]) for o, _, _ in hits_e if o in idx_to_cid}
+
+            bridges_comp = bool(cids_s and cids_e and cids_s.isdisjoint(cids_e))
+            bridges_tj = False
+            if not bridges_comp and ln <= 35.0:
+                # Check T-junction undershoot: end A touches line X, end B touches non-parallel line Y
+                st_t, et_t = emitted_tangents[e_idx]
+                for oa, _, _ in hits_s:
+                    for ob, otx, oty in hits_e:
+                        if oa == ob:
+                            continue
+                        if abs(et_t[0] * otx + et_t[1] * oty) < 0.85:
+                            bridges_tj = True
+                            break
+                    if bridges_tj:
+                        break
+
+            if not bridges_comp and not bridges_tj:
+                remaining_cands.append(e_idx)
+                continue
+
+            # Guard against creating a new >= 40 m overview parallel double at z<=13 (for ALL routes)
+            if target_z <= 13:
+                max_ov = 36.0 if bridges_comp else 24.0
+                if ln >= max_ov and _parallel_overlap_m(coords, vis_grid_z) >= max_ov:
+                    remaining_cands.append(e_idx)
+                    continue
+
+            _promote_run(e_idx, f"bridge_restored_z{target_z}" if bridges_comp else f"tjunction_restored_z{target_z}")
+            promoted_set.add(e_idx)
+            all_c = list(cids_s | cids_e)
+            if all_c:
+                base_c = all_c[0]
+                idx_to_cid[e_idx] = base_c
+                for oc in all_c[1:]:
+                    _cunion(base_c, oc)
+
+        # Rule B: 2-hop deferred component bridges (<= 110 m combined)
+        short_rem = [i for i in remaining_cands if emitted_lens[i] <= 75.0]
+        if short_rem:
+            rem_ep_inv = 1.0 / 0.00025
+            rem_ep_grid = defaultdict(list)
+            rem_comp_touch = {}  # e_idx -> (cids_at_start, cids_at_end)
+            for e_idx in short_rem:
+                coords = emitted[e_idx][2]["geometry"]["coordinates"]
+                cs = {_cfind(idx_to_cid[o]) for o, _, _ in _touching_vis(coords[0], snap_m=7.5) if o in idx_to_cid}
+                ce = {_cfind(idx_to_cid[o]) for o, _, _ in _touching_vis(coords[-1], snap_m=7.5) if o in idx_to_cid}
+                rem_comp_touch[e_idx] = (cs, ce)
+                # Index the FREE endpoint of single-ended deferred stubs
+                if bool(cs) != bool(ce):
+                    free_pt = coords[-1] if cs else coords[0]
+                    free_cids = cs if cs else ce
+                    lon, lat = float(free_pt[0]), float(free_pt[1])
+                    rem_ep_grid[(int(math.floor(lon * rem_ep_inv)), int(math.floor(lat * rem_ep_inv)))].append(
+                        (lon, lat, e_idx, free_cids)
+                    )
+            used_2hop = set()
+            for (cx, cy), items in rem_ep_grid.items():
+                for lon_a, lat_a, ea, cids_a in items:
+                    if ea in used_2hop:
+                        continue
+                    sx = 111320.0 * math.cos(math.radians(lat_a))
+                    for dcx in (-1, 0, 1):
+                        for dcy in (-1, 0, 1):
+                            for lon_b, lat_b, eb, cids_b in rem_ep_grid.get((cx + dcx, cy + dcy), ()):
+                                if eb <= ea or eb in used_2hop:
+                                    continue
+                                if ((lon_b - lon_a) * sx) ** 2 + ((lat_b - lat_a) * 110540.0) ** 2 > 49.0:
+                                    continue
+                                if emitted_lens[ea] + emitted_lens[eb] > 110.0:
+                                    continue
+                                ra_set = {_cfind(c) for c in cids_a}
+                                rb_set = {_cfind(c) for c in cids_b}
+                                if not ra_set or not rb_set or not ra_set.isdisjoint(rb_set):
+                                    continue
+                                if target_z <= 13:
+                                    ov_a = _parallel_overlap_m(emitted[ea][2]["geometry"]["coordinates"], vis_grid_z)
+                                    ov_b = _parallel_overlap_m(emitted[eb][2]["geometry"]["coordinates"], vis_grid_z)
+                                    if ov_a + ov_b >= 36.0:
+                                        continue
+                                _promote_run(ea, f"bridge_2hop_restored_z{target_z}")
+                                _promote_run(eb, f"bridge_2hop_restored_z{target_z}")
+                                used_2hop.add(ea)
+                                used_2hop.add(eb)
+                                all_c = list(ra_set | rb_set)
+                                base_c = all_c[0]
+                                idx_to_cid[ea] = base_c
+                                idx_to_cid[eb] = base_c
+                                for oc in all_c[1:]:
+                                    _cunion(base_c, oc)
+                                break
+                            if ea in used_2hop:
+                                break
+                        if ea in used_2hop:
+                            break
+
+    # Pass 2a-gen: Defer generalization-stranded floating short islands (< 390 m at z12-z13)
+    # ONLY when the component has no featured route AND its full z15 connected component is
+    # >= 420 m (guaranteeing standalone short test lines and true raw GIS islands are untouched).
+    # Defer to z15 (where full street-level geometry reconnects them) rather than z14.
+    all_non_conn = [
+        i for i in range(n_emitted)
+        if str((emitted[i][2].get("properties") or {}).get("route_category") or "") != "connectors"
+    ]
+    z15_c_map, z15_c_members, _ = _build_comp_map(all_non_conn, ep_snap_m=6.0, tj_snap_m=5.0)
+    z15_c_len = {
+        cid: sum(emitted_lens[m] for m in members)
+        for cid, members in z15_c_members.items()
+    }
+    for island_z in (12, 13):
+        if island_z >= ceil_z or island_z < floor_z:
+            continue
+        vis_z = [
+            i for i in all_non_conn
+            if int((emitted[i][2].get("tippecanoe") or {}).get("minzoom") or 15) <= island_z
+        ]
+        _, z_members, _ = _build_comp_map(vis_z, ep_snap_m=10.0, tj_snap_m=6.0)
+        # Index vertices of large (>= 400 m) surviving components at island_z so unique branches
+        # turning off a main corridor (within 32 m of a >= 400 m spine) are NEVER mistaken for
+        # floating islands!
+        large_inv = 1.0 / 0.0004
+        large_pts_grid = defaultdict(list)
+        for cid, members in z_members.items():
+            if sum(emitted_lens[m] for m in members) >= 400.0:
+                for m in members:
+                    sub_l, _, _, _ = _subdivide_line(emitted[m][2]["geometry"]["coordinates"], sample_step_m=20.0)
+                    for px, py in sub_l:
+                        large_pts_grid[(int(math.floor(float(px) * large_inv)), int(math.floor(float(py) * large_inv)))].append(
+                            (float(px), float(py))
+                        )
+
+        def _near_large_spine(coords, snap_m=32.0):
+            if not large_pts_grid:
+                return False
+            r2 = snap_m * snap_m
+            for pt in (coords[0], coords[-1]):
+                lon, lat = float(pt[0]), float(pt[1])
+                sx = 111320.0 * math.cos(math.radians(lat))
+                cx, cy = int(math.floor(lon * large_inv)), int(math.floor(lat * large_inv))
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for px, py in large_pts_grid.get((cx + dcx, cy + dcy), ()):
+                            if ((px - lon) * sx) ** 2 + ((py - lat) * 110540.0) ** 2 <= r2:
+                                return True
+            return False
+
+        defer_target = clamp_z(15)
+        for cid, members in z_members.items():
+            tot_len = sum(emitted_lens[m] for m in members)
+            if tot_len >= 390.0:
+                continue
+            if any((emitted[m][2].get("properties") or {}).get("featured_route") for m in members):
+                continue
+            # Preserve unique branches (>= 120 m) anchored within 32 m of a surviving >= 400 m corridor
+            if tot_len >= 120.0 and any(_near_large_spine(emitted[m][2]["geometry"]["coordinates"], snap_m=32.0) for m in members):
+                continue
+            # Only defer shards that were fragmented from a larger >= 420 m z15 component
+            parent_z15_max = max(z15_c_len.get(z15_c_map.get(m, -1), 0.0) for m in members)
+            if parent_z15_max >= 420.0 and parent_z15_max > tot_len * 1.25:
+                for m in members:
+                    emitted[m][2]["tippecanoe"]["minzoom"] = max(
+                        int(emitted[m][2]["tippecanoe"]["minzoom"]), defer_target
+                    )
+                    stats[f"gen_island_deferred_z{island_z}"] += 1
+
+    # Pass 2d: Final overview parallel-double guard at z12-z13.
+    # Catches any residual non-bridge line still running parallel abreast within 5-40 m for >= 42 m
+    # next to a higher-prominence surviving z<=13 corridor (excluding distinct featured routes).
+    surv_z13_par = [
+        i for i in all_non_conn
+        if int((emitted[i][2].get("tippecanoe") or {}).get("minzoom") or 15) <= 13
+        and emitted_lens[i] >= 42.0
+    ]
+    if surv_z13_par:
+        def _par_rank(i):
+            p = emitted[i][2].get("properties") or {}
+            cat = str(p.get("route_category") or "")
+            sub = str(p.get("path_subtype") or "")
+            feat = str(p.get("featured_route") or "")
+            try:
+                tier = int(p.get("bike_tier") or 4)
+            except (TypeError, ValueError):
+                tier = 4
+            return (
+                0 if feat else 1,
+                tier,
+                _FACILITY_PROMINENCE_RANK.get((cat, sub), 6),
+                -emitted_lens[i],
+                i,
+            )
+
+        surv_z13_par.sort(key=_par_rank)
+        par_keep_grid = _OrientedSpatialGrid(cell_deg=0.0006)
+        par_defer_z = clamp_z(14)
+        for i in surv_z13_par:
+            f_out = emitted[i][2]
+            p = f_out.get("properties") or {}
+            feat = str(p.get("featured_route") or "")
+            coords = f_out["geometry"]["coordinates"]
+            ln = emitted_lens[i]
+            # Distinct featured routes never suppress each other
+            req_tag = feat if feat else None
+            sub_p, s_lens, s_dirs, cos_l = _subdivide_line(coords, sample_step_m=12.0)
+            ov = 0.0
+            for a, b, slen, (tx, ty) in zip(sub_p, sub_p[1:], s_lens, s_dirs):
+                if tx == 0.0 and ty == 0.0:
+                    continue
+                mx = 0.5 * (a[0] + b[0])
+                my = 0.5 * (a[1] + b[1])
+                if par_keep_grid.has_parallel_abreast(
+                    mx, my, 40.0, cos_l, tx, ty, min_alignment=0.85, max_along_m=4.0, require_tag=req_tag
+                ) and not par_keep_grid.has_parallel_abreast(
+                    mx, my, 5.0, cos_l, tx, ty, min_alignment=0.85, max_along_m=2.0, require_tag=req_tag
+                ):
+                    ov += slen
+            if ov >= 42.0 and ov >= 0.55 * ln:
+                f_out["tippecanoe"]["minzoom"] = max(int(f_out["tippecanoe"]["minzoom"]), par_defer_z)
+                stats["parallel_guard_deferred_z14"] += 1
+            else:
+                par_keep_grid.add_line(coords, step_m=12.0, tag=feat)
+
+    # Pass 2b-whisker: Defer short (< 35 m) non-featured dead-end whiskers whose free end was
+    # truncated by a z > target_z deferral (leaving an ugly dangling stub sticking off a corridor).
+    all_def_pt_inv = 1.0 / 0.00025
+    all_ep_by_z = defaultdict(list)
+    for i in all_non_conn:
+        mz_i = int((emitted[i][2].get("tippecanoe") or {}).get("minzoom") or 15)
+        coords_i = emitted[i][2]["geometry"]["coordinates"]
+        for pt in (coords_i[0], coords_i[-1]):
+            lon, lat = float(pt[0]), float(pt[1])
+            all_ep_by_z[(int(math.floor(lon * all_def_pt_inv)), int(math.floor(lat * all_def_pt_inv)))].append(
+                (lon, lat, i, mz_i)
+            )
+    whisker_target = clamp_z(15)
+    for wz in (12, 13, 14):
+        if wz >= ceil_z or wz < floor_z:
+            continue
+        for i in all_non_conn:
+            f_out = emitted[i][2]
+            mz_i = int((f_out.get("tippecanoe") or {}).get("minzoom") or 15)
+            if mz_i > wz or emitted_lens[i] >= 35.0 or emitted_lens[i] < 2.0:
+                continue
+            props = f_out.get("properties") or {}
+            if props.get("featured_route") or props.get("route_category") == "featured":
+                continue
+            coords_i = f_out["geometry"]["coordinates"]
+            end_vis = [False, False]
+            end_long_vis = [False, False]
+            end_def_cont = [False, False]
+            for ei, pt in enumerate((coords_i[0], coords_i[-1])):
+                lon, lat = float(pt[0]), float(pt[1])
+                sx = 111320.0 * math.cos(math.radians(lat))
+                cx, cy = int(math.floor(lon * all_def_pt_inv)), int(math.floor(lat * all_def_pt_inv))
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for px, py, o_idx, o_mz in all_ep_by_z.get((cx + dcx, cy + dcy), ()):
+                            if o_idx == i:
+                                continue
+                            d2 = ((px - lon) * sx) ** 2 + ((py - lat) * 110540.0) ** 2
+                            if o_mz <= wz and d2 <= 144.0:  # <= 12 m
+                                end_vis[ei] = True
+                                if d2 <= 36.0 and emitted_lens[o_idx] > 50.0:
+                                    end_long_vis[ei] = True
+                            elif o_mz > wz and d2 <= 36.0:  # <= 6 m deferred continuation
+                                end_def_cont[ei] = True
+            if (end_long_vis[0] and not end_vis[1] and end_def_cont[1]) or (
+                end_long_vis[1] and not end_vis[0] and end_def_cont[0]
+            ):
+                f_out["tippecanoe"]["minzoom"] = max(mz_i, whisker_target)
+                stats[f"whisker_deferred_z{wz}"] += 1
 
     # Pass 2a: Defer short floating orphan generic-sidepath islands (<= orphan_max_len_m)
     # left disconnected at z<=14 after parallel splitting to z15+ instead of deleting them.
