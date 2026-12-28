@@ -1449,7 +1449,7 @@ def apply_multiscale_corridor_generalization(
                 coords = it["coords"]
                 st = _endpoint_unit_tangent(coords, at_end=False)
                 et = _endpoint_unit_tangent(coords, at_end=True)
-                style = (it["cat"], it["sub"], it["tier"])
+                style = (it["cat"], it["sub"], it["tier"], it["has_name"])
                 p_ep_grid[(int(math.floor(float(coords[0][0]) * p_ep_inv)), int(math.floor(float(coords[0][1]) * p_ep_inv)))].append(
                     (float(coords[0][0]), float(coords[0][1]), -st[0], -st[1], style, i)
                 )
