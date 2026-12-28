@@ -4,6 +4,8 @@
 Usage:
   python3 tools/ship.py status               # Inspect sync status across git, data, edge, prod, local, and iOS
   python3 tools/ship.py deploy               # Ship pushed main -> apps host + Cloudflare Edge + verify live
+  python3 tools/ship.py deploy --auto        # Ship Edge, and skip apps host if only tiles/styles/edge/docs/iOS changed
+  python3 tools/ship.py deploy --edge-only   # Ship Cloudflare Edge only (alias for --skip-apps)
   python3 tools/ship.py deploy --local --sim # Also refresh local Docker and rebuild/launch iOS Simulator
   python3 tools/ship.py ios-sim              # Build, install, and launch the iOS app on iPhone 17 Pro Simulator
 
@@ -35,6 +37,31 @@ LOCAL_ORIGIN = "http://localhost:8081"
 IOS_PROJECT = REPO_ROOT / "ios" / "ColoradoBikeMap" / "ColoradoBikeMap.xcodeproj"
 IOS_SCHEME = "ColoradoBikeMap"
 DEFAULT_SIMULATOR = "iPhone 17 Pro"
+
+# Offline data/tile-generation scripts under backend/ that do not affect the
+# lockdev-apps Flask/Rust/PocketBase runtime containers in production.
+NON_RUNTIME_BACKEND_FILES = frozenset({
+    "backend/build_tiles.py",
+    "backend/tile_generalization.py",
+    "backend/sync_gis_data.py",
+    "backend/sync_osm_data.py",
+    "backend/sync_elevation_data.py",
+})
+
+APPS_RUNTIME_EXACT_PATHS = frozenset({
+    "compose.production.yml",
+    "requirements.production.txt",
+    ".dockerignore",
+    "tools/data_bundle.py",
+})
+
+APPS_RUNTIME_PREFIXES = (
+    "rust/",
+    "pb_migrations/",
+    "pb_hooks/",
+    "deployment/",
+    "Dockerfile",
+)
 
 
 def run_capture(cmd: list[str], *, cwd: Path = REPO_ROOT, check: bool = False) -> subprocess.CompletedProcess[str]:
@@ -81,6 +108,82 @@ def expected_tile_info() -> tuple[str, str, str]:
     pmtiles_sha = (bundle.get("files") or {}).get("bike-routes.pmtiles", "")
     tile_version = f"br-{pmtiles_sha[:10]}" if pmtiles_sha else "unknown"
     return bundle_tag, pmtiles_sha, tile_version
+
+
+def expected_pmtiles_release_tag() -> str | None:
+    bundle = json.loads(DATA_BUNDLE_PATH.read_text(encoding="utf-8"))
+    pmtiles = bundle.get("pmtiles")
+    if isinstance(pmtiles, dict) and pmtiles.get("tag"):
+        return str(pmtiles["tag"])
+    return None
+
+
+def _data_bundle_non_pmtiles_changed(deployed_sha: str, head_sha: str) -> bool:
+    """Return True if any non-PMTiles routing/GIS file changed in backend/data_bundle.json."""
+    old_res = run_capture(["git", "show", f"{deployed_sha}:backend/data_bundle.json"])
+    new_res = run_capture(["git", "show", f"{head_sha}:backend/data_bundle.json"])
+    if old_res.returncode != 0 or new_res.returncode != 0:
+        return True
+    try:
+        old_files = (json.loads(old_res.stdout).get("files") or {})
+        new_files = (json.loads(new_res.stdout).get("files") or {})
+    except (json.JSONDecodeError, AttributeError):
+        return True
+    old_non_pmtiles = {k: v for k, v in old_files.items() if k != "bike-routes.pmtiles"}
+    new_non_pmtiles = {k: v for k, v in new_files.items() if k != "bike-routes.pmtiles"}
+    return old_non_pmtiles != new_non_pmtiles
+
+
+def is_apps_runtime_path(path: str, *, data_bundle_runtime_changed: bool | None = None) -> bool:
+    """Return True if a repo-relative path impacts the lockdev-apps runtime containers."""
+    normalized = path.strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/")
+    if not normalized:
+        return False
+    if normalized in APPS_RUNTIME_EXACT_PATHS:
+        return True
+    if any(normalized.startswith(prefix) for prefix in APPS_RUNTIME_PREFIXES):
+        return True
+    if normalized == "backend/data_bundle.json":
+        return True if data_bundle_runtime_changed is None else bool(data_bundle_runtime_changed)
+    if normalized.startswith("backend/"):
+        if normalized in NON_RUNTIME_BACKEND_FILES:
+            return False
+        if normalized.startswith("backend/map_styles/"):
+            return False
+        base = os.path.basename(normalized)
+        if base.startswith("test_") and base.endswith(".py"):
+            return False
+        return True
+    return False
+
+
+def apps_runtime_changed_since(deployed_sha: str | None, head_sha: str) -> tuple[bool, list[str]]:
+    """Inspect git diff between deployed_sha and head_sha to detect lockdev-apps runtime changes.
+
+    Returns ``(changed, matching_paths)``. Fails safe to ``(True, [...])`` when the
+    deployed revision is unknown or unreachable in local git history.
+    """
+    if not deployed_sha:
+        return True, ["<unknown deployed revision>"]
+    if deployed_sha == head_sha:
+        return False, []
+    diff_res = run_capture(["git", "diff", "--name-only", f"{deployed_sha}..{head_sha}"])
+    if diff_res.returncode != 0:
+        return True, [f"<git diff unavailable for {deployed_sha[:7]}..{head_sha[:7]}>"]
+
+    changed_files = [line.strip() for line in diff_res.stdout.splitlines() if line.strip()]
+    data_bundle_changed: bool | None = None
+    if "backend/data_bundle.json" in changed_files:
+        data_bundle_changed = _data_bundle_non_pmtiles_changed(deployed_sha, head_sha)
+
+    runtime_paths = [
+        path for path in changed_files
+        if is_apps_runtime_path(path, data_bundle_runtime_changed=data_bundle_changed)
+    ]
+    return bool(runtime_paths), runtime_paths
 
 
 def git_info() -> dict[str, object]:
@@ -179,6 +282,8 @@ def print_status(*, strict: bool = False) -> int:
     styles_synced = cf_check.returncode == 0
 
     data_release_ok = github_release_exists(bundle_tag) if bundle_tag else False
+    pmtiles_tag = expected_pmtiles_release_tag()
+    pmtiles_release_ok = github_release_exists(pmtiles_tag) if pmtiles_tag else True
     apps_release_tag = f"apps-{g['head']}"
     apps_release_ok = github_release_exists(apps_release_tag)
 
@@ -198,6 +303,14 @@ def print_status(*, strict: bool = False) -> int:
     prod_apps_ver = ((prod_cfg or {}).get("tile_versions") or {}).get("bike_routes") if prod_cfg_status == 200 else None
     deployed_apps_sha = latest_deployed_apps_sha()
     deployed_apps_matches_head = bool(deployed_apps_sha and deployed_apps_sha == g["head"])
+    apps_runtime_changed, apps_runtime_paths = apps_runtime_changed_since(deployed_apps_sha, str(g["head"]))
+    edge_live_on_head = edge_ver == expected_ver and edge_style_matches
+    apps_lag_non_runtime_only = (
+        prod_cfg_status == 200
+        and bool(deployed_apps_sha)
+        and not apps_runtime_changed
+        and edge_live_on_head
+    )
 
     local_style_status, local_style_headers, local_style = http_get_json(f"{LOCAL_ORIGIN}/map-styles/dark.json")
     local_ver = None
@@ -232,25 +345,45 @@ def print_status(*, strict: bool = False) -> int:
         local_pmtiles_ver == expected_ver and styles_synced,
         f"disk={local_pmtiles_ver} expected={expected_ver} cf_styles_sync={styles_synced}",
     )
+    data_release_detail = f"{bundle_tag} ({'published' if data_release_ok else 'MISSING'})"
+    if pmtiles_tag:
+        data_release_detail += f" + pmtiles {pmtiles_tag} ({'published' if pmtiles_release_ok else 'MISSING'})"
     row(
         "github data release",
-        data_release_ok,
-        f"{bundle_tag} ({'published' if data_release_ok else 'MISSING'})",
+        data_release_ok and pmtiles_release_ok,
+        data_release_detail,
+    )
+    apps_release_status: bool | None = True if apps_release_ok else (None if apps_lag_non_runtime_only else False)
+    apps_release_note = "published" if apps_release_ok else (
+        "not required (non-runtime/tile-only commits ahead)" if apps_lag_non_runtime_only else "NOT PUBLISHED"
     )
     row(
         "github app release",
-        apps_release_ok,
-        f"{apps_release_tag[:17]}... ({'published' if apps_release_ok else 'NOT PUBLISHED'})",
+        apps_release_status,
+        f"{apps_release_tag[:17]}... ({apps_release_note})",
     )
     row(
         "cloudflare edge",
-        edge_ver == expected_ver and edge_style_matches,
+        edge_live_on_head,
         f"tiles={edge_ver or 'unreachable'} expected={expected_ver} style_match={edge_style_matches} dark_etag={edge_etag or 'n/a'}",
     )
+    apps_fully_synced = prod_apps_ver == expected_ver and deployed_apps_matches_head
+    apps_status: bool | None = True if apps_fully_synced else (None if apps_lag_non_runtime_only else False)
+    apps_detail = (
+        f"tiles={prod_apps_ver or 'unreachable'} expected={expected_ver} "
+        f"deployed_sha={(deployed_apps_sha or 'unknown')[:7]} head={g['head_short']}"
+    )
+    if not apps_fully_synced and apps_lag_non_runtime_only:
+        apps_detail += " (non-runtime/tile-only commits ahead; Cloudflare Edge live on HEAD)"
+    elif not apps_fully_synced and apps_runtime_changed and apps_runtime_paths:
+        preview = ", ".join(apps_runtime_paths[:3])
+        if len(apps_runtime_paths) > 3:
+            preview += ", ..."
+        apps_detail += f" (runtime changes: {preview})"
     row(
         "prod apps host",
-        prod_apps_ver == expected_ver and deployed_apps_matches_head,
-        f"tiles={prod_apps_ver or 'unreachable'} expected={expected_ver} deployed_sha={(deployed_apps_sha or 'unknown')[:7]} head={g['head_short']}",
+        apps_status,
+        apps_detail,
     )
     row(
         "local docker (:8081)",
@@ -316,7 +449,7 @@ def wait_for_workflow_run(
             break
         if run_id is not None:
             break
-        time.sleep(3)
+        time.sleep(2)
 
     if run_id is None:
         sys.exit(f"Error: could not find newly dispatched {workflow_file} run (match_head_sha={match_head_sha})")
@@ -380,7 +513,7 @@ def wait_for_ci_checks(head_sha: str) -> None:
             return
 
         print(f"Waiting for CI checks to finish: {', '.join(pending)}...", flush=True)
-        time.sleep(10)
+        time.sleep(5)
 
     sys.exit(f"Error: timed out waiting for CI checks on {head_sha[:7]}")
 
@@ -483,21 +616,51 @@ def verify_live_production(
     expected_head_sha: str | None = None,
     check_apps: bool = True,
     check_edge: bool = True,
+    edge_retry_timeout_s: float = 20.0,
+    edge_retry_interval_s: float = 2.0,
 ) -> None:
     print(f"\nVerifying live production endpoints for {expected_ver}...", flush=True)
     if check_edge:
-        status, _, health = http_get_json(f"{PROD_ORIGIN}/edge-health")
-        if status != 200 or (health or {}).get("active_version") != expected_ver:
-            sys.exit(f"Edge verification failed: /edge-health returned status={status} body={health}")
+        deadline = time.monotonic() + max(0.0, edge_retry_timeout_s)
+        attempt = 0
+        while True:
+            attempt += 1
+            status, _, health = http_get_json(f"{PROD_ORIGIN}/edge-health")
+            if status == 200 and (health or {}).get("active_version") == expected_ver:
+                break
+            if time.monotonic() >= deadline:
+                sys.exit(f"Edge verification failed: /edge-health returned status={status} body={health}")
+            print(
+                f"  Waiting for Cloudflare Edge /edge-health propagation "
+                f"(attempt {attempt}: status={status} active={(health or {}).get('active_version')})...",
+                flush=True,
+            )
+            time.sleep(edge_retry_interval_s)
+
         for theme in ("dark", "daylight"):
-            st, hdrs, style = http_get_json(f"{PROD_ORIGIN}/map-styles/{theme}.json")
-            src_url = ((style or {}).get("sources") or {}).get("bike-routes", {}).get("url", "")
             expected_doc = expected_style_document(theme, expected_ver)
-            if st != 200 or expected_ver not in src_url:
-                sys.exit(f"Edge style verification failed for {theme}: status={st} source={src_url}")
-            if expected_doc is not None and style != expected_doc:
-                sys.exit(f"Edge style content mismatch for {theme}: live style JSON differs from HEAD template")
-            print(f"  [OK] /map-styles/{theme}.json -> {expected_ver} style=exact (etag={hdrs.get('etag')})")
+            style_deadline = time.monotonic() + max(0.0, edge_retry_timeout_s)
+            style_attempt = 0
+            while True:
+                style_attempt += 1
+                st, hdrs, style = http_get_json(f"{PROD_ORIGIN}/map-styles/{theme}.json")
+                src_url = ((style or {}).get("sources") or {}).get("bike-routes", {}).get("url", "")
+                version_ok = st == 200 and expected_ver in src_url
+                content_ok = expected_doc is None or style == expected_doc
+                if version_ok and content_ok:
+                    print(f"  [OK] /map-styles/{theme}.json -> {expected_ver} style=exact (etag={hdrs.get('etag')})")
+                    break
+                if time.monotonic() >= style_deadline:
+                    if not version_ok:
+                        sys.exit(f"Edge style verification failed for {theme}: status={st} source={src_url}")
+                    sys.exit(f"Edge style content mismatch for {theme}: live style JSON differs from HEAD template")
+                print(
+                    f"  Waiting for Cloudflare Edge /map-styles/{theme}.json propagation "
+                    f"(attempt {style_attempt}: status={st} version_ok={version_ok} content_ok={content_ok})...",
+                    flush=True,
+                )
+                time.sleep(edge_retry_interval_s)
+
         tj_status, tj_hdrs, tj_data = http_get_json(f"{PROD_ORIGIN}/tiles/{expected_ver}/bike-routes/tilejson.json?fmt=mvt")
         if tj_status != 200 or not isinstance(tj_data, dict):
             sys.exit(f"Edge TileJSON verification failed: HTTP {tj_status}")
@@ -608,13 +771,34 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     bundle_tag, expected_sha, expected_ver = expected_tile_info()
     print(f"Shipping commit {g['head_short']} (bundle={bundle_tag}, tiles={expected_ver})", flush=True)
 
+    skip_apps = bool(args.skip_apps or getattr(args, "edge_only", False))
+    if not skip_apps and getattr(args, "auto", False):
+        deployed_sha = latest_deployed_apps_sha()
+        runtime_changed, runtime_paths = apps_runtime_changed_since(deployed_sha, str(g["head"]))
+        if not runtime_changed:
+            skip_apps = True
+            print(
+                f"Auto mode: no lockdev-apps runtime changes between {(deployed_sha or 'unknown')[:7]} and {g['head_short']} "
+                "(Edge/tiles/styles/non-runtime only); skipping release.yml and deploy-apps.yml.",
+                flush=True,
+            )
+        else:
+            preview = ", ".join(runtime_paths[:5])
+            if len(runtime_paths) > 5:
+                preview += ", ..."
+            print(
+                f"Auto mode: lockdev-apps runtime changed since {(deployed_sha or 'unknown')[:7]} ({preview}); "
+                "deploying both Cloudflare Edge and lockdev-apps.",
+                flush=True,
+            )
+
     if not args.skip_edge:
         deploy_cloudflare_edge_from_head(str(g["head"]), expected_sha, dry_run=args.dry_run)
     else:
         run_stream([sys.executable, str(REPO_ROOT / "cloudflare" / "build_styles.py"), "--check"], dry_run=args.dry_run)
         run_stream(["node", "--test", str(REPO_ROOT / "cloudflare" / "test_worker.mjs")], dry_run=args.dry_run)
 
-    if not args.skip_apps:
+    if not skip_apps:
         if not args.dry_run:
             wait_for_ci_checks(str(g["head"]))
         apps_tag = f"apps-{g['head']}"
@@ -661,7 +845,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         verify_live_production(
             expected_ver,
             expected_head_sha=str(g["head"]),
-            check_apps=not args.skip_apps,
+            check_apps=not skip_apps,
             check_edge=not args.skip_edge,
         )
         print()
@@ -684,6 +868,16 @@ def main() -> int:
 
     p_deploy = sub.add_parser("deploy", help="Ship pushed main to Cloudflare Edge + lockdev-apps and verify live.")
     p_deploy.add_argument("--skip-apps", action="store_true", help="Skip release.yml and deploy-apps.yml.")
+    p_deploy.add_argument(
+        "--edge-only",
+        action="store_true",
+        help="Alias for --skip-apps: deploy Cloudflare Edge only (skip release.yml and deploy-apps.yml).",
+    )
+    p_deploy.add_argument(
+        "--auto",
+        action="store_true",
+        help="Automatically skip lockdev-apps deploy when only Edge/tiles/styles/docs/iOS changed since the last deployed SHA.",
+    )
     p_deploy.add_argument("--skip-edge", action="store_true", help="Skip Cloudflare R2 + Worker deployment.")
     p_deploy.add_argument("--local", action="store_true", help="Also rebuild local Docker backend & frontend.")
     p_deploy.add_argument("--sim", action="store_true", help="Also build, install, and launch on iOS Simulator.")

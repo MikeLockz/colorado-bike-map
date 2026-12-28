@@ -30,6 +30,6 @@ while time.monotonic() < deadline:
     if required <= latest.keys() and all(latest[name]['conclusion'] == 'success' for name in required):
         print('All required checks passed at source ' + sha)
         break
-    time.sleep(15)
+    time.sleep(5)
 else:
     raise SystemExit('Required checks were missing/pending after 15 minutes')

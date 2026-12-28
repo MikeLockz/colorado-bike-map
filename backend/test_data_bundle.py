@@ -341,6 +341,251 @@ class DataBundleAndSlimmingTests(unittest.TestCase):
                 rc = data_bundle.main(["fetch", "--manifest", manifest_path, "--dest", tmpdir])
             self.assertEqual(rc, 0)
 
+    def test_pack_tiles_updates_pmtiles_override_preserving_base_bundle(self):
+        gis_bytes = b'{"elements":[]}'
+        old_pmtiles = b"PMTiles\x03old-tiles"
+        new_pmtiles = b"PMTiles\x03new-standalone-tiles-v4"
+        gis_sha = hashlib.sha256(gis_bytes).hexdigest()
+        old_sha = hashlib.sha256(old_pmtiles).hexdigest()
+        new_sha = hashlib.sha256(new_pmtiles).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_dir = os.path.join(tmpdir, "backend")
+            os.makedirs(src_dir)
+            with open(os.path.join(src_dir, "bike-routes.pmtiles"), "wb") as f:
+                f.write(new_pmtiles)
+
+            manifest_path = os.path.join(src_dir, "data_bundle.json")
+            base_manifest = {
+                "version": "2026-12-28-v3",
+                "tag": "front-range-data-2026-12-28-v3",
+                "asset": "front-range-data-2026-12-28-v3.tar.zst",
+                "url": "https://github.com/MikeLockz/colorado-bike-map/releases/download/front-range-data-2026-12-28-v3/front-range-data-2026-12-28-v3.tar.zst",
+                "sha256": "a" * 64,
+                "compressed_bytes": 12345,
+                "uncompressed_bytes": 67890,
+                "files": {
+                    "a.json": gis_sha,
+                    "bike-routes.pmtiles": old_sha,
+                },
+            }
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(base_manifest, f)
+
+            out_asset = os.path.join(tmpdir, "custom-bike-tiles-v4.pmtiles")
+            rc = data_bundle.main([
+                "pack-tiles",
+                "--source-dir", src_dir,
+                "--manifest", manifest_path,
+                "--version", "2026-12-28-v4",
+                "--output", out_asset,
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.isfile(out_asset))
+            with open(out_asset, "rb") as f:
+                self.assertEqual(f.read(), new_pmtiles)
+            with open(f"{out_asset}.sha256", "r", encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), f"{new_sha}  custom-bike-tiles-v4.pmtiles")
+
+            updated = data_bundle.load_manifest(manifest_path)
+            # Base bundle metadata and non-pmtiles file hashes remain intact.
+            self.assertEqual(updated["tag"], base_manifest["tag"])
+            self.assertEqual(updated["asset"], base_manifest["asset"])
+            self.assertEqual(updated["url"], base_manifest["url"])
+            self.assertEqual(updated["sha256"], base_manifest["sha256"])
+            self.assertEqual(updated["files"]["a.json"], gis_sha)
+            # Both files["bike-routes.pmtiles"] and pmtiles block reflect new asset.
+            self.assertEqual(updated["files"]["bike-routes.pmtiles"], new_sha)
+            self.assertEqual(updated["pmtiles"]["tag"], "bike-tiles-2026-12-28-v4")
+            self.assertEqual(updated["pmtiles"]["asset"], "custom-bike-tiles-v4.pmtiles")
+            self.assertEqual(
+                updated["pmtiles"]["url"],
+                "https://github.com/MikeLockz/colorado-bike-map/releases/download/bike-tiles-2026-12-28-v4/custom-bike-tiles-v4.pmtiles",
+            )
+            self.assertEqual(updated["pmtiles"]["sha256"], new_sha)
+            self.assertEqual(updated["pmtiles"]["bytes"], len(new_pmtiles))
+
+    def test_fetch_with_pmtiles_override_extracts_base_and_downloads_standalone_pmtiles(self):
+        gis_bytes = b'{"elements":[{"id":1}]}'
+        old_pmtiles = b"PMTiles\x03stale-in-base-tar"
+        new_pmtiles = b"PMTiles\x03fresh-standalone"
+        gis_sha = hashlib.sha256(gis_bytes).hexdigest()
+        new_sha = hashlib.sha256(new_pmtiles).hexdigest()
+
+        tar_bytes = _make_tar_bytes([
+            ("a.json", gis_bytes),
+            ("bike-routes.pmtiles", old_pmtiles),
+        ])
+        fake_zst_bytes = b"FAKEZST:" + tar_bytes
+        zst_sha = hashlib.sha256(fake_zst_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest_path = os.path.join(tmpdir, "data_bundle.json")
+            dest_dir = os.path.join(tmpdir, "dest")
+            base_url = "https://example.com/base.tar.zst"
+            pmtiles_url = "https://example.com/bike-tiles-v4.pmtiles"
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "tag": "front-range-data-base",
+                    "asset": "base.tar.zst",
+                    "url": base_url,
+                    "sha256": zst_sha,
+                    "files": {
+                        "a.json": gis_sha,
+                        "bike-routes.pmtiles": new_sha,
+                    },
+                    "pmtiles": {
+                        "tag": "bike-tiles-v4",
+                        "asset": "bike-tiles-v4.pmtiles",
+                        "url": pmtiles_url,
+                        "sha256": new_sha,
+                        "bytes": len(new_pmtiles),
+                    },
+                }, f)
+
+            downloads = []
+
+            def fake_download(url, dest_path, timeout=180):
+                downloads.append(url)
+                payload = fake_zst_bytes if url == base_url else new_pmtiles
+                with open(dest_path, "wb") as out:
+                    out.write(payload)
+
+            def fake_decompress(zst_path, tar_path):
+                with open(zst_path, "rb") as src:
+                    raw = src.read()
+                self.assertTrue(raw.startswith(b"FAKEZST:"))
+                with open(tar_path, "wb") as out:
+                    out.write(raw[len(b"FAKEZST:"):])
+
+            with patch.object(data_bundle, "download_file", side_effect=fake_download), \
+                 patch.object(data_bundle, "_decompress_zst_to_tar", side_effect=fake_decompress):
+                rc = data_bundle.main(["fetch", "--manifest", manifest_path, "--dest", dest_dir])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(downloads, [base_url, pmtiles_url])
+            with open(os.path.join(dest_dir, "a.json"), "rb") as f:
+                self.assertEqual(f.read(), gis_bytes)
+            with open(os.path.join(dest_dir, "bike-routes.pmtiles"), "rb") as f:
+                self.assertEqual(f.read(), new_pmtiles)
+
+    def test_fetch_with_pmtiles_override_skips_base_archive_when_gis_files_already_match(self):
+        gis_bytes = b'{"elements":[{"id":2}]}'
+        old_pmtiles = b"PMTiles\x03old-local"
+        new_pmtiles = b"PMTiles\x03fresh-standalone-only"
+        gis_sha = hashlib.sha256(gis_bytes).hexdigest()
+        new_sha = hashlib.sha256(new_pmtiles).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_dir = os.path.join(tmpdir, "dest")
+            os.makedirs(dest_dir)
+            with open(os.path.join(dest_dir, "a.json"), "wb") as f:
+                f.write(gis_bytes)
+            with open(os.path.join(dest_dir, "bike-routes.pmtiles"), "wb") as f:
+                f.write(old_pmtiles)
+
+            manifest_path = os.path.join(tmpdir, "data_bundle.json")
+            base_url = "https://example.com/base-should-not-download.tar.zst"
+            pmtiles_url = "https://example.com/bike-tiles-v5.pmtiles"
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "tag": "front-range-data-base",
+                    "asset": "base.tar.zst",
+                    "url": base_url,
+                    "sha256": "b" * 64,
+                    "files": {
+                        "a.json": gis_sha,
+                        "bike-routes.pmtiles": new_sha,
+                    },
+                    "pmtiles": {
+                        "tag": "bike-tiles-v5",
+                        "asset": "bike-tiles-v5.pmtiles",
+                        "url": pmtiles_url,
+                        "sha256": new_sha,
+                        "bytes": len(new_pmtiles),
+                    },
+                }, f)
+
+            downloads = []
+
+            def fake_download(url, dest_path, timeout=180):
+                downloads.append(url)
+                if url == base_url:
+                    raise AssertionError("Base .tar.zst should not be downloaded when GIS files already match")
+                with open(dest_path, "wb") as out:
+                    out.write(new_pmtiles)
+
+            with patch.object(data_bundle, "download_file", side_effect=fake_download):
+                rc = data_bundle.main(["fetch", "--manifest", manifest_path, "--dest", dest_dir])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(downloads, [pmtiles_url])
+            with open(os.path.join(dest_dir, "bike-routes.pmtiles"), "rb") as f:
+                self.assertEqual(f.read(), new_pmtiles)
+
+    def test_fetch_with_pmtiles_override_rejects_tampered_pmtiles_sha256(self):
+        gis_bytes = b'{"elements":[]}'
+        expected_pmtiles = b"PMTiles\x03expected"
+        gis_sha = hashlib.sha256(gis_bytes).hexdigest()
+        expected_sha = hashlib.sha256(expected_pmtiles).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_dir = os.path.join(tmpdir, "dest")
+            os.makedirs(dest_dir)
+            with open(os.path.join(dest_dir, "a.json"), "wb") as f:
+                f.write(gis_bytes)
+
+            manifest_path = os.path.join(tmpdir, "data_bundle.json")
+            pmtiles_url = "https://example.com/bike-tiles-tampered.pmtiles"
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "tag": "front-range-data-base",
+                    "asset": "base.tar.zst",
+                    "url": "https://example.com/base.tar.zst",
+                    "sha256": "c" * 64,
+                    "files": {
+                        "a.json": gis_sha,
+                        "bike-routes.pmtiles": expected_sha,
+                    },
+                    "pmtiles": {
+                        "tag": "bike-tiles-tampered",
+                        "asset": "bike-tiles-tampered.pmtiles",
+                        "url": pmtiles_url,
+                        "sha256": expected_sha,
+                        "bytes": len(expected_pmtiles),
+                    },
+                }, f)
+
+            def fake_download(url, dest_path, timeout=180):
+                with open(dest_path, "wb") as out:
+                    out.write(b"PMTiles\x03TAMPERED-BYTES")
+
+            with patch.object(data_bundle, "download_file", side_effect=fake_download):
+                with self.assertRaisesRegex(ValueError, "PMTiles SHA256 mismatch"):
+                    data_bundle.main(["fetch", "--manifest", manifest_path, "--dest", dest_dir])
+            self.assertFalse(os.path.exists(os.path.join(dest_dir, "bike-routes.pmtiles")))
+
+    def test_load_manifest_rejects_mismatched_pmtiles_override_sha256(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest_path = os.path.join(tmpdir, "bad_manifest.json")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "tag": "front-range-data-base",
+                    "asset": "base.tar.zst",
+                    "url": "https://example.com/base.tar.zst",
+                    "sha256": "d" * 64,
+                    "files": {"bike-routes.pmtiles": "1" * 64},
+                    "pmtiles": {
+                        "tag": "bike-tiles-v1",
+                        "asset": "bike-tiles-v1.pmtiles",
+                        "url": "https://example.com/bike-tiles-v1.pmtiles",
+                        "sha256": "2" * 64,
+                        "bytes": 128,
+                    },
+                }, f)
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                data_bundle.load_manifest(manifest_path)
+
 
 if __name__ == "__main__":
     unittest.main()

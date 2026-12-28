@@ -31,8 +31,9 @@ def main():
         disposable_analytics_token='disposable-analytics-summary-token-00000000'
         (root/'analytics-summary-token').write_text(disposable_analytics_token+'\n')
         run(['sudo','install','-o','10001','-g','10001','-m','400',str(root/'analytics-summary-token'),'/etc/lockdev-apps/colorado-bike-map/analytics-summary-token'])
-        for component,file in [('backend','Dockerfile.production'),('frontend','Dockerfile.frontend'),('pocketbase','Dockerfile.pocketbase')]:
-            run(['docker','buildx','build','--load','-f',file,'-t','colorado-bike-map-compose-check:'+component,'.'],300)
+        if os.environ.get('COLORADO_BIKE_MAP_USE_PREBUILT_IMAGES') != '1':
+            for component,file in [('backend','Dockerfile.production'),('frontend','Dockerfile.frontend'),('pocketbase','Dockerfile.pocketbase')]:
+                run(['docker','buildx','build','--load','-f',file,'-t','colorado-bike-map-compose-check:'+component,'.'],300)
         environment=root/'release.env'
         environment.write_text('\n'.join('COLORADO_BIKE_MAP_'+component.upper()+'_IMAGE=colorado-bike-map-compose-check:'+component for component in ['backend','frontend','pocketbase'])+'\n')
         for network in ['lockdev-apps-ingress','lockdev-apps-metrics']:
