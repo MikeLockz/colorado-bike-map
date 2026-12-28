@@ -592,14 +592,6 @@ class _OsmWayGraph:
                     if e.layer != expected_layer:
                         score += 10.0
 
-                    # Authority claim-gravity: pull overlapping lower-authority agency layers
-                    # (DRCOG/COTREX) onto the exact OSM edge already claimed by local city/county,
-                    # only when genuinely close (<= 12 m) so distinct parallel streets don't merge.
-                    if claimed_edges and eid in claimed_edges and perp <= 12.0:
-                        score -= 6.0
-                    if featured_claimed_edges and eid in featured_claimed_edges and perp <= 12.0:
-                        score -= 4.0
-
                     if way_class == "road" and e.is_link:
                         score += 8.0
 
@@ -613,6 +605,23 @@ class _OsmWayGraph:
 
         if not cands:
             return None
+
+        # Authority claim-gravity: pull overlapping lower-authority agency layers (DRCOG/COTREX)
+        # onto the exact OSM edge already claimed by local city/county when genuinely close (<= 12 m),
+        # UNLESS an unclaimed distinct OSM way sits right underneath this GIS line (min_perp <= 4 m
+        # and the claimed edge is > min_perp + 3.5 m away — e.g. Pond Trail 8 m beside US 36 Bikeway).
+        if claimed_edges or featured_claimed_edges:
+            min_perp = min(c[3] for c in cands)
+            adjusted_cands = []
+            for score, eid, s_pos, perp, signed_lat, oneway, is_link in cands:
+                allow_gravity = perp <= 12.0 and (min_perp > 4.0 or perp <= min_perp + 3.5)
+                if allow_gravity:
+                    if claimed_edges and eid in claimed_edges:
+                        score -= 6.0
+                    if featured_claimed_edges and eid in featured_claimed_edges:
+                        score -= 4.0
+                adjusted_cands.append((score, eid, s_pos, perp, signed_lat, oneway, is_link))
+            cands = adjusted_cands
 
         # Divided-boulevard median guard: if a single road centerline sits strictly between TWO
         # opposing oneway=yes carriageways (one on the left >= 4.5 m, one on the right >= 4.5 m,
@@ -1691,38 +1700,59 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
     fb_end_grid: dict[tuple[int, int], list[tuple[float, float, float, float, int]]] = defaultdict(list)
     fb_seg_grid: dict[tuple[int, int], list[tuple[float, float, float, float, float, float, int]]] = defaultdict(list)
 
-    def _index_gis_feature(f_coords: list, f_idx: int) -> None:
-        if len(f_coords) < 2:
+    def _walk_segment_cells(x1: float, y1: float, x2: float, y2: float, inv: float) -> set[tuple[int, int]]:
+        cx0 = int(math.floor(min(x1, x2) * inv))
+        cx1 = int(math.floor(max(x1, x2) * inv))
+        cy0 = int(math.floor(min(y1, y2) * inv))
+        cy1 = int(math.floor(max(y1, y2) * inv))
+        if (cx1 - cx0) <= 20 and (cy1 - cy0) <= 20:
+            return {(cx, cy) for cx in range(cx0, cx1 + 1) for cy in range(cy0, cy1 + 1)}
+        # Long straight segment (> ~880 m): sample along the segment so every crossed cell is indexed
+        steps = max(2, int(max(abs(x2 - x1), abs(y2 - y1)) * inv * 2.0) + 1)
+        cells: set[tuple[int, int]] = set()
+        for k in range(steps + 1):
+            t = k / steps
+            px = x1 + (x2 - x1) * t
+            py = y1 + (y2 - y1) * t
+            cells.add((int(math.floor(px * inv)), int(math.floor(py * inv))))
+        return cells
+
+    def _index_gis_feature(geom: dict | None, f_idx: int) -> None:
+        if not isinstance(geom, dict):
             return
-        for at_end in (False, True):
-            ep = f_coords[-1] if at_end else f_coords[0]
-            ex, ey = float(ep[0]), float(ep[1])
-            etx, ety = _outward_tangent(f_coords, at_end=at_end)
-            fb_end_grid[(int(math.floor(ex * fb_seg_inv)), int(math.floor(ey * fb_seg_inv)))].append(
-                (ex, ey, etx, ety, f_idx)
-            )
-        for a, b in zip(f_coords, f_coords[1:]):
-            x1, y1, x2, y2 = float(a[0]), float(a[1]), float(b[0]), float(b[1])
-            sx = scale_x(0.5 * (y1 + y2))
-            dx = (x2 - x1) * sx
-            dy = (y2 - y1) * 110540.0
-            ln = math.hypot(dx, dy)
-            if ln <= 1e-4:
+        gtype = geom.get("type")
+        if gtype == "LineString":
+            parts = [geom.get("coordinates") or []]
+        elif gtype == "MultiLineString":
+            parts = [p for p in (geom.get("coordinates") or []) if isinstance(p, (list, tuple))]
+        else:
+            return
+        for f_coords in parts:
+            if len(f_coords) < 2:
                 continue
-            stx, sty = dx / ln, dy / ln
-            cx0 = int(math.floor(min(x1, x2) * fb_seg_inv))
-            cx1 = int(math.floor(max(x1, x2) * fb_seg_inv))
-            cy0 = int(math.floor(min(y1, y2) * fb_seg_inv))
-            cy1 = int(math.floor(max(y1, y2) * fb_seg_inv))
-            if (cx1 - cx0) <= 20 and (cy1 - cy0) <= 20:
-                for cx in range(cx0, cx1 + 1):
-                    for cy in range(cy0, cy1 + 1):
-                        fb_seg_grid[(cx, cy)].append((x1, y1, x2, y2, stx, sty, f_idx))
+            for at_end in (False, True):
+                ep = f_coords[-1] if at_end else f_coords[0]
+                ex, ey = float(ep[0]), float(ep[1])
+                etx, ety = _outward_tangent(f_coords, at_end=at_end)
+                fb_end_grid[(int(math.floor(ex * fb_seg_inv)), int(math.floor(ey * fb_seg_inv)))].append(
+                    (ex, ey, etx, ety, f_idx)
+                )
+            for a, b in zip(f_coords, f_coords[1:]):
+                x1, y1, x2, y2 = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+                sx = scale_x(0.5 * (y1 + y2))
+                dx = (x2 - x1) * sx
+                dy = (y2 - y1) * 110540.0
+                ln = math.hypot(dx, dy)
+                if ln <= 1e-4:
+                    continue
+                stx, sty = dx / ln, dy / ln
+                for cell in _walk_segment_cells(x1, y1, x2, y2, fb_seg_inv):
+                    fb_seg_grid[cell].append((x1, y1, x2, y2, stx, sty, f_idx))
 
     for fb_idx, (fb_feat, _fb_wclass) in enumerate(fallback_items):
-        _index_gis_feature((fb_feat.get("geometry") or {}).get("coordinates") or [], fb_idx)
+        _index_gis_feature(fb_feat.get("geometry"), fb_idx)
     for pt_feat in passthrough_features:
-        _index_gis_feature((pt_feat.get("geometry") or {}).get("coordinates") or [], -1)
+        _index_gis_feature(pt_feat.get("geometry"), -1)
 
     def _endpoint_connected_to_other_gis(
         lon: float,
@@ -2067,14 +2097,8 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 continue
             for a, b in zip(r_edge.coords, r_edge.coords[1:]):
                 x1, y1, x2, y2 = a[0], a[1], b[0], b[1]
-                cx0 = int(math.floor(min(x1, x2) * t_inv))
-                cx1 = int(math.floor(max(x1, x2) * t_inv))
-                cy0 = int(math.floor(min(y1, y2) * t_inv))
-                cy1 = int(math.floor(max(y1, y2) * t_inv))
-                if (cx1 - cx0) <= 20 and (cy1 - cy0) <= 20:
-                    for cx in range(cx0, cx1 + 1):
-                        for cy in range(cy0, cy1 + 1):
-                            road_seg_grid[(cx, cy)].append((x1, y1, x2, y2, r_edge.layer))
+                for cell in _walk_segment_cells(x1, y1, x2, y2, t_inv):
+                    road_seg_grid[cell].append((x1, y1, x2, y2, r_edge.layer))
 
         def _segs_intersect(ax: float, ay: float, bx: float, by: float, cx_: float, cy_: float, dx_: float, dy_: float) -> bool:
             def _orient(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:

@@ -3754,8 +3754,8 @@ def grouped_bike_route_geojson(features):
 
 BIKE_ROUTE_ONSTREET_CATEGORIES = {"lanes", "protected", "designated"}
 BIKE_ROUTE_EXCLUDED_CITY_PATH_TYPES = {"Sidewalk", "Pedestrian Path"}
-BIKE_ROUTE_DEDUPE_PATHS_RADIUS_M = 10.0
-BIKE_ROUTE_DEDUPE_REGIONAL_PATHS_RADIUS_M = 15.0
+BIKE_ROUTE_DEDUPE_PATHS_RADIUS_M = 6.0
+BIKE_ROUTE_DEDUPE_REGIONAL_PATHS_RADIUS_M = 6.5
 BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT = 0.72
 BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M = 25.0
 BIKE_ROUTE_DEDUPE_SIDEWALK_RADIUS_M = 6.0
@@ -3934,7 +3934,7 @@ class _NamedTrailSpatialGrid:
                 else:
                     bucket.append((x, y, entry))
 
-    def lookup_line(self, line, radius_m=14.0):
+    def lookup_line(self, line, radius_m=8.0):
         if not self.cells or not line or len(line) < 2:
             return None, None
         cos_lat = math.cos(math.radians(float(line[0][1])))
@@ -3952,15 +3952,18 @@ class _NamedTrailSpatialGrid:
         else:
             sample_indices = sorted({max(1, n // 4), n // 2, min(n - 2, (3 * n) // 4)})
             sample_pts = [(float(line[idx][0]), float(line[idx][1])) for idx in sample_indices]
-        best_featured = None
-        best_label = None
-        best_dist2 = r2 + 1.0
 
+        featured_hits = {}
+        label_hits = {}
         for lon, lat in sample_pts:
             cx0 = int(math.floor((lon - r_lon) * inv_cell))
             cx1 = int(math.floor((lon + r_lon) * inv_cell))
             cy0 = int(math.floor((lat - r_lat) * inv_cell))
             cy1 = int(math.floor((lat + r_lat) * inv_cell))
+            pt_feat = None
+            pt_feat_d2 = r2 + 1.0
+            pt_lbl = None
+            pt_lbl_d2 = r2 + 1.0
             for cx in range(cx0, cx1 + 1):
                 for cy in range(cy0, cy1 + 1):
                     pts = cells.get((cx, cy))
@@ -3971,14 +3974,35 @@ class _NamedTrailSpatialGrid:
                         dy = (py - lat) * 111320.0
                         d2 = dx * dx + dy * dy
                         if d2 <= r2:
-                            if feat_spec is not None and (best_featured is None or d2 < best_dist2):
-                                best_featured = feat_spec
-                                best_label = feat_spec["label"]
-                                best_dist2 = d2
-                            elif best_featured is None and lbl and d2 < best_dist2:
-                                best_label = lbl
-                                best_dist2 = d2
-        return best_label, best_featured
+                            if feat_spec is not None and d2 < pt_feat_d2:
+                                pt_feat = feat_spec
+                                pt_feat_d2 = d2
+                            if lbl and d2 < pt_lbl_d2:
+                                pt_lbl = lbl
+                                pt_lbl_d2 = d2
+            if pt_feat is not None:
+                slug = pt_feat["slug"]
+                cnt, min_d2, spec = featured_hits.get(slug, (0, pt_feat_d2, pt_feat))
+                featured_hits[slug] = (cnt + 1, min(min_d2, pt_feat_d2), spec)
+            if pt_lbl:
+                cnt, min_d2 = label_hits.get(pt_lbl, (0, pt_lbl_d2))
+                label_hits[pt_lbl] = (cnt + 1, min(min_d2, pt_lbl_d2))
+
+        min_required = (len(sample_pts) + 1) // 2
+        best_featured = None
+        if featured_hits:
+            best_slug = max(featured_hits.keys(), key=lambda s: (featured_hits[s][0], -featured_hits[s][1]))
+            if featured_hits[best_slug][0] >= min_required:
+                best_featured = featured_hits[best_slug][2]
+        if best_featured is not None:
+            return best_featured["label"], best_featured
+
+        best_label = None
+        if label_hits:
+            best_lbl = max(label_hits.keys(), key=lambda l: (label_hits[l][0], -label_hits[l][1]))
+            if label_hits[best_lbl][0] >= min_required:
+                best_label = best_lbl
+        return best_label, None
 
 
 class _BikeRouteSpatialGrid:

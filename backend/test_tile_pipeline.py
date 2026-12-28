@@ -747,6 +747,69 @@ class OsmConflationTests(unittest.TestCase):
         # Trail must stop honestly near the south sidewalk (y ≈ 0), well south of the road (y=8) and north sidepath (y=16)
         self.assertLess(max_y_m, 2.0)
 
+        # Mixed non-LineString passthrough features (Point) + >1 km crossing segments must not crash or skip indexing
+        pt_feat = {"type": "Feature", "properties": {"name": "POI"}, "geometry": {"type": "Point", "coordinates": _pt(0, 0)}}
+        long_cross = _make_feature([(-1200, 0), (1200, 0)], route_category="paths", path_subtype="sidepath", name="Long Corridor")
+        fc_mixed = {"type": "FeatureCollection", "features": [pt_feat, long_cross] + fc["features"]}
+        out_mixed, _ = osm_conflation.run(fc_mixed, {"osm_data": osm})
+        self.assertTrue(any((f.get("geometry") or {}).get("type") == "Point" for f in out_mixed["features"]))
+
+    def test_distinct_parallel_osm_paths_8m_apart_never_collapse_via_claim_gravity(self):
+        # Reproduces US 36 Bikeway (y=0, featured, local GIS) + Pond Trail (y=-8, DRCOG)
+        # sitting on two distinct parallel OSM cycleways 8 m apart with a short connector spur.
+        osm = _make_osm(
+            {
+                1: (0, 0), 2: (100, 0), 3: (200, 0),
+                4: (0, -8), 5: (100, -8), 6: (200, -8),
+            },
+            [
+                (10, [1, 2, 3], {"highway": "cycleway", "name": "US 36 Bikeway"}),
+                (11, [4, 5, 6], {"highway": "cycleway", "name": "Pond Trail"}),
+                (12, [2, 5], {"highway": "cycleway"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature(
+                    [(0, 0), (200, 0)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    featured_route="us36_bikeway",
+                    source_region="broomfield",
+                    name="US 36 Bikeway",
+                    label_name="US 36 Bikeway",
+                    bike_tier=1,
+                ),
+                _make_feature(
+                    [(0, -10.5), (200, -10.5)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    source_region="drcog",
+                    name="DRCOG Bikeway",
+                    label_name="US 36 Bikeway Access / Pond Trail",
+                    bike_tier=3,
+                ),
+                _make_feature(
+                    [(100, 0), (100, -8)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    source_region="broomfield",
+                    name="Trail Access Spur",
+                ),
+            ],
+        }
+        out, _stats = osm_conflation.run(fc, {"osm_data": osm})
+        pond_feats = [f for f in out["features"] if "Pond Trail" in (f["properties"].get("label_name") or "")]
+        # Split cleanly at the T-junction node 5 where the connector spur joins Pond Trail
+        self.assertEqual(len(pond_feats), 2)
+        total_pond_len = sum(polyline_length_m(f["geometry"]["coordinates"]) for f in pond_feats)
+        self.assertAlmostEqual(total_pond_len, 200.0, delta=1.0)
+        # Pond Trail stays on its own OSM way at y = -8 m rather than collapsing onto US 36 at y = 0
+        for pf in pond_feats:
+            for _lon, lat in pf["geometry"]["coordinates"]:
+                self.assertAlmostEqual((lat - LAT0) * M_PER_DEG_LAT, -8.0, delta=0.5)
+
 
 if __name__ == "__main__":
     unittest.main()
