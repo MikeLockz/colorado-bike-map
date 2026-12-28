@@ -13,10 +13,59 @@ struct Maneuver: Identifiable, Equatable {
     let triggerCoordinate: CLLocationCoordinate2D?
     let iconName: String               // SF Symbol name e.g. "arrow.turn.up.right"
     let distanceToNext: Double         // Meters
+    let isStopArrival: Bool
+    let stopNumber: Int?
+    let legIndex: Int
+
+    init(
+        instruction: String,
+        shortInstruction: String,
+        distanceFromStart: Double,
+        triggerCoordinate: CLLocationCoordinate2D?,
+        iconName: String,
+        distanceToNext: Double,
+        isStopArrival: Bool = false,
+        stopNumber: Int? = nil,
+        legIndex: Int = 0
+    ) {
+        self.instruction = instruction
+        self.shortInstruction = shortInstruction
+        self.distanceFromStart = distanceFromStart
+        self.triggerCoordinate = triggerCoordinate
+        self.iconName = iconName
+        self.distanceToNext = distanceToNext
+        self.isStopArrival = isStopArrival
+        self.stopNumber = stopNumber
+        self.legIndex = legIndex
+    }
 
     static func == (lhs: Maneuver, rhs: Maneuver) -> Bool {
         lhs.id == rhs.id
     }
+}
+
+/// Summary of the next upcoming named stop during active navigation.
+struct NextStopSummary: Equatable {
+    let remainingWaypointIndex: Int
+    let stopNumber: Int
+    let name: String
+    let distanceMeters: Double
+    let etaMinutes: Int
+    let distanceString: String
+}
+
+/// Row model for the active navigation Trip Stops sheet (remaining named stops + final destination).
+struct ActiveNavStopItem: Identifiable, Equatable {
+    let id: String
+    let visibleIndex: Int
+    let remainingWaypointIndex: Int?
+    let stopNumber: Int?
+    let name: String
+    let coordinate: CLLocationCoordinate2D
+    let distanceMeters: Double
+    let etaMinutes: Int
+    let distanceString: String
+    let isDestination: Bool
 }
 
 /// Manages active route turn guidance, voice announcements, and navigation banners.
@@ -34,6 +83,33 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
     var currentBannerManeuver: Maneuver?
     var distanceToNextManeuverString: String = ""
 
+    // Multi-stop active navigation state
+    var waypoints: [RouteWaypoint] = []
+    var legs: [RouteLeg] = []
+    var activeLegIndex: Int = 0
+    var destinationCoordinate: CLLocationCoordinate2D? = nil
+    var destinationName: String = "Destination"
+    var nextStopSummary: NextStopSummary? = nil
+    var remainingStopItems: [ActiveNavStopItem] = []
+    var isUpdatingStops: Bool = false
+    var stopActionError: String? = nil
+    var onRouteModified: ((RouteResponse, [RouteWaypoint], CLLocationCoordinate2D?, String?) -> Void)?
+    /// Injectable route fetcher for deterministic unit testing; defaults to `APIService.fetchRoute`.
+    var routeFetcher: ((RouteRequest) async throws -> RouteResponse)?
+
+    var remainingWaypoints: [RouteWaypoint] {
+        guard activeLegIndex < waypoints.count else { return [] }
+        return Array(waypoints[activeLegIndex...])
+    }
+
+    var remainingNamedStopCount: Int {
+        remainingWaypoints.filter { $0.kind == .stop }.count
+    }
+
+    var remainingViaCount: Int {
+        remainingWaypoints.filter { $0.kind == .via }.count
+    }
+
     private var distanceToNextManeuverMeters: Double? = nil
     private var isOffRoute: Bool = false
     private var offRouteCount: Int = 0
@@ -43,6 +119,12 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
     private var routeRegion: String = "boulder"
     var routeCoords: [CLLocationCoordinate2D] = []
     var segments: [RouteSegment] = []
+    private var cumulativeCoordDistances: [Double] = []
+    private var legCoordRanges: [(startIdx: Int, endIdx: Int)] = []
+    private var legCumulativeEndMeters: [Double] = []
+    private var lastKnownTraversedMeters: Double = 0.0
+    private var lastKnownLocation: CLLocation? = nil
+    private var announcedStopLegs = Set<Int>()
     private let speechSynthesizer = AVSpeechSynthesizer()
     private var currentUtterance: AVSpeechUtterance?
     
@@ -67,6 +149,7 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
     private let preAnnounceDistance: Double = 200.0 // meters (~650 ft)
     private let confirmDistance: Double = 30.0     // meters (~100 ft)
     private let passedManeuverDistance: Double = 20.0
+    private let stopArrivalRadiusMeters: Double = 45.0
     private let casualSpeedMps = 4.47              // 10 mph in meters/second
 
     override init() {
@@ -80,13 +163,42 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         return hasToken && isSyncEnabled
     }
 
-    func start(segments: [RouteSegment], modelContext: ModelContext, region: String = "boulder", startNearName: String? = nil, endNearName: String? = nil, destinationName: String? = nil, weights: [String: Double] = [:], offsets: [String: Double]? = nil) {
+    func start(
+        segments: [RouteSegment],
+        modelContext: ModelContext,
+        region: String = "boulder",
+        startNearName: String? = nil,
+        endNearName: String? = nil,
+        destinationName: String? = nil,
+        weights: [String: Double] = [:],
+        offsets: [String: Double]? = nil,
+        waypoints: [RouteWaypoint] = [],
+        legs: [RouteLeg] = [],
+        destinationCoordinate: CLLocationCoordinate2D? = nil,
+        onRouteModified: ((RouteResponse, [RouteWaypoint], CLLocationCoordinate2D?, String?) -> Void)? = nil
+    ) {
         guard !segments.isEmpty else { return }
-        
+
         self.modelContext = modelContext
-        self.segments = segments
-        self.routeCoords = flattenSegments(segments)
-        self.maneuvers = buildManeuvers(from: segments)
+        self.waypoints = Array(waypoints.prefix(MapViewModel.maxWaypoints))
+        self.legs = legs
+        self.activeLegIndex = 0
+        self.announcedStopLegs.removeAll()
+        self.stopActionError = nil
+        self.isUpdatingStops = false
+        self.onRouteModified = onRouteModified
+
+        let resolvedDestinationName = destinationName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endPointName: String
+        if let resolvedDestinationName, !resolvedDestinationName.isEmpty {
+            endPointName = resolvedDestinationName
+        } else {
+            endPointName = segments.last?.name ?? "Destination"
+        }
+        self.destinationName = endPointName
+
+        rebuildRouteGeometry(segments: segments, legs: legs, waypoints: self.waypoints)
+        self.destinationCoordinate = destinationCoordinate ?? routeCoords.last
         self.currentManeuverIndex = 0
         self.announcedPre.removeAll()
         self.announcedConfirm.removeAll()
@@ -96,6 +208,8 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         self.routeRegion = region
         self.offRouteCount = 0
         self.isRerouting = false
+        self.lastKnownTraversedMeters = 0.0
+        self.lastKnownLocation = nil
         
         let now = Date()
         let isoFormatter = ISO8601DateFormatter()
@@ -109,6 +223,7 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         
         speak("Starting navigation to destination. Stay safe.")
         updateOverlay(distanceFromStart: 0)
+        refreshStopSummaries(traversedMeters: 0)
         sendWatchSnapshot(force: true)
         
         // Setup battery monitoring
@@ -122,8 +237,8 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         
         let lastSegment = segments.last
         let lastCoord = lastSegment?.coords.last
-        let endLat = lastCoord?.first ?? 0.0
-        let endLon = lastCoord?.last ?? 0.0
+        let endLat = self.destinationCoordinate?.latitude ?? lastCoord?.first ?? 0.0
+        let endLon = self.destinationCoordinate?.longitude ?? lastCoord?.last ?? 0.0
         
         let totalLength = segments.reduce(0.0) { $0 + $1.length }
         let estTime = totalLength / casualSpeedMps
@@ -140,13 +255,6 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         }
         let geojson = GeoJSONFeatureCollection(type: "FeatureCollection", features: features)
         
-        let resolvedDestinationName = destinationName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let endPointName: String
-        if let resolvedDestinationName, !resolvedDestinationName.isEmpty {
-            endPointName = resolvedDestinationName
-        } else {
-            endPointName = segments.last?.name ?? "Destination"
-        }
         let startReq = NavigationStartRequest(
             region: region,
             displayName: nil,
@@ -163,7 +271,8 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
             totalLengthMeters: totalLength,
             totalEstimatedTimeSeconds: estTime,
             deviceType: "ios",
-            weights: weights
+            weights: weights,
+            waypoints: self.waypoints.isEmpty ? nil : self.waypoints
         )
         
         self.localStartRequest = startReq
@@ -211,7 +320,7 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
                 startLon: startLon,
                 endLat: endLat,
                 endLon: endLon,
-                waypointCount: nil,
+                waypointCount: self.waypoints.count,
                 totalLengthMeters: totalLength,
                 totalWeight: nil,
                 segmentCount: segments.count,
@@ -389,7 +498,7 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
                     startLon: startReq.startLon,
                     endLat: startReq.endLat,
                     endLon: startReq.endLon,
-                    waypointCount: nil,
+                    waypointCount: self.waypoints.count,
                     totalLengthMeters: startReq.totalLengthMeters,
                     totalWeight: nil,
                     segmentCount: segments.count,
@@ -429,6 +538,22 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         maneuvers.removeAll()
         routeCoords.removeAll()
         segments.removeAll()
+        waypoints.removeAll()
+        legs.removeAll()
+        activeLegIndex = 0
+        destinationCoordinate = nil
+        destinationName = "Destination"
+        nextStopSummary = nil
+        remainingStopItems.removeAll()
+        isUpdatingStops = false
+        stopActionError = nil
+        cumulativeCoordDistances.removeAll()
+        legCoordRanges.removeAll()
+        legCumulativeEndMeters.removeAll()
+        lastKnownTraversedMeters = 0.0
+        lastKnownLocation = nil
+        announcedStopLegs.removeAll()
+        onRouteModified = nil
         distanceToNextManeuverMeters = nil
         isOffRoute = false
     }
@@ -443,25 +568,29 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
     /// Primary navigation tick invoked when GPS location updates.
     func updateLocation(_ location: CLLocation) {
         guard isActive, !routeCoords.isEmpty else { return }
+        lastKnownLocation = location
 
-        // Find closest point on the route
+        // Project onto active leg window (prevents out-and-back early jumps)
         let userCoord = location.coordinate
-        let (closestIdx, minDistance) = findClosestPoint(userCoord)
+        let (traversedMeters, minDistance) = snapToActiveRoute(userCoord)
+        lastKnownTraversedMeters = traversedMeters
 
         // Off-route detection with debounce
         isOffRoute = minDistance > 50.0
         if isOffRoute {
             offRouteCount += 1
-            if offRouteCount >= 4 && !isRerouting {
+            if offRouteCount >= 4 && !isRerouting && !isUpdatingStops {
                 triggerReroute(from: location)
             }
         } else {
             offRouteCount = 0
         }
 
+        // Advance active leg when rider reaches a waypoint or passes the leg boundary
+        advanceActiveLegIfNeeded(location: location, traversedMeters: traversedMeters)
+
         // Calculate progress along route
-        let totalMeters = calculateTotalRouteDistance()
-        let traversedMeters = calculateDistanceTraversed(toIndex: closestIdx)
+        let totalMeters = max(calculateTotalRouteDistance(), cumulativeCoordDistances.last ?? 0.0)
         let remainingMeters = max(0.0, totalMeters - traversedMeters)
         
         // Update remaining stats
@@ -470,6 +599,9 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         
         let remainingMinutes = Int(ceil(remainingMeters / casualSpeedMps / 60.0))
         etaString = "\(remainingMinutes) min"
+
+        // Update upcoming stop summary & Trip Stops list
+        refreshStopSummaries(traversedMeters: traversedMeters)
 
         // Check route progress to maneuvers
         checkManeuversProgress(traversedMeters: traversedMeters)
@@ -483,6 +615,105 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         
         // Log telemetry tick
         logLocationTick(location)
+    }
+
+    private func advanceActiveLegIfNeeded(location: CLLocation, traversedMeters: Double) {
+        while activeLegIndex < waypoints.count {
+            let wp = waypoints[activeLegIndex]
+            let wpLoc = CLLocation(latitude: wp.lat, longitude: wp.lon)
+            let distToWp = location.distance(from: wpLoc)
+            let legEnd = activeLegIndex < legCumulativeEndMeters.count
+                ? legCumulativeEndMeters[activeLegIndex]
+                : Double.infinity
+
+            if distToWp <= stopArrivalRadiusMeters || traversedMeters >= legEnd + passedManeuverDistance {
+                let passedIdx = activeLegIndex
+                activeLegIndex += 1
+                if wp.kind == .stop && !announcedStopLegs.contains(passedIdx) {
+                    announcedStopLegs.insert(passedIdx)
+                    let label = wp.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let stopTitle = label.isEmpty ? "stop" : label
+                    let nextTitle = nextTargetLabelAfterCurrentLeg()
+                    speak("Arrived at \(stopTitle). Continuing to \(nextTitle).")
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    private func nextTargetLabelAfterCurrentLeg() -> String {
+        for wp in remainingWaypoints where wp.kind == .stop {
+            let trimmed = wp.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "next stop" : trimmed
+        }
+        let dest = destinationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return dest.isEmpty ? "destination" : dest
+    }
+
+    private func refreshStopSummaries(traversedMeters: Double) {
+        let totalMeters = max(calculateTotalRouteDistance(), cumulativeCoordDistances.last ?? 0.0)
+        var items: [ActiveNavStopItem] = []
+        var nextStop: NextStopSummary? = nil
+        var displayStopNumber = 0
+
+        for (remIdx, wp) in remainingWaypoints.enumerated() where wp.kind == .stop {
+            displayStopNumber += 1
+            let absoluteLegIdx = activeLegIndex + remIdx
+            let targetMeters = absoluteLegIdx < legCumulativeEndMeters.count
+                ? legCumulativeEndMeters[absoluteLegIdx]
+                : totalMeters
+            let dist = max(0.0, targetMeters - traversedMeters)
+            let mins = max(1, Int(ceil(dist / casualSpeedMps / 60.0)))
+            let distStr = formatDistanceShort(dist)
+            let trimmed = wp.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = trimmed.isEmpty ? "Stop \(displayStopNumber)" : trimmed
+
+            if nextStop == nil {
+                nextStop = NextStopSummary(
+                    remainingWaypointIndex: remIdx,
+                    stopNumber: displayStopNumber,
+                    name: label,
+                    distanceMeters: dist,
+                    etaMinutes: mins,
+                    distanceString: distStr
+                )
+            }
+
+            items.append(ActiveNavStopItem(
+                id: "stop-\(remIdx)-\(wp.lat)-\(wp.lon)",
+                visibleIndex: items.count,
+                remainingWaypointIndex: remIdx,
+                stopNumber: displayStopNumber,
+                name: label,
+                coordinate: wp.coordinate,
+                distanceMeters: dist,
+                etaMinutes: mins,
+                distanceString: distStr,
+                isDestination: false
+            ))
+        }
+
+        if let destCoord = destinationCoordinate ?? routeCoords.last {
+            let dist = max(0.0, totalMeters - traversedMeters)
+            let mins = max(1, Int(ceil(dist / casualSpeedMps / 60.0)))
+            let destLabel = destinationName.trimmingCharacters(in: .whitespacesAndNewlines)
+            items.append(ActiveNavStopItem(
+                id: "dest-\(destCoord.latitude)-\(destCoord.longitude)",
+                visibleIndex: items.count,
+                remainingWaypointIndex: nil,
+                stopNumber: nil,
+                name: destLabel.isEmpty ? "Destination" : destLabel,
+                coordinate: destCoord,
+                distanceMeters: dist,
+                etaMinutes: mins,
+                distanceString: formatDistanceShort(dist),
+                isDestination: true
+            ))
+        }
+
+        nextStopSummary = nextStop
+        remainingStopItems = items
     }
 
     private func shouldEndForIdle(_ location: CLLocation) -> Bool {
@@ -593,28 +824,44 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         distanceToNextManeuverString = ""
     }
 
+    private func fetchRouteForNavigation(_ request: RouteRequest) async throws -> RouteResponse {
+        if let routeFetcher {
+            return try await routeFetcher(request)
+        }
+        return try await apiService.fetchRoute(request: request)
+    }
+
     private func triggerReroute(from location: CLLocation) {
-        guard let destCoord = routeCoords.last else { return }
+        guard let destCoord = destinationCoordinate ?? routeCoords.last else { return }
         isRerouting = true
         offRouteCount = 0
         speak("Rerouting.")
         sendWatchSnapshot(status: .offRoute, instruction: "Rerouting...", force: true)
 
+        let pendingWaypoints = remainingWaypoints
         let request = RouteRequest(
             region: routeRegion,
             startLat: location.coordinate.latitude,
             startLon: location.coordinate.longitude,
             endLat: destCoord.latitude,
             endLon: destCoord.longitude,
-            waypoints: [],
+            waypoints: pendingWaypoints,
             weights: rerouteWeights,
             offsets: rerouteOffsets
         )
 
         Task {
             do {
-                let response = try await apiService.fetchRoute(request: request)
-                await MainActor.run { self.applyReroute(response) }
+                let response = try await fetchRouteForNavigation(request)
+                await MainActor.run {
+                    self.applyReroute(
+                        response,
+                        updatedWaypoints: pendingWaypoints,
+                        updatedDestination: destCoord,
+                        updatedDestinationName: self.destinationName,
+                        announcement: "Route updated."
+                    )
+                }
             } catch {
                 await MainActor.run {
                     self.isRerouting = false
@@ -624,22 +871,184 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func applyReroute(_ response: RouteResponse) {
+    /// Google Maps–style mid-ride stop insertion: inserts `stop` as the NEXT immediate stop (index 0 of remaining waypoints) and reroutes live.
+    @discardableResult
+    func addNextStop(_ stop: RouteWaypoint, from currentLocation: CLLocation? = nil) async -> Bool {
+        guard isActive, let destCoord = destinationCoordinate ?? routeCoords.last else { return false }
+        let currentRemaining = remainingWaypoints
+        guard currentRemaining.count < MapViewModel.maxWaypoints else {
+            stopActionError = "Maximum of \(MapViewModel.maxWaypoints) stops reached."
+            return false
+        }
+        guard let origin = currentLocation?.coordinate ?? lastKnownLocation?.coordinate ?? routeCoords.first else {
+            return false
+        }
+
+        let namedStop = RouteWaypoint(
+            lat: stop.lat,
+            lon: stop.lon,
+            name: stop.name,
+            kind: .stop
+        )
+        let updatedWaypoints = [namedStop] + currentRemaining
+        let label = namedStop.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let announcement = label.isEmpty ? "Added next stop. Route updated." : "Added stop: \(label). Route updated."
+        return await rerouteWithStops(
+            origin: origin,
+            waypoints: updatedWaypoints,
+            destination: destCoord,
+            destinationName: destinationName,
+            announcement: announcement
+        )
+    }
+
+    /// Removes/skips a remaining waypoint at `remainingIndex` and reroutes live.
+    @discardableResult
+    func removeRemainingWaypoint(at remainingIndex: Int, from currentLocation: CLLocation? = nil) async -> Bool {
+        guard isActive, let destCoord = destinationCoordinate ?? routeCoords.last else { return false }
+        var updatedWaypoints = remainingWaypoints
+        guard updatedWaypoints.indices.contains(remainingIndex) else { return false }
+        guard let origin = currentLocation?.coordinate ?? lastKnownLocation?.coordinate ?? routeCoords.first else {
+            return false
+        }
+
+        updatedWaypoints.remove(at: remainingIndex)
+        return await rerouteWithStops(
+            origin: origin,
+            waypoints: updatedWaypoints,
+            destination: destCoord,
+            destinationName: destinationName,
+            announcement: "Stop removed. Route updated."
+        )
+    }
+
+    /// One-tap Skip for the next upcoming named stop.
+    @discardableResult
+    func skipNextNamedStop(from currentLocation: CLLocation? = nil) async -> Bool {
+        guard let next = nextStopSummary else { return false }
+        return await removeRemainingWaypoint(at: next.remainingWaypointIndex, from: currentLocation)
+    }
+
+    /// Reorders the unified upcoming stops list `[Remaining Named Stops..., Destination]`.
+    /// Clears all `.via` shaping points (Google Maps behavior) and reroutes live.
+    @discardableResult
+    func reorderRemainingStops(
+        fromVisibleIndex: Int,
+        toVisibleIndex: Int,
+        from currentLocation: CLLocation? = nil
+    ) async -> Bool {
+        guard isActive, let destCoord = destinationCoordinate ?? routeCoords.last else { return false }
+        guard let origin = currentLocation?.coordinate ?? lastKnownLocation?.coordinate ?? routeCoords.first else {
+            return false
+        }
+
+        struct NavSlot {
+            let coord: CLLocationCoordinate2D
+            let name: String
+        }
+
+        var unified: [NavSlot] = remainingWaypoints
+            .filter { $0.kind == .stop }
+            .map { NavSlot(coord: $0.coordinate, name: $0.name) }
+        unified.append(NavSlot(coord: destCoord, name: destinationName))
+
+        guard fromVisibleIndex != toVisibleIndex,
+              unified.indices.contains(fromVisibleIndex),
+              unified.indices.contains(toVisibleIndex) else {
+            return false
+        }
+
+        let moved = unified.remove(at: fromVisibleIndex)
+        unified.insert(moved, at: toVisibleIndex)
+
+        guard let newDest = unified.last else { return false }
+        let newWaypoints: [RouteWaypoint] = unified.dropLast().map {
+            RouteWaypoint(coordinate: $0.coord, name: $0.name, kind: .stop)
+        }
+
+        return await rerouteWithStops(
+            origin: origin,
+            waypoints: newWaypoints,
+            destination: newDest.coord,
+            destinationName: newDest.name,
+            announcement: "Stops reordered. Route updated."
+        )
+    }
+
+    private func rerouteWithStops(
+        origin: CLLocationCoordinate2D,
+        waypoints updatedWaypoints: [RouteWaypoint],
+        destination updatedDest: CLLocationCoordinate2D,
+        destinationName updatedDestName: String,
+        announcement: String
+    ) async -> Bool {
+        isUpdatingStops = true
+        stopActionError = nil
+        defer { isUpdatingStops = false }
+
+        let request = RouteRequest(
+            region: routeRegion,
+            startLat: origin.latitude,
+            startLon: origin.longitude,
+            endLat: updatedDest.latitude,
+            endLon: updatedDest.longitude,
+            waypoints: updatedWaypoints,
+            weights: rerouteWeights,
+            offsets: rerouteOffsets
+        )
+
+        do {
+            let response = try await fetchRouteForNavigation(request)
+            guard !response.segments.isEmpty else {
+                stopActionError = "Could not build route for updated stops."
+                return false
+            }
+            applyReroute(
+                response,
+                updatedWaypoints: updatedWaypoints,
+                updatedDestination: updatedDest,
+                updatedDestinationName: updatedDestName,
+                announcement: announcement
+            )
+            return true
+        } catch {
+            stopActionError = error.localizedDescription
+            return false
+        }
+    }
+
+    private func applyReroute(
+        _ response: RouteResponse,
+        updatedWaypoints: [RouteWaypoint],
+        updatedDestination: CLLocationCoordinate2D,
+        updatedDestinationName: String,
+        announcement: String
+    ) {
         let newSegments = response.segments
         guard !newSegments.isEmpty else { isRerouting = false; return }
-        segments = newSegments
-        routeCoords = flattenSegments(newSegments)
-        maneuvers = buildManeuvers(from: newSegments)
+        waypoints = updatedWaypoints
+        legs = response.legs ?? []
+        activeLegIndex = 0
+        announcedStopLegs.removeAll()
+        destinationCoordinate = updatedDestination
+        destinationName = updatedDestinationName
+        rebuildRouteGeometry(segments: newSegments, legs: legs, waypoints: waypoints)
         currentManeuverIndex = 0
         announcedPre.removeAll()
         announcedConfirm.removeAll()
         isOffRoute = false
         offRouteCount = 0
         isRerouting = false
+        lastKnownTraversedMeters = 0.0
         distanceToNextManeuverMeters = nil
+        let totalMeters = max(calculateTotalRouteDistance(), cumulativeCoordDistances.last ?? 0.0)
+        remainingDistanceString = String(format: "%.1f mi", totalMeters / 1609.34)
+        etaString = "\(Int(ceil(totalMeters / casualSpeedMps / 60.0))) min"
         updateOverlay(distanceFromStart: 0)
+        refreshStopSummaries(traversedMeters: 0)
         sendWatchSnapshot(force: true)
-        speak("Route updated.")
+        speak(announcement)
+        onRouteModified?(response, updatedWaypoints, updatedDestination, updatedDestinationName)
         NotificationCenter.default.post(name: NSNotification.Name("RouteRerouted"), object: response)
     }
 
@@ -687,50 +1096,160 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
 
     // MARK: - Helpers
 
-    private func flattenSegments(_ segments: [RouteSegment]) -> [CLLocationCoordinate2D] {
+    private func rebuildRouteGeometry(
+        segments newSegments: [RouteSegment],
+        legs newLegs: [RouteLeg],
+        waypoints currentWaypoints: [RouteWaypoint]
+    ) {
+        self.segments = newSegments
+
+        let legCount = max(currentWaypoints.count + 1, newLegs.count)
         var coords: [CLLocationCoordinate2D] = []
-        for segment in segments {
+        var ranges: [(startIdx: Int, endIdx: Int)] = []
+        var legStartMap: [Int: Int] = [:]
+        var legEndMap: [Int: Int] = [:]
+        var legDistanceTotals = Array(repeating: 0.0, count: legCount)
+
+        for (segIdx, segment) in newSegments.enumerated() {
+            let legIdx: Int
+            if let explicit = segment.legIndex {
+                legIdx = max(0, min(explicit, legCount - 1))
+            } else if let matchedLeg = newLegs.first(where: { segIdx >= $0.segmentStart && segIdx < $0.segmentEnd }) {
+                legIdx = max(0, min(matchedLeg.legIndex, legCount - 1))
+            } else {
+                legIdx = 0
+            }
+
+            legDistanceTotals[legIdx] += segment.length
+
+            if legStartMap[legIdx] == nil {
+                legStartMap[legIdx] = max(0, coords.isEmpty ? 0 : coords.count - 1)
+            }
+
             for c in segment.clCoordinates {
-                if let last = coords.last {
-                    if last.latitude == c.latitude && last.longitude == c.longitude {
-                        continue
-                    }
+                if let last = coords.last,
+                   last.latitude == c.latitude && last.longitude == c.longitude {
+                    continue
                 }
                 coords.append(c)
             }
-        }
-        return coords
-    }
-
-    private func findClosestPoint(_ userCoord: CLLocationCoordinate2D) -> (index: Int, distance: Double) {
-        var closestIndex = 0
-        var minDistance = Double.infinity
-        
-        let userLoc = CLLocation(latitude: userCoord.latitude, longitude: userCoord.longitude)
-        for (idx, coord) in routeCoords.enumerated() {
-            let ptLoc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
-            let dist = userLoc.distance(from: ptLoc)
-            if dist < minDistance {
-                minDistance = dist
-                closestIndex = idx
+            if !coords.isEmpty {
+                legEndMap[legIdx] = coords.count - 1
             }
         }
-        return (closestIndex, minDistance)
+
+        self.routeCoords = coords
+
+        // Build cumulative geodesic distances along flattened coordinates
+        var cumDists: [Double] = []
+        cumDists.reserveCapacity(coords.count)
+        var running = 0.0
+        for idx in coords.indices {
+            if idx > 0 {
+                let p1 = CLLocation(latitude: coords[idx - 1].latitude, longitude: coords[idx - 1].longitude)
+                let p2 = CLLocation(latitude: coords[idx].latitude, longitude: coords[idx].longitude)
+                running += p1.distance(from: p2)
+            }
+            cumDists.append(running)
+        }
+        self.cumulativeCoordDistances = cumDists
+
+        // Build per-leg vertex index ranges and cumulative leg end meters
+        var lastEndIdx = 0
+        for legIdx in 0..<legCount {
+            let sIdx = legStartMap[legIdx] ?? lastEndIdx
+            let eIdx = legEndMap[legIdx] ?? max(sIdx, coords.count - 1)
+            ranges.append((startIdx: sIdx, endIdx: eIdx))
+            lastEndIdx = eIdx
+        }
+        self.legCoordRanges = ranges
+
+        var cumLegEnds: [Double] = []
+        var legAccum = 0.0
+        for legIdx in 0..<legCount {
+            if let legMeta = newLegs.first(where: { $0.legIndex == legIdx }) {
+                legAccum += legMeta.distanceMeters
+            } else {
+                legAccum += legDistanceTotals[legIdx]
+            }
+            cumLegEnds.append(legAccum)
+        }
+        self.legCumulativeEndMeters = cumLegEnds
+
+        self.maneuvers = buildManeuvers(from: newSegments, waypoints: currentWaypoints, legs: newLegs)
+    }
+
+    private func snapToActiveRoute(_ userCoord: CLLocationCoordinate2D) -> (traversedMeters: Double, minDistance: Double) {
+        guard routeCoords.count >= 2 else {
+            guard let first = routeCoords.first else { return (0.0, Double.infinity) }
+            let d = CLLocation(latitude: userCoord.latitude, longitude: userCoord.longitude)
+                .distance(from: CLLocation(latitude: first.latitude, longitude: first.longitude))
+            return (0.0, d)
+        }
+
+        // First search within the active leg and immediate next leg (prevents early jumps on out-and-back/loop routes)
+        if !legCoordRanges.isEmpty {
+            let clampedActive = max(0, min(activeLegIndex, legCoordRanges.count - 1))
+            let nextLeg = min(clampedActive + 1, legCoordRanges.count - 1)
+            let startIdx = max(0, legCoordRanges[clampedActive].startIdx)
+            let endIdx = min(routeCoords.count - 1, legCoordRanges[nextLeg].endIdx)
+            if endIdx > startIdx {
+                let windowed = projectOntoCoordinateRange(userCoord, startIdx: startIdx, endIdx: endIdx)
+                if windowed.minDistance <= 50.0 {
+                    return windowed
+                }
+            }
+        }
+
+        // Fallback to full route when off-route or single-leg
+        return projectOntoCoordinateRange(userCoord, startIdx: 0, endIdx: routeCoords.count - 1)
+    }
+
+    private func projectOntoCoordinateRange(
+        _ userCoord: CLLocationCoordinate2D,
+        startIdx: Int,
+        endIdx: Int
+    ) -> (traversedMeters: Double, minDistance: Double) {
+        let cosLat = cos(userCoord.latitude * .pi / 180.0)
+        let metersPerDegLat = 111_132.92
+        let metersPerDegLon = 111_412.84 * cosLat
+
+        var bestDist = Double.infinity
+        var bestTraversed = cumulativeCoordDistances[startIdx]
+
+        for idx in startIdx..<endIdx {
+            let a = routeCoords[idx]
+            let b = routeCoords[idx + 1]
+            let ax = (a.longitude - userCoord.longitude) * metersPerDegLon
+            let ay = (a.latitude - userCoord.latitude) * metersPerDegLat
+            let bx = (b.longitude - userCoord.longitude) * metersPerDegLon
+            let by = (b.latitude - userCoord.latitude) * metersPerDegLat
+
+            let abx = bx - ax
+            let aby = by - ay
+            let abLenSq = abx * abx + aby * aby
+
+            let t: Double
+            if abLenSq > 1e-9 {
+                t = max(0.0, min(1.0, -(ax * abx + ay * aby) / abLenSq))
+            } else {
+                t = 0.0
+            }
+
+            let px = ax + t * abx
+            let py = ay + t * aby
+            let dist = hypot(px, py)
+            if dist < bestDist {
+                bestDist = dist
+                let segDist = cumulativeCoordDistances[idx + 1] - cumulativeCoordDistances[idx]
+                bestTraversed = cumulativeCoordDistances[idx] + t * segDist
+            }
+        }
+        return (bestTraversed, bestDist)
     }
 
     private func calculateTotalRouteDistance() -> Double {
         return segments.reduce(0.0) { $0 + $1.length }
-    }
-
-    private func calculateDistanceTraversed(toIndex: Int) -> Double {
-        guard toIndex > 0 && toIndex < routeCoords.count else { return 0.0 }
-        var dist = 0.0
-        for idx in 0..<toIndex {
-            let pt1 = CLLocation(latitude: routeCoords[idx].latitude, longitude: routeCoords[idx].longitude)
-            let pt2 = CLLocation(latitude: routeCoords[idx+1].latitude, longitude: routeCoords[idx+1].longitude)
-            dist += pt1.distance(from: pt2)
-        }
-        return dist
     }
 
     private func formatDistanceShort(_ meters: Double) -> String {
@@ -765,15 +1284,64 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
         return fallbackFormatter.date(from: value)
     }
 
-    /// Build simple mock maneuver announcements based on segment intersections
-    private func buildManeuvers(from segments: [RouteSegment]) -> [Maneuver] {
+    /// Build turn-by-turn maneuvers with named stop arrivals (while silently passing through `.via` shaping points).
+    private func buildManeuvers(
+        from segments: [RouteSegment],
+        waypoints currentWaypoints: [RouteWaypoint] = [],
+        legs currentLegs: [RouteLeg] = []
+    ) -> [Maneuver] {
         var maneuversList: [Maneuver] = []
         var accumDistance = 0.0
+        var prevLegIndex = 0
+        var stopCounter = 0
+
+        func resolveLegIndex(for segIdx: Int, seg: RouteSegment) -> Int {
+            if let explicit = seg.legIndex {
+                return explicit
+            }
+            if let matched = currentLegs.first(where: { segIdx >= $0.segmentStart && segIdx < $0.segmentEnd }) {
+                return matched.legIndex
+            }
+            return 0
+        }
+
+        func appendStopArrivalIfNeeded(between endedLeg: Int, and nextLeg: Int, at distance: Double, fallbackCoord: CLLocationCoordinate2D?) {
+            guard endedLeg < nextLeg else { return }
+            for wpIdx in endedLeg..<min(nextLeg, currentWaypoints.count) {
+                let wp = currentWaypoints[wpIdx]
+                guard wp.kind == .stop else { continue }
+                stopCounter += 1
+                let trimmed = wp.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = trimmed.isEmpty ? "Stop \(stopCounter)" : trimmed
+                maneuversList.append(Maneuver(
+                    instruction: "Arrive at Stop \(stopCounter): \(label)",
+                    shortInstruction: "Stop \(stopCounter)",
+                    distanceFromStart: distance,
+                    triggerCoordinate: wp.coordinate,
+                    iconName: "mappin.circle.fill",
+                    distanceToNext: 0.0,
+                    isStopArrival: true,
+                    stopNumber: stopCounter,
+                    legIndex: wpIdx
+                ))
+            }
+        }
 
         for (idx, seg) in segments.enumerated() {
             let coords = seg.clCoordinates
             guard coords.count >= 2 else { continue }
-            
+
+            let segLeg = resolveLegIndex(for: idx, seg: seg)
+            if idx > 0 && segLeg > prevLegIndex {
+                appendStopArrivalIfNeeded(
+                    between: prevLegIndex,
+                    and: segLeg,
+                    at: accumDistance,
+                    fallbackCoord: coords.first
+                )
+            }
+            prevLegIndex = segLeg
+
             let startCoord = coords.first
             
             let instruction: String
@@ -798,10 +1366,23 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
                 distanceFromStart: accumDistance,
                 triggerCoordinate: startCoord,
                 iconName: iconName,
-                distanceToNext: seg.length
+                distanceToNext: seg.length,
+                isStopArrival: false,
+                stopNumber: nil,
+                legIndex: segLeg
             ))
             
             accumDistance += seg.length
+        }
+
+        // Emit any remaining named stops that fell on zero-length final legs
+        if prevLegIndex < currentWaypoints.count {
+            appendStopArrivalIfNeeded(
+                between: prevLegIndex,
+                and: currentWaypoints.count,
+                at: accumDistance,
+                fallbackCoord: segments.last?.clCoordinates.last
+            )
         }
         
         // Add final destination arrival
@@ -812,7 +1393,10 @@ class NavigationManager: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
                 distanceFromStart: accumDistance,
                 triggerCoordinate: lastCoord,
                 iconName: "mappin.and.ellipse",
-                distanceToNext: 0.0
+                distanceToNext: 0.0,
+                isStopArrival: false,
+                stopNumber: nil,
+                legIndex: currentWaypoints.count
             ))
         }
 

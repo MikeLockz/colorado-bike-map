@@ -70,6 +70,73 @@ struct RouteWaypoint: Codable, Hashable, Equatable {
     }
 }
 
+/// Editable waypoint slot used by the Route Planner UI (supports draft empty stops before coordinates are chosen).
+struct PlannerWaypointSlot: Identifiable, Equatable {
+    let id: UUID
+    var lat: Double?
+    var lon: Double?
+    var name: String
+    var kind: WaypointKind
+
+    init(
+        id: UUID = UUID(),
+        lat: Double? = nil,
+        lon: Double? = nil,
+        name: String = "",
+        kind: WaypointKind = .stop
+    ) {
+        self.id = id
+        self.lat = lat
+        self.lon = lon
+        self.name = name
+        self.kind = kind
+    }
+
+    init(id: UUID = UUID(), waypoint: RouteWaypoint) {
+        self.id = id
+        self.lat = waypoint.lat
+        self.lon = waypoint.lon
+        self.name = waypoint.name
+        self.kind = waypoint.kind
+    }
+
+    var coordinate: CLLocationCoordinate2D? {
+        guard let lat, let lon else { return nil }
+        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+
+    var isResolved: Bool {
+        lat != nil && lon != nil
+    }
+
+    var asRouteWaypoint: RouteWaypoint? {
+        guard let lat, let lon else { return nil }
+        return RouteWaypoint(lat: lat, lon: lon, name: name, kind: kind)
+    }
+}
+
+/// Aggregated leg summary between visible stops (Start -> Stop 1 -> ... -> Destination).
+struct VisibleRouteLegSummary: Identifiable, Equatable {
+    let id: Int
+    let fromLabel: String
+    let toLabel: String
+    let distanceMeters: Double
+    let ascentMeters: Double?
+
+    var distanceMiles: Double {
+        distanceMeters / 1609.34
+    }
+
+    var estimatedMinutes: Int {
+        max(1, Int((distanceMiles * 5.0).rounded()))
+    }
+
+    var ascentFeet: Int? {
+        guard let ascentMeters else { return nil }
+        return Int((ascentMeters * 3.28084).rounded())
+    }
+}
+
 /// Request payload for the `/api/route` endpoint.
 struct RouteRequest: Codable {
     let region: String
@@ -759,6 +826,45 @@ struct NavigationStartRequest: Codable {
     let totalEstimatedTimeSeconds: Double
     let deviceType: String
     let weights: [String: Double]
+    let waypoints: [RouteWaypoint]?
+
+    init(
+        region: String,
+        displayName: String?,
+        notes: String?,
+        startLat: Double,
+        startLon: Double,
+        endLat: Double,
+        endLon: Double,
+        startPointName: String,
+        endPointName: String,
+        startNearName: String?,
+        endNearName: String?,
+        routeGeojson: GeoJSONFeatureCollection,
+        totalLengthMeters: Double,
+        totalEstimatedTimeSeconds: Double,
+        deviceType: String,
+        weights: [String: Double],
+        waypoints: [RouteWaypoint]? = nil
+    ) {
+        self.region = region
+        self.displayName = displayName
+        self.notes = notes
+        self.startLat = startLat
+        self.startLon = startLon
+        self.endLat = endLat
+        self.endLon = endLon
+        self.startPointName = startPointName
+        self.endPointName = endPointName
+        self.startNearName = startNearName
+        self.endNearName = endNearName
+        self.routeGeojson = routeGeojson
+        self.totalLengthMeters = totalLengthMeters
+        self.totalEstimatedTimeSeconds = totalEstimatedTimeSeconds
+        self.deviceType = deviceType
+        self.weights = weights
+        self.waypoints = waypoints
+    }
 
     enum CodingKeys: String, CodingKey {
         case region
@@ -777,6 +883,7 @@ struct NavigationStartRequest: Codable {
         case totalEstimatedTimeSeconds = "total_estimated_time_seconds"
         case deviceType = "device_type"
         case weights
+        case waypoints
     }
 }
 

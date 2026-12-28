@@ -71,10 +71,32 @@ struct NavigationCameraThrottle {
     }
 }
 
-private enum MapLibreAnnotationKind: String {
+private enum MapLibreAnnotationKind: Equatable {
     case start
     case destination
     case home
+    case stop(index: Int, displayNumber: Int)
+    case via(index: Int)
+
+    var reuseIdentifier: String {
+        switch self {
+        case .start: return "cbm-pin-start"
+        case .destination: return "cbm-pin-destination"
+        case .home: return "cbm-pin-home"
+        case .stop: return "cbm-pin-stop"
+        case .via: return "cbm-pin-via"
+        }
+    }
+
+    var signatureKey: String {
+        switch self {
+        case .start: return "start"
+        case .destination: return "destination"
+        case .home: return "home"
+        case .stop(let index, let displayNumber): return "stop:\(index):\(displayNumber)"
+        case .via(let index): return "via:\(index)"
+        }
+    }
 }
 
 private final class MapLibrePinAnnotation: MLNPointAnnotation {
@@ -97,6 +119,7 @@ private final class DraggablePinAnnotationView: MLNAnnotationView {
     var onDragStateChange: ((MLNAnnotationViewDragState) -> Void)?
     private let badgeView = UIView()
     private let iconView = UIImageView()
+    private let numberLabel = UILabel()
 
     override init(annotation: (any MLNAnnotation)?, reuseIdentifier: String?) {
         super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
@@ -118,6 +141,13 @@ private final class DraggablePinAnnotationView: MLNAnnotationView {
         iconView.contentMode = .scaleAspectFit
         iconView.tintColor = .white
         badgeView.addSubview(iconView)
+
+        numberLabel.frame = badgeView.bounds
+        numberLabel.textAlignment = .center
+        numberLabel.font = .systemFont(ofSize: 13, weight: .bold)
+        numberLabel.textColor = .white
+        numberLabel.isHidden = true
+        badgeView.addSubview(numberLabel)
     }
 
     @available(*, unavailable)
@@ -125,19 +155,63 @@ private final class DraggablePinAnnotationView: MLNAnnotationView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(for kind: MapLibreAnnotationKind) {
+    func configure(for kind: MapLibreAnnotationKind, draggable: Bool) {
         switch kind {
         case .start:
+            centerOffset = CGVector(dx: 0, dy: -6)
+            badgeView.frame = CGRect(x: 2, y: 2, width: 30, height: 30)
+            badgeView.layer.cornerRadius = 15
+            badgeView.layer.borderWidth = 2.5
+            badgeView.layer.borderColor = UIColor.white.cgColor
             badgeView.backgroundColor = UIColor(Color.primaryMint)
+            iconView.frame = CGRect(x: 7, y: 7, width: 16, height: 16)
             iconView.image = UIImage(systemName: "location.fill")
+            iconView.isHidden = false
+            numberLabel.isHidden = true
         case .destination:
+            centerOffset = CGVector(dx: 0, dy: -6)
+            badgeView.frame = CGRect(x: 2, y: 2, width: 30, height: 30)
+            badgeView.layer.cornerRadius = 15
+            badgeView.layer.borderWidth = 2.5
+            badgeView.layer.borderColor = UIColor.white.cgColor
             badgeView.backgroundColor = UIColor(Color.errorRose)
+            iconView.frame = CGRect(x: 7, y: 7, width: 16, height: 16)
             iconView.image = UIImage(systemName: "mappin")
+            iconView.isHidden = false
+            numberLabel.isHidden = true
         case .home:
+            centerOffset = CGVector(dx: 0, dy: -6)
+            badgeView.frame = CGRect(x: 2, y: 2, width: 30, height: 30)
+            badgeView.layer.cornerRadius = 15
+            badgeView.layer.borderWidth = 2.5
+            badgeView.layer.borderColor = UIColor.white.cgColor
             badgeView.backgroundColor = UIColor(Color.mintGlow)
+            iconView.frame = CGRect(x: 7, y: 7, width: 16, height: 16)
             iconView.image = UIImage(systemName: "house.fill")
+            iconView.isHidden = false
+            numberLabel.isHidden = true
+        case .stop(_, let displayNumber):
+            centerOffset = CGVector(dx: 0, dy: -4)
+            badgeView.frame = CGRect(x: 3, y: 3, width: 28, height: 28)
+            badgeView.layer.cornerRadius = 14
+            badgeView.layer.borderWidth = 2.5
+            badgeView.layer.borderColor = UIColor.white.cgColor
+            badgeView.backgroundColor = UIColor(red: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
+            iconView.isHidden = true
+            numberLabel.frame = badgeView.bounds
+            numberLabel.text = "\(displayNumber)"
+            numberLabel.isHidden = false
+        case .via:
+            centerOffset = .zero
+            badgeView.frame = CGRect(x: 8, y: 8, width: 18, height: 18)
+            badgeView.layer.cornerRadius = 9
+            badgeView.layer.borderWidth = 2.5
+            badgeView.layer.borderColor = UIColor(Color.primaryMint).cgColor
+            badgeView.backgroundColor = UIColor.white
+            iconView.isHidden = true
+            numberLabel.isHidden = true
         }
-        isDraggable = true
+        isDraggable = draggable
     }
 
     override func setDragState(_ dragState: MLNAnnotationViewDragState, animated: Bool) {
@@ -174,11 +248,15 @@ struct MapLibreMapView: UIViewRepresentable {
     let pendingHomeCoordinate: CLLocationCoordinate2D?
     let userCoordinate: CLLocationCoordinate2D?
     let routeCoordinatePaths: [[CLLocationCoordinate2D]]
-    let waypoints: [CLLocationCoordinate2D]
+    let waypoints: [RouteWaypoint]
     let showOfficialRoutes: Bool
     let isSelectingHomeLocation: Bool
     let mapSelectionMode: MapSelectionTarget?
     let onMapTap: (CLLocationCoordinate2D) -> Void
+    var onMapLongPress: (CLLocationCoordinate2D) -> Void = { _ in }
+    var onWaypointTap: (Int) -> Void = { _ in }
+    var onWaypointDragChanged: (Int, CLLocationCoordinate2D) -> Void = { _, _ in }
+    var onWaypointDragEnded: (Int, CLLocationCoordinate2D) -> Void = { _, _ in }
     let onBikeRouteInspect: (InspectedBikeRoute?) -> Void
     let onStartDragChanged: (CLLocationCoordinate2D) -> Void
     let onStartDragEnded: (CLLocationCoordinate2D) -> Void
@@ -211,6 +289,15 @@ struct MapLibreMapView: UIViewRepresentable {
             tapGesture.require(toFail: recognizer)
         }
         mapView.addGestureRecognizer(tapGesture)
+
+        let longPressGesture = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleLongPress(_:))
+        )
+        longPressGesture.minimumPressDuration = 0.45
+        longPressGesture.allowableMovement = 12
+        longPressGesture.delegate = context.coordinator
+        mapView.addGestureRecognizer(longPressGesture)
 
         context.coordinator.lastAppliedStyleURL = styleURL
         context.coordinator.lastStyleReloadNonce = styleReloadNonce
@@ -254,6 +341,7 @@ struct MapLibreMapView: UIViewRepresentable {
         var styleLoaded = false
 
         private var isApplyingCamera = false
+        private var isActivelyDraggingAnnotation = false
         private var lastCameraSignature: String?
         private var lastPinSignature: String?
         private var pinAnnotations: [MapLibrePinAnnotation] = []
@@ -316,6 +404,29 @@ struct MapLibreMapView: UIViewRepresentable {
             }
         }
 
+        @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            guard recognizer.state == .began,
+                  let mapView = recognizer.view as? MLNMapView else { return }
+            guard !parent.isSelectingHomeLocation,
+                  !parent.isNavigationActive,
+                  parent.mapSelectionMode == nil else { return }
+
+            let point = recognizer.location(in: mapView)
+            // Do not intercept long-presses that begin on a draggable pin annotation view.
+            var hitView = mapView.hitTest(point, with: nil)
+            while let current = hitView, current !== mapView {
+                if current is DraggablePinAnnotationView {
+                    return
+                }
+                hitView = current.superview
+            }
+
+            let coordinate = mapView.convert(point, toCoordinateFrom: mapView)
+            let feedback = UIImpactFeedbackGenerator(style: .medium)
+            feedback.impactOccurred()
+            parent.onMapLongPress(coordinate)
+        }
+
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             true
         }
@@ -356,23 +467,44 @@ struct MapLibreMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MLNMapView, viewFor annotation: any MLNAnnotation) -> MLNAnnotationView? {
             guard let pin = annotation as? MapLibrePinAnnotation else { return nil }
-            let reuseID = "cbm-pin-\(pin.kind.rawValue)"
+            let reuseID = pin.kind.reuseIdentifier
             let view = (mapView.dequeueReusableAnnotationView(withIdentifier: reuseID) as? DraggablePinAnnotationView)
                 ?? DraggablePinAnnotationView(annotation: pin, reuseIdentifier: reuseID)
             view.annotation = pin
-            view.configure(for: pin.kind)
+            let allowDrag = !parent.isNavigationActive && (pin.kind == .home || !parent.isSelectingHomeLocation)
+            view.configure(for: pin.kind, draggable: allowDrag)
             view.onDragStateChange = { [weak self, weak pin] dragState in
                 guard let self, let pin else { return }
                 switch dragState {
+                case .starting:
+                    self.isActivelyDraggingAnnotation = true
                 case .dragging:
+                    self.isActivelyDraggingAnnotation = true
                     self.handleDrag(pin, ended: false)
                 case .ending, .canceling:
+                    self.isActivelyDraggingAnnotation = false
                     self.handleDrag(pin, ended: true)
-                default:
-                    break
+                case .none:
+                    self.isActivelyDraggingAnnotation = false
+                @unknown default:
+                    self.isActivelyDraggingAnnotation = false
                 }
             }
             return view
+        }
+
+        func mapView(_ mapView: MLNMapView, didSelect annotation: any MLNAnnotation) {
+            guard !parent.isNavigationActive,
+                  !parent.isSelectingHomeLocation,
+                  parent.mapSelectionMode == nil,
+                  let pin = annotation as? MapLibrePinAnnotation else { return }
+            switch pin.kind {
+            case .stop(let index, _), .via(let index):
+                mapView.deselectAnnotation(annotation, animated: false)
+                parent.onWaypointTap(index)
+            default:
+                break
+            }
         }
 
         private func handleDrag(_ annotation: MapLibrePinAnnotation, ended: Bool) {
@@ -383,6 +515,10 @@ struct MapLibreMapView: UIViewRepresentable {
                 ended ? parent.onEndDragEnded(annotation.coordinate) : parent.onEndDragChanged(annotation.coordinate)
             case .home:
                 parent.onHomeDragChanged(annotation.coordinate)
+            case .stop(let index, _), .via(let index):
+                ended
+                    ? parent.onWaypointDragEnded(index, annotation.coordinate)
+                    : parent.onWaypointDragChanged(index, annotation.coordinate)
             }
         }
 
@@ -568,17 +704,10 @@ struct MapLibreMapView: UIViewRepresentable {
                 (style.source(withIdentifier: Self.historyDotSourceID) as? MLNShapeSource)?.shape = MLNShapeCollectionFeature(shapes: historyDotShapes)
             }
 
-            let wpSig = parent.isSelectingHomeLocation
-                ? "hidden"
-                : parent.waypoints.map { "\(rounded($0.latitude)),\(rounded($0.longitude))" }.joined(separator: "|")
-            if wpSig != lastWaypointSignature {
-                lastWaypointSignature = wpSig
-                let wpShapes: [MLNPointFeature] = parent.isSelectingHomeLocation ? [] : parent.waypoints.map { coord in
-                    let feat = MLNPointFeature()
-                    feat.coordinate = coord
-                    return feat
-                }
-                (style.source(withIdentifier: Self.waypointSourceID) as? MLNShapeSource)?.shape = MLNShapeCollectionFeature(shapes: wpShapes)
+            // Waypoints are rendered as interactive draggable MLNPointAnnotations; keep the circle layer empty.
+            if lastWaypointSignature != "empty" {
+                lastWaypointSignature = "empty"
+                (style.source(withIdentifier: Self.waypointSourceID) as? MLNShapeSource)?.shape = MLNShapeCollectionFeature(shapes: [])
             }
 
             let userSig = parent.userCoordinate.map { "\(rounded($0.latitude)),\(rounded($0.longitude))" } ?? "none"
@@ -597,9 +726,10 @@ struct MapLibreMapView: UIViewRepresentable {
         // MARK: - Draggable Annotations
 
         func updateAnnotations(on mapView: MLNMapView) {
+            guard !isActivelyDraggingAnnotation else { return }
             let nextPins = makePinAnnotations()
-            let sig = nextPins
-                .map { "\($0.kind.rawValue):\(rounded($0.coordinate.latitude)):\(rounded($0.coordinate.longitude))" }
+            let sig = "\(parent.isNavigationActive):" + nextPins
+                .map { "\($0.kind.signatureKey):\(rounded($0.coordinate.latitude)):\(rounded($0.coordinate.longitude))" }
                 .joined(separator: "|")
             guard sig != lastPinSignature else { return }
             lastPinSignature = sig
@@ -620,6 +750,25 @@ struct MapLibreMapView: UIViewRepresentable {
                     list.append(MapLibrePinAnnotation(kind: .start, coordinate: start, title: "Start"))
                 } else if let first = parent.selectedHistoryActualCoordinates.first {
                     list.append(MapLibrePinAnnotation(kind: .start, coordinate: first, title: "Start"))
+                }
+
+                var stopNumber = 0
+                for (idx, wp) in parent.waypoints.enumerated() {
+                    if wp.kind == .stop {
+                        stopNumber += 1
+                        let label = wp.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        list.append(MapLibrePinAnnotation(
+                            kind: .stop(index: idx, displayNumber: stopNumber),
+                            coordinate: wp.coordinate,
+                            title: label.isEmpty ? "Stop \(stopNumber)" : label
+                        ))
+                    } else {
+                        list.append(MapLibrePinAnnotation(
+                            kind: .via(index: idx),
+                            coordinate: wp.coordinate,
+                            title: "Via point"
+                        ))
+                    }
                 }
 
                 if let end = parent.endLocation {
