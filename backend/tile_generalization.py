@@ -1,31 +1,25 @@
-"""Multi-scale zoom-adaptive corridor generalization and roadside deduplication.
+"""Multi-scale zoom-adaptive corridor generalization for bike-routes vector tiles.
 
-Two complementary stages keep Front Range bike-routes vector tiles clean at every zoom:
+Keeps Front Range bike-routes vector tiles clean and continuous at overview and
+neighborhood zooms (z8-z14) while preserving 100% of real street-level geometry
+(sidewalks on both sides of the street, dual curb-edge bike lanes, crosswalks)
+at z15+:
 
-1. **Permanent roadside sidewalk & dual curb-lane deduplication**
-   (`deduplicate_corridor_sidepaths_and_dual_lanes`):
-   - Clips/drops generic unnamed roadside sidepaths (`path_subtype == "sidepath"`,
-     non-featured, empty `label_name` — e.g. Broomfield `Detached Sidewalk` links)
-     that run parallel within ~28 m of an on-street bike lane, protected lane,
-     paved multi-use path, or named/featured trail. Any branch that turns away
-     from the corridor (e.g. a neighborhood street connector) is preserved intact.
-   - Collapses dual curb-to-curb on-street bike lanes on the same street
-     (parallel `lanes` within ~25 m) into a single clean centerline/corridor line.
-   - Collapses opposite-side generic detached sidewalks along the same street
-     (within ~28 m) into one line, using topological dead-end leaf peeling so a
-     through-connecting sidepath beats a parallel dead-end sidewalk, and drops
-     short floating orphan sidepath fragments (`<= 220 m`) disconnected by clipping.
+- **Zero permanent data loss (default)**: `apply_multiscale_corridor_generalization`
+  assigns zoom-tiered `tippecanoe.minzoom` thresholds instead of deleting geometry:
+  - z8-z11 (regional): parallel duplicates within ~85 m defer to z12+
+  - z12-z13 (city/corridor): parallel duplicates within ~52 m defer to z14+
+  - z14 (neighborhood): close parallel duplicates within ~28 m defer to z15+
+  - Orphaned short stubs/crosswalks (<= 48 m) and disconnected dead-end sidepath
+    islands (<= 220 m) defer to z15+
+  - z15+ (street level): 100% of original geometry renders continuously with full detail.
 
-2. **Multi-scale zoom generalization** (`apply_multiscale_corridor_generalization`):
-   For distinct facilities that remain (e.g. named trails parallel to roads,
-   separate multi-use paths 30-80 m apart, wide dual paths), assigns zoom-tiered
-   `tippecanoe.minzoom` thresholds instead of deleting geometry:
-   - z8-z11 (regional): parallel duplicates within ~85 m defer to z12+
-   - z12-z13 (city/corridor): parallel duplicates within ~52 m defer to z14+
-   - z14 (neighborhood): close parallel duplicates within ~28 m defer to z15+
-   - Orphaned short stubs/crosswalks (<= 48 m) completely inside a surviving
-     corridor envelope (<= 36 m) with a dangling endpoint defer to z15+
-   - z15+ (street level): surviving distinct facilities render at full detail.
+- **Continuity-first side selection at z8-z14**: When collapsing opposite-side
+  generic detached sidewalks (`path_subtype == "sidepath"`, empty `label_name`)
+  at z8-z14, segments that directly continue surviving primary trails/paths on the
+  same side of the street (`<= 5 m` touch) and form through-connected chains beat
+  partially-interrupted opposite-side sidewalks and dead-end leaves, preventing
+  disjointed cross-street zigzags.
 
 Collinear end-to-end segments along the same street/trail never suppress or nibble
 each other because `_OrientedSpatialGrid` projects onto exact oriented micro-segments
@@ -685,6 +679,31 @@ def deduplicate_corridor_sidepaths_and_dual_lanes(
     return result
 
 
+def _endpoint_unit_tangent(coords, at_end=False):
+    """Return unit tangent vector pointing inward/along the polyline at its start or end."""
+    if not coords or len(coords) < 2:
+        return (0.0, 0.0)
+    cos_lat = math.cos(math.radians(float(coords[-1][1] if at_end else coords[0][1])))
+    sx = 111320.0 * cos_lat
+    if not at_end:
+        ax, ay = float(coords[0][0]), float(coords[0][1])
+        for pt in coords[1:]:
+            dx = (float(pt[0]) - ax) * sx
+            dy = (float(pt[1]) - ay) * 110540.0
+            d = math.hypot(dx, dy)
+            if d > 1e-6:
+                return (dx / d, dy / d)
+    else:
+        ax, ay = float(coords[-1][0]), float(coords[-1][1])
+        for pt in reversed(coords[:-1]):
+            dx = (ax - float(pt[0])) * sx
+            dy = (ay - float(pt[1])) * 110540.0
+            d = math.hypot(dx, dy)
+            if d > 1e-6:
+                return (dx / d, dy / d)
+    return (0.0, 0.0)
+
+
 def apply_multiscale_corridor_generalization(
     geojson,
     layer_name="bike_routes",
@@ -696,14 +715,16 @@ def apply_multiscale_corridor_generalization(
     min_alignment=0.84,
     stub_max_len_m=48.0,
     stub_radius_m=36.0,
-    dedupe_roadside_corridors=True,
+    dedupe_roadside_corridors=False,
+    orphan_max_len_m=220.0,
     return_stats=False,
 ):
-    """Deduplicate redundant roadside sidewalks/dual curb lanes and assign zoom-tiered minzooms.
+    """Assign zoom-tiered minzooms to parallel bike corridors without deleting geometry.
 
-    Returns a new FeatureCollection preserving original draw order, with generic parallel
-    roadside sidepaths and dual curb-edge bike lanes permanently collapsed and remaining
-    distinct parallel corridors deferred to higher zooms.
+    Returns a new FeatureCollection preserving original draw order and 100% of street-level
+    geometry at `max_zoom` (z15+), while collapsing redundant parallel corridors at z8-z14
+    using continuity-first side selection so same-side trail continuations never zigzag
+    across streets. Set `dedupe_roadside_corridors=True` only to opt into permanent clipping.
     """
     stats = Counter()
     if dedupe_roadside_corridors:
@@ -723,7 +744,10 @@ def apply_multiscale_corridor_generalization(
         return max(floor_z, min(ceil_z, int(z)))
 
     passthrough = []
-    items = []
+    primary_items = []
+    generic_sp_items = []
+    all_road_lanes_grid = _OrientedSpatialGrid(cell_deg=0.0005)
+
     for orig_idx, feat in enumerate(features):
         props = feat.get("properties") or {}
         geom = feat.get("geometry")
@@ -751,30 +775,32 @@ def apply_multiscale_corridor_generalization(
         fac_rank = _FACILITY_PROMINENCE_RANK.get((cat, sub), 6)
         has_name = 0 if str(props.get("label_name") or "").strip() else 1
 
-        avg_lon = sum(float(p[0]) for p in coords) / len(coords)
-        avg_lat = sum(float(p[1]) for p in coords) / len(coords)
+        # Index all original road bike lanes / protected lanes (before dual-lane deferral)
+        # so detached sidewalks on BOTH curbs of a wide dual-lane arterial cleanly defer at z<=14.
+        if cat in ("lanes", "protected") and base_z <= 14:
+            all_road_lanes_grid.add_line(coords, step_m=15.0)
 
-        # Only distinguish long continuous arterial corridors (>= 600 m) from block-level segments
-        # so continuous road centerlines win over fragmented sidepaths while block-by-block dual
-        # lanes/sidepaths stay consistently on one lateral side (west/north) without flip-flopping.
         len_bucket = 0 if length_m >= 600.0 else 1
-        dx_span = abs(float(coords[-1][0]) - float(coords[0][0])) * math.cos(math.radians(avg_lat))
-        dy_span = abs(float(coords[-1][1]) - float(coords[0][1]))
-        side_key = round(avg_lon, 5) if dy_span >= dx_span else -round(avg_lat, 5)
+        side_key = _side_priority_key(coords)
 
-        priority_key = (
-            0 if featured_slug else 1,
-            tier,
-            fac_rank,
-            len_bucket,
-            has_name,
-            side_key,
-            -length_m,
-            orig_idx,
-        )
-        items.append((priority_key, orig_idx, feat, coords, base_z, featured_slug, cat))
+        if _is_generic_sidepath(props) and base_z < ceil_z:
+            generic_sp_items.append(
+                (orig_idx, feat, coords, base_z, tier, len_bucket, side_key, length_m)
+            )
+        else:
+            priority_key = (
+                0 if featured_slug else 1,
+                tier,
+                fac_rank,
+                len_bucket,
+                has_name,
+                side_key,
+                -length_m,
+                orig_idx,
+            )
+            primary_items.append((priority_key, orig_idx, feat, coords, base_z, featured_slug, cat))
 
-    items.sort(key=lambda entry: entry[0])
+    primary_items.sort(key=lambda entry: entry[0])
 
     grid_z11 = _OrientedSpatialGrid(cell_deg=0.0010)
     grid_z13 = _OrientedSpatialGrid(cell_deg=0.0006)
@@ -782,7 +808,35 @@ def apply_multiscale_corridor_generalization(
 
     emitted = []  # list of (orig_idx, run_idx, feature_dict)
 
-    for _, orig_idx, feat, coords, base_z, featured_slug, cat in items:
+    # Spatial indices built from surviving Phase-1 (non-generic-sidepath) z<=14 corridors
+    # for continuity-first same-side selection and dead-end/orphan checks.
+    pri_ep_inv = 1.0 / 0.00025
+    pri_ep_grid = defaultdict(list)  # (cx, cy) -> [(lon, lat, tx, ty, is_offstreet)]
+    anc_inv = 1.0 / 0.0004
+    anc_grid = defaultdict(list)
+
+    def _register_primary_run(run_coords, cat, run_z):
+        if cat == "connectors" or run_z > 14:
+            return
+        sub_pts_a, _, _, _ = _subdivide_line(run_coords, sample_step_m=20.0)
+        for ax, ay in sub_pts_a:
+            anc_grid[(int(math.floor(ax * anc_inv)), int(math.floor(ay * anc_inv)))].append((ax, ay))
+        is_offstreet = cat in ("paths", "featured", "protected")
+        stx, sty = _endpoint_unit_tangent(run_coords, at_end=False)
+        etx, ety = _endpoint_unit_tangent(run_coords, at_end=True)
+        for (px, py), (ptx, pty) in ((run_coords[0], (stx, sty)), (run_coords[-1], (etx, ety))):
+            key = (int(math.floor(float(px) * pri_ep_inv)), int(math.floor(float(py) * pri_ep_inv)))
+            pri_ep_grid[key].append((float(px), float(py), ptx, pty, is_offstreet))
+
+    def _emit_generalized_item(
+        orig_idx,
+        feat,
+        coords,
+        base_z,
+        featured_slug,
+        cat,
+        extra_z14_grid=None,
+    ):
         base_tip = dict(feat.get("tippecanoe") or {})
         base_tip["layer"] = base_tip.get("layer") or layer_name
 
@@ -793,7 +847,7 @@ def apply_multiscale_corridor_generalization(
             }
             emitted.append((orig_idx, 0, f_out))
             stats[f"unchanged_z{base_z}"] += 1
-            continue
+            return
 
         # Distinct featured routes never suppress each other; same-slug parallel tracks can collapse.
         req_tag = featured_slug if featured_slug else None
@@ -804,16 +858,32 @@ def apply_multiscale_corridor_generalization(
             mx = 0.5 * (a[0] + b[0])
             my = 0.5 * (a[1] + b[1])
             z_eff = base_z
-            if grid_z14.cells and grid_z14.has_parallel_abreast(
-                mx,
-                my,
-                z14_radius_m,
-                cos_lat,
-                tx,
-                ty,
-                min_alignment=min_alignment,
-                max_along_m=4.0,
-                require_tag=req_tag,
+            if (
+                grid_z14.cells
+                and grid_z14.has_parallel_abreast(
+                    mx,
+                    my,
+                    z14_radius_m,
+                    cos_lat,
+                    tx,
+                    ty,
+                    min_alignment=min_alignment,
+                    max_along_m=4.0,
+                    require_tag=req_tag,
+                )
+            ) or (
+                extra_z14_grid is not None
+                and extra_z14_grid.cells
+                and extra_z14_grid.has_parallel_abreast(
+                    mx,
+                    my,
+                    z14_radius_m,
+                    cos_lat,
+                    tx,
+                    ty,
+                    min_alignment=min_alignment,
+                    max_along_m=4.0,
+                )
             ):
                 z_eff = max(z_eff, clamp_z(15))
             elif (
@@ -890,8 +960,255 @@ def apply_multiscale_corridor_generalization(
                 grid_z13.add_line(run_coords, step_m=12.0, tag=featured_slug)
             if run_z <= 14:
                 grid_z14.add_line(run_coords, step_m=10.0, tag=featured_slug)
+                if extra_z14_grid is None:
+                    _register_primary_run(run_coords, cat, run_z)
 
-    # Pass 2: Topological dangling corridor-stub cleanup.
+    # Phase 1: Generalize all primary corridors (featured, protected, paths/paved, lanes,
+    # named sidepaths, soft trails, designated routes, connectors).
+    for _, orig_idx, feat, coords, base_z, featured_slug, cat in primary_items:
+        _emit_generalized_item(orig_idx, feat, coords, base_z, featured_slug, cat)
+
+    # Phase 2: Continuity-first ordering for generic unnamed roadside sidepaths.
+    # Sidepaths that directly continue surviving z<=14 trails/paths on the same side of the
+    # street (<= 5 m touch) and form through-connected chains win z8-z14 over opposite-side
+    # sidewalks that would be split mid-block or dead-end; the losing side defers intact to z15+.
+    def _is_near_anchor_pt(pt, snap_m=20.0):
+        if not anc_grid:
+            return False
+        lon, lat = float(pt[0]), float(pt[1])
+        cos_lat = math.cos(math.radians(lat))
+        sx = 111320.0 * cos_lat
+        r2 = snap_m * snap_m
+        cx, cy = int(math.floor(lon * anc_inv)), int(math.floor(lat * anc_inv))
+        for dcx in (-1, 0, 1):
+            for dcy in (-1, 0, 1):
+                for ax, ay in anc_grid.get((cx + dcx, cy + dcy), ()):
+                    if ((ax - lon) * sx) ** 2 + ((ay - lat) * 110540.0) ** 2 <= r2:
+                        return True
+        return False
+
+    def _primary_endpoint_touch(pt, tangent, touch_m=5.0, collinear_dot=0.70):
+        """Return (collinear_touch, offstreet_touch) against surviving Phase-1 z<=14 endpoints."""
+        if not pri_ep_grid:
+            return False, False
+        lon, lat = float(pt[0]), float(pt[1])
+        tx, ty = tangent
+        cos_lat = math.cos(math.radians(lat))
+        sx = 111320.0 * cos_lat
+        r2 = touch_m * touch_m
+        cx, cy = int(math.floor(lon * pri_ep_inv)), int(math.floor(lat * pri_ep_inv))
+        collinear = False
+        offstreet = False
+        for dcx in (-1, 0, 1):
+            for dcy in (-1, 0, 1):
+                for px, py, ptx, pty, is_off in pri_ep_grid.get((cx + dcx, cy + dcy), ()):
+                    if ((px - lon) * sx) ** 2 + ((py - lat) * 110540.0) ** 2 <= r2:
+                        if is_off:
+                            offstreet = True
+                        if (tx != 0.0 or ty != 0.0) and abs(tx * ptx + ty * pty) >= collinear_dot:
+                            collinear = True
+        return collinear, offstreet
+
+    if generic_sp_items:
+        n_sp = len(generic_sp_items)
+        sp_all_cov = [False] * n_sp
+        sp_partial_split = [False] * n_sp
+        sp_collinear_touch = [False] * n_sp
+        sp_offstreet_touch = [False] * n_sp
+        sp_end_tangents = []
+
+        for i, (_, _, coords, _, _, _, _, _) in enumerate(generic_sp_items):
+            st = _endpoint_unit_tangent(coords, at_end=False)
+            et = _endpoint_unit_tangent(coords, at_end=True)
+            sp_end_tangents.append((st, et))
+
+            sub_pts_s, _, seg_dirs_s, cos_lat_s = _subdivide_line(coords, sample_step_m=10.0)
+            cov_any = False
+            cov_all = True
+            for a, b, (tx, ty) in zip(sub_pts_s, sub_pts_s[1:], seg_dirs_s):
+                mx = 0.5 * (a[0] + b[0])
+                my = 0.5 * (a[1] + b[1])
+                c = (
+                    grid_z14.cells
+                    and grid_z14.has_parallel_abreast(
+                        mx,
+                        my,
+                        z14_radius_m,
+                        cos_lat_s,
+                        tx,
+                        ty,
+                        min_alignment=min_alignment,
+                        max_along_m=4.0,
+                    )
+                ) or (
+                    all_road_lanes_grid.cells
+                    and all_road_lanes_grid.has_parallel_abreast(
+                        mx,
+                        my,
+                        z14_radius_m,
+                        cos_lat_s,
+                        tx,
+                        ty,
+                        min_alignment=min_alignment,
+                        max_along_m=4.0,
+                    )
+                )
+                if c:
+                    cov_any = True
+                else:
+                    cov_all = False
+            sp_all_cov[i] = bool(cov_any and cov_all)
+            sp_partial_split[i] = bool(cov_any and not cov_all)
+
+            if not sp_all_cov[i] and not sp_partial_split[i]:
+                c0, o0 = _primary_endpoint_touch(coords[0], st)
+                c1, o1 = _primary_endpoint_touch(coords[-1], et)
+                sp_collinear_touch[i] = c0 or c1
+                sp_offstreet_touch[i] = o0 or o1
+
+        # Build a tight same-side endpoint graph (snap_m=5.0 m, strictly narrower than a street)
+        # to propagate continuity along aligned chains and peel dead-end sidepath branches.
+        get_sp_node = _make_endpoint_snapper(snap_m=5.0)
+        sp_edge_nodes = [None] * n_sp
+        sp_node_inc = defaultdict(list)  # node -> [(sp_idx, tangent_at_node)]
+        sp_adj = defaultdict(set)
+        sp_node_anchor = {}
+
+        for i, (_, _, coords, _, _, _, _, _) in enumerate(generic_sp_items):
+            if sp_all_cov[i]:
+                continue
+            u = get_sp_node(float(coords[0][0]), float(coords[0][1]))
+            v = get_sp_node(float(coords[-1][0]), float(coords[-1][1]))
+            sp_edge_nodes[i] = (u, v)
+            st, et = sp_end_tangents[i]
+            sp_node_inc[u].append((i, st))
+            sp_node_inc[v].append((i, et))
+            sp_adj[u].add(i)
+            sp_adj[v].add(i)
+            if u not in sp_node_anchor:
+                sp_node_anchor[u] = _is_near_anchor_pt(coords[0], snap_m=20.0)
+            if v not in sp_node_anchor:
+                sp_node_anchor[v] = _is_near_anchor_pt(coords[-1], snap_m=20.0)
+
+        def _propagate_aligned_chain(seed_flags, align_dot=0.65):
+            flags = list(seed_flags)
+            queue = [i for i, flag in enumerate(flags) if flag and sp_edge_nodes[i] is not None]
+            while queue:
+                cur = queue.pop()
+                u, v = sp_edge_nodes[cur]
+                st, et = sp_end_tangents[cur]
+                for node, (tx, ty) in ((u, st), (v, et)):
+                    if tx == 0.0 and ty == 0.0:
+                        continue
+                    for nb, (ntx, nty) in sp_node_inc.get(node, ()):
+                        if flags[nb] or sp_partial_split[nb] or sp_all_cov[nb]:
+                            continue
+                        if abs(tx * ntx + ty * nty) >= align_dot:
+                            flags[nb] = True
+                            queue.append(nb)
+            return flags
+
+        sp_chain_collinear = _propagate_aligned_chain(sp_collinear_touch)
+        sp_chain_offstreet = _propagate_aligned_chain(sp_offstreet_touch)
+
+        # Iterative degree-1 leaf peeling so through-connecting sidepaths beat parallel dead ends
+        sp_peeled = set()
+        sp_deg = {node: len(edges) for node, edges in sp_adj.items()}
+        peel_q = [node for node, d in sp_deg.items() if d == 1 and not sp_node_anchor.get(node, False)]
+        while peel_q:
+            node = peel_q.pop()
+            for e_idx in list(sp_adj[node]):
+                if e_idx in sp_peeled:
+                    continue
+                sp_peeled.add(e_idx)
+                u, v = sp_edge_nodes[e_idx]
+                other = v if u == node else u
+                sp_deg[other] -= 1
+                if sp_deg[other] == 1 and not sp_node_anchor.get(other, False):
+                    peel_q.append(other)
+
+        sp_order = []
+        for i, item in enumerate(generic_sp_items):
+            orig_idx, feat, coords, base_z, tier, len_bucket, side_key, length_m = item
+            sp_key = (
+                1 if sp_all_cov[i] else 0,
+                1 if sp_partial_split[i] else 0,
+                0 if sp_chain_collinear[i] else 1,
+                0 if sp_chain_offstreet[i] else 1,
+                1 if i in sp_peeled else 0,
+                tier,
+                len_bucket,
+                side_key,
+                -length_m,
+                orig_idx,
+            )
+            sp_order.append((sp_key, orig_idx, feat, coords, base_z))
+
+        sp_order.sort(key=lambda entry: entry[0])
+        for _, orig_idx, feat, coords, base_z in sp_order:
+            _emit_generalized_item(
+                orig_idx,
+                feat,
+                coords,
+                base_z,
+                featured_slug="",
+                cat="paths",
+                extra_z14_grid=all_road_lanes_grid,
+            )
+
+    # Pass 2a: Defer short floating orphan generic-sidepath islands (<= orphan_max_len_m)
+    # left disconnected at z<=14 to z15+ instead of deleting them.
+    if anc_grid:
+        surviving_sp_z14 = [
+            e_idx
+            for e_idx, (_, _, f_out) in enumerate(emitted)
+            if int((f_out.get("tippecanoe") or {}).get("minzoom") or 13) <= 14
+            and _is_generic_sidepath(f_out.get("properties") or {})
+        ]
+        if surviving_sp_z14:
+            get_orphan_node = _make_endpoint_snapper(snap_m=14.0)
+            o_adj = defaultdict(list)
+            o_meta = {}
+            for e_idx in surviving_sp_z14:
+                coords = emitted[e_idx][2]["geometry"]["coordinates"]
+                u = get_orphan_node(float(coords[0][0]), float(coords[0][1]))
+                v = get_orphan_node(float(coords[-1][0]), float(coords[-1][1]))
+                anchored = _is_near_anchor_pt(coords[0], snap_m=32.0) or _is_near_anchor_pt(
+                    coords[-1], snap_m=32.0
+                )
+                o_meta[e_idx] = (u, v, anchored, polyline_length_m(coords))
+                o_adj[u].append(e_idx)
+                o_adj[v].append(e_idx)
+
+            visited = set()
+            orphan_target_z = clamp_z(15)
+            for e_idx in surviving_sp_z14:
+                if e_idx in visited:
+                    continue
+                comp = []
+                stack = [e_idx]
+                visited.add(e_idx)
+                has_anchor = False
+                tot_len = 0.0
+                while stack:
+                    cur = stack.pop()
+                    comp.append(cur)
+                    u, v, anc, ln = o_meta[cur]
+                    if anc:
+                        has_anchor = True
+                    tot_len += ln
+                    for nxt in o_adj[u] + o_adj[v]:
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            stack.append(nxt)
+                if not has_anchor and tot_len <= orphan_max_len_m:
+                    for cur in comp:
+                        emitted[cur][2]["tippecanoe"]["minzoom"] = max(
+                            int(emitted[cur][2]["tippecanoe"]["minzoom"]), orphan_target_z
+                        )
+                        stats["orphan_deferred_z15"] += 1
+
+    # Pass 2b: Topological dangling corridor-stub cleanup.
     # Defer short (<= stub_max_len_m) non-featured, non-arterial-lane features at z<=13
     # ONLY when at least one endpoint is dangling (doesn't touch another surviving z<=13
     # segment within 12 m) AND every sample point lies inside the corridor envelope

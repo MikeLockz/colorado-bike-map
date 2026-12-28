@@ -75,12 +75,17 @@ def export_bike_routes_geojson(
             max_zoom=max_zoom,
             return_stats=True,
         )
-        deferred_total = sum(v for k, v in gen_stats.items() if k.startswith("deferred_") or k == "stub_deferred_z15")
+        deferred_total = sum(
+            v
+            for k, v in gen_stats.items()
+            if k.startswith("deferred_") or k in ("stub_deferred_z15", "orphan_deferred_z15")
+        )
         deduped_total = sum(v for k, v in gen_stats.items() if k.startswith("deduped_"))
         print(
             f"Multi-scale corridor generalization: {before_count} -> {len(geojson.get('features') or [])} "
-            f"features ({deduped_total} duplicate roadside sidepaths/dual lanes dropped, "
-            f"{deferred_total} parallel/stub runs deferred to higher zooms)."
+            f"features ({deferred_total} parallel/stub/orphan runs deferred to higher zooms"
+            + (f", {deduped_total} permanently deduped" if deduped_total else ", zero permanent data loss")
+            + ")."
         )
     if output_path:
         with open(output_path, "w", encoding="utf-8") as handle:
