@@ -55,6 +55,7 @@ class MapViewModel {
     var endLocation: CLLocationCoordinate2D?
     var currentLocation: CLLocationCoordinate2D?
     var waypoints: [CLLocationCoordinate2D] = []
+    private var routeRequestSeq: Int = 0
     var routeResponse: RouteResponse?
     var isLoadingRoute: Bool = false
     var routingError: String?
@@ -546,8 +547,8 @@ class MapViewModel {
         } else {
             isWeightsLocked = false
             // Geocode dynamically and trigger route calculation
-            setStartLocation(preset.startCoordinate, startName: nil)
-            setEndLocation(preset.endCoordinate, destinationName: nil)
+            setStartLocation(preset.startCoordinate, startName: nil, preserveWaypoints: true)
+            setEndLocation(preset.endCoordinate, destinationName: nil, preserveWaypoints: true)
             return
         }
 
@@ -565,7 +566,9 @@ class MapViewModel {
         selectedPlayground = playground
         selectedDestinationName = playground.name
         endLocation = playground.coordinate
+        waypoints = []
         selectedPresetName = nil // clear preset selection
+        isWeightsLocked = false
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -583,6 +586,9 @@ class MapViewModel {
 
     func dragStartLocation(to coordinate: CLLocationCoordinate2D) {
         startGeocodeTask?.cancel()
+        selectedPresetName = nil
+        waypoints = []
+        isWeightsLocked = false
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -623,6 +629,8 @@ class MapViewModel {
     func dragEndLocation(to coordinate: CLLocationCoordinate2D) {
         endGeocodeTask?.cancel()
         selectedPresetName = nil
+        waypoints = []
+        isWeightsLocked = false
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -661,9 +669,50 @@ class MapViewModel {
         }
     }
 
-    func setStartLocation(_ coordinate: CLLocationCoordinate2D, startName: String? = nil) {
+    func clearStartLocation() {
+        routeRequestSeq += 1
         startGeocodeTask?.cancel()
+        startLocation = nil
+        selectedStartName = nil
+        waypoints = []
         selectedPresetName = nil
+        isWeightsLocked = false
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+        routeResponse = nil
+        routingError = nil
+        isLoadingRoute = false
+    }
+
+    func clearEndLocation() {
+        routeRequestSeq += 1
+        endGeocodeTask?.cancel()
+        endLocation = nil
+        selectedDestinationName = nil
+        selectedPlayground = nil
+        waypoints = []
+        selectedPresetName = nil
+        isWeightsLocked = false
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+        routeResponse = nil
+        routingError = nil
+        isLoadingRoute = false
+    }
+
+    func setStartLocation(
+        _ coordinate: CLLocationCoordinate2D,
+        startName: String? = nil,
+        preserveWaypoints: Bool = false
+    ) {
+        startGeocodeTask?.cancel()
+        if !preserveWaypoints {
+            selectedPresetName = nil
+            waypoints = []
+            isWeightsLocked = false
+        }
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -709,9 +758,17 @@ class MapViewModel {
         }
     }
 
-    func setEndLocation(_ coordinate: CLLocationCoordinate2D, destinationName: String? = nil) {
+    func setEndLocation(
+        _ coordinate: CLLocationCoordinate2D,
+        destinationName: String? = nil,
+        preserveWaypoints: Bool = false
+    ) {
         endGeocodeTask?.cancel()
-        selectedPresetName = nil
+        if !preserveWaypoints {
+            selectedPresetName = nil
+            waypoints = []
+            isWeightsLocked = false
+        }
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -1751,6 +1808,8 @@ class MapViewModel {
 
     func fetchRoute() async {
         guard let start = startLocation, let end = endLocation else { return }
+        routeRequestSeq += 1
+        let requestSeq = routeRequestSeq
         
         await MainActor.run {
             self.isLoadingRoute = true
@@ -1781,6 +1840,7 @@ class MapViewModel {
                     metadata: ["preset_name": selectedPresetName ?? ""]
                 ))
                 let response = try await apiService.fetchOfficialLoopRoute(routeType: routeType)
+                guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
                 await apiService.sendRouteAnalyticsEvent(RouteAnalyticsEventRequest(
                     eventType: "route_rendered",
                     routeType: routeType,
@@ -1802,11 +1862,13 @@ class MapViewModel {
                     metadata: ["render_source": "official_geojson"]
                 ))
                 await MainActor.run {
+                    guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
                     self.routeResponse = response
                     self.isLoadingRoute = false
                 }
             } catch {
                 await MainActor.run {
+                    guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
                     self.routingError = error.localizedDescription
                     self.isLoadingRoute = false
                 }
@@ -1832,6 +1894,7 @@ class MapViewModel {
         
         do {
             let response = try await apiService.fetchRoute(request: request)
+            guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
             await apiService.sendRouteAnalyticsEvent(RouteAnalyticsEventRequest(
                 eventType: "route_rendered",
                 routeType: "dynamic",
@@ -1853,11 +1916,13 @@ class MapViewModel {
                 metadata: ["selected_preset_name": selectedPresetName ?? ""]
             ))
             await MainActor.run {
+                guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
                 self.routeResponse = response
                 self.isLoadingRoute = false
             }
         } catch {
             await MainActor.run {
+                guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
                 self.routingError = error.localizedDescription
                 self.isLoadingRoute = false
             }
@@ -2118,6 +2183,7 @@ class MapViewModel {
                     if activateSelection {
                         self.startLocation = nil
                         self.endLocation = nil
+                        self.waypoints = []
                         self.routeResponse = nil
                     }
                 }
@@ -2138,6 +2204,7 @@ class MapViewModel {
                 if activateSelection {
                     self.startLocation = nil
                     self.endLocation = nil
+                    self.waypoints = []
                     self.routeResponse = nil
                 }
             }

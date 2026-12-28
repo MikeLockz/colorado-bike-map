@@ -1290,8 +1290,32 @@ def calculate_centroid(pts):
     Cy = Cy / (6 * A) + offset_y  # Latitude (y)
     return Cy, Cx  # Returns (lat, lon)
 
+def _is_golf_path_way(tags):
+    """Return True for OSM golf course cart paths that should never be routed as bike infrastructure."""
+    golf = str(tags.get("golf", "")).strip().lower()
+    if golf in {"cartpath", "path"}:
+        return True
+    highway = str(tags.get("highway", "")).strip().lower()
+    if highway not in {"path", "footway", "track", "service"}:
+        return False
+    golf_cart = str(tags.get("golf_cart", "")).strip().lower()
+    if golf_cart in {"designated", "only", "yes"}:
+        return True
+    note = str(tags.get("note", "")).strip().lower()
+    description = str(tags.get("description", "")).strip().lower()
+    for text in (note, description):
+        if any(neg in text for neg in ("no golf", "prohibited", "not allowed", "crossing")):
+            continue
+        if "golf cart path" in text or "cartpath" in text or "cart path" in text:
+            return True
+    return False
+
+
 def get_way_class_and_multiplier(tags, weights, way_nodes=None, safe_crossing_nodes=None, node_highways=None):
     """Categorize the way and return its infrastructure type and weighting multiplier."""
+    if _is_golf_path_way(tags):
+        return "blocked", 999999.0
+
     highway = tags.get("highway", "")
     cycleway = tags.get("cycleway", "")
     cycleway_left = tags.get("cycleway:left", "")
@@ -5358,25 +5382,26 @@ ROUTE_PRESETS = [
     },
     {
         "name": "Broomfield Commons Tour",
-        "desc": "2.5 mi route around Broomfield Commons Park",
-        "start": [39.932, -105.059],
-        "end": [39.927, -105.080],
+        "desc": "2.8 mi paved trail loop around Broomfield County Commons Park",
+        "start": [39.93577, -105.05090],
+        "end": [39.93577, -105.05090],
         "waypoints": [
-            [39.930, -105.068],
-            [39.925, -105.075]
+            [39.93486, -105.03598],
+            [39.92907, -105.04047],
+            [39.93046, -105.05112]
         ],
         "route_type": "broomfield_loop",
         "region": "broomfield"
     },
     {
         "name": "Broomfield Big Dry Creek Greenway",
-        "desc": "13 mi low-stress trail loop via Interlocken, Commons & Sheridan Underpass",
+        "desc": "11.2 mi low-stress trail loop via Interlocken, Commons & Sheridan Underpass",
         "start": [39.927, -105.080],
         "end": [39.927, -105.080],
         "waypoints": [
             [39.9255, -105.0595],
             [39.9145, -105.0525],
-            [39.9110, -105.0890],
+            [39.91025, -105.08812],
             [39.9300, -105.1060]
         ],
         "route_type": "broomfield_loop",
@@ -5384,23 +5409,20 @@ ROUTE_PRESETS = [
     },
     {
         "name": "US-36 Bikeway: Boulder to Broomfield",
-        "desc": "16.5 mi paved corridor via Superior & Interlocken",
+        "desc": "13.5 mi paved corridor via Superior & Interlocken",
         "start": [40.0085, -105.2435],
         "end": [39.927, -105.080],
-        "waypoints": [
-            [39.963, -105.166],
-            [39.946, -105.125]
-        ],
+        "waypoints": [],
         "route_type": "us36_corridor",
         "region": UNIFIED_GRAPH_ID
     },
     {
         "name": "Boulder to Louisville & Lafayette",
-        "desc": "13 mi scenic corridor via Davidson Mesa & Coal Creek Trail",
+        "desc": "12 mi scenic corridor via Davidson Mesa & Coal Creek Trail",
         "start": [39.9985, -105.2470],
         "end": [39.9945, -105.0895],
         "waypoints": [
-            [39.9745, -105.1675],
+            [39.97809, -105.16642],
             [39.9780, -105.1325]
         ],
         "route_type": "corridor_loop",

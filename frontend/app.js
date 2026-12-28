@@ -1394,7 +1394,11 @@ function setupMarkerEvents(target, marker) {
     });
     
     marker.on("dragend", () => {
+        document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+        clearWaypoints();
+        lockWeights(false);
         activeSavedRouteId = null;
+        activeOfficialRouteType = null;
         clearSharedRouteViewState();
         if (target === "end") {
             setCurrentRouteTitle();
@@ -1431,6 +1435,10 @@ function setRoutePoint(target, latlngLike, options = {}) {
     }
     activePlanMapSource = "planner";
     document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+    if (!options.preserveWaypoints) {
+        clearWaypoints();
+    }
+    lockWeights(false);
 
     const latlng = toLatLng(latlngLike);
     const isStart = target === "start";
@@ -1657,18 +1665,22 @@ function initEventListeners() {
     const clearStartBtn = document.getElementById("btn-clear-start");
     if (clearStartBtn) {
         clearStartBtn.addEventListener("click", () => {
+            clearTimeout(debounceTimeout);
+            ++calculateRouteRequestSeq;
             if (startMarker) { removeMapMarker(startMarker); startMarker = null; }
             if (startInput) startInput.value = "";
             updateClearButton("start", false);
             hideAutocompleteSuggestions("start");
+            document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+            clearWaypoints();
+            lockWeights(false);
             activeSavedRouteId = null;
+            activeOfficialRouteType = null;
             clearSharedRouteViewState();
             lastRouteLengthMeters = null;
             lastRouteElevationGainMeters = null;
-            if (!endMarker) {
-                clearPolylines();
-                document.getElementById("route-info").classList.add("hidden");
-            }
+            clearPolylines();
+            document.getElementById("route-info").classList.add("hidden");
             updateSaveRouteButtonState();
         });
     }
@@ -1676,11 +1688,17 @@ function initEventListeners() {
     const clearEndBtn = document.getElementById("btn-clear-end");
     if (clearEndBtn) {
         clearEndBtn.addEventListener("click", () => {
+            clearTimeout(debounceTimeout);
+            ++calculateRouteRequestSeq;
             if (endMarker) { removeMapMarker(endMarker); endMarker = null; }
             if (endInput) endInput.value = "";
             updateClearButton("end", false);
             hideAutocompleteSuggestions("end");
+            document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+            clearWaypoints();
+            lockWeights(false);
             activeSavedRouteId = null;
+            activeOfficialRouteType = null;
             clearSharedRouteViewState();
             lastRouteLengthMeters = null;
             lastRouteElevationGainMeters = null;
@@ -3341,7 +3359,7 @@ async function calculateRoute() {
         });
 
         const data = await response.json();
-        if (requestSeq !== calculateRouteRequestSeq) return;
+        if (requestSeq !== calculateRouteRequestSeq || !startMarker || !endMarker) return;
 
         if (data.error) {
             const message = typeof data.error === "string" ? data.error : data.error.message;
@@ -4716,6 +4734,12 @@ function onDemandLocate(isRetry = false) {
                     if (startMarker) {
                         removeMapMarker(startMarker);
                     }
+                    document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+                    clearWaypoints();
+                    lockWeights(false);
+                    activeSavedRouteId = null;
+                    activeOfficialRouteType = null;
+                    clearSharedRouteViewState();
                     
                     startMarker = createPinMarker([lat, lon], {
                         draggable: true,
