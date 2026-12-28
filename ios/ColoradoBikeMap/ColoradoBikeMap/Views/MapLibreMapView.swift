@@ -228,10 +228,12 @@ struct MapLibreMapView: UIViewRepresentable {
         "bike-routes-lanes-casing",
         "bike-routes-lanes",
         "bike-routes-lanes-opposite",
+        "bike-routes-lanes-icons",
         "bike-routes-protected-barrier",
         "bike-routes-protected-barrier-opposite",
         "bike-routes-protected",
         "bike-routes-protected-opposite",
+        "bike-routes-protected-icons",
         "bike-routes-connectors",
         "bike-routes-soft-trails",
         "bike-routes-sidepaths",
@@ -400,7 +402,16 @@ struct MapLibreMapView: UIViewRepresentable {
                 let facility = onroadSubtype == "sharrow"
                     ? "Shared Lane (Sharrow)"
                     : (attrs["FACILITYTYPE"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let category = (attrs["route_category"] as? String) ?? "other"
+                let rawCategory = (attrs["route_category"] as? String) ?? "other"
+                let pathSubtype = (attrs["path_subtype"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let category: String
+                if rawCategory == "paths", pathSubtype == "sidepath" {
+                    category = "sidepath"
+                } else if rawCategory == "paths", pathSubtype == "soft" {
+                    category = "soft"
+                } else {
+                    category = rawCategory
+                }
                 let inspected = InspectedBikeRoute(
                     name: (name?.isEmpty == false ? name! : "Official Bike Route"),
                     facilityType: (facility?.isEmpty == false ? facility! : "Bike Route"),

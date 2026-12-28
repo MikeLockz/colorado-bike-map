@@ -19,14 +19,14 @@ INFRA_COLORS = {
 }
 
 OFFICIAL_LAYER_COLORS = {
-    "paths": "#38bdf8",
-    "sidepath": "#22d3ee",
+    "paths": "#2dd4bf",
+    "sidepath": "#7fa9a0",
     "soft": "#e2b07e",
-    "connectors": "#38bdf8",
-    "protected": "#6366f1",
-    "lanes": "#60a5fa",
+    "connectors": "#94a3b8",
+    "protected": "#818cf8",
+    "lanes": "#38bdf8",
     "designated": "#c084fc",
-    "featured": "#f59e0b",
+    "featured": "#22d3ee",
     "other": "#94a3b8",
 }
 

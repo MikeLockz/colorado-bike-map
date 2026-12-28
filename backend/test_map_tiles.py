@@ -283,8 +283,10 @@ class MapTilesEndpointTests(unittest.TestCase):
             "bike-routes-protected-opposite": 14,
             "bike-routes-protected-barrier": 15,
             "bike-routes-protected-barrier-opposite": 15,
+            "bike-routes-protected-icons": 16,
             "bike-routes-lanes": 10,
             "bike-routes-lanes-opposite": 14,
+            "bike-routes-lanes-icons": 16,
             "bike-routes-sidepaths": 10,
             "bike-routes-designated": 12,
             "bike-routes-sharrows-band": 12,
@@ -296,13 +298,13 @@ class MapTilesEndpointTests(unittest.TestCase):
         }
         expected_fixed_colors_by_theme = {
             "dark": {
-                "bike-routes-protected": "#38bdf8",
-                "bike-routes-protected-opposite": "#38bdf8",
+                "bike-routes-protected": "#818cf8",
+                "bike-routes-protected-opposite": "#818cf8",
                 "bike-routes-connectors": "#94a3b8",
             },
             "daylight": {
-                "bike-routes-protected": "#0284c7",
-                "bike-routes-protected-opposite": "#0284c7",
+                "bike-routes-protected": "#4f46e5",
+                "bike-routes-protected-opposite": "#4f46e5",
                 "bike-routes-connectors": "#475569",
             },
         }
@@ -381,11 +383,16 @@ class MapTilesEndpointTests(unittest.TestCase):
                 if l.get("source-layer") == "place"
                 and l.get("type") == "symbol"
             ]
+            inline_icon_ids = {
+                "bike-routes-sharrows",
+                "bike-routes-lanes-icons",
+                "bike-routes-protected-icons",
+            }
             bike_line_indices = [
-                i for i in bike_indices if layers[i].get("type") == "line" or layers[i].get("id") == "bike-routes-sharrows"
+                i for i in bike_indices if layers[i].get("type") == "line" or layers[i].get("id") in inline_icon_ids
             ]
             bike_label_indices = [
-                i for i in bike_indices if layers[i].get("type") == "symbol" and layers[i].get("id") != "bike-routes-sharrows"
+                i for i in bike_indices if layers[i].get("type") == "symbol" and layers[i].get("id") not in inline_icon_ids
             ]
 
             self.assertGreater(min(bike_line_indices), road_idx)
@@ -416,7 +423,7 @@ class MapTilesEndpointTests(unittest.TestCase):
             self.assertGreater(layer_ids.index("road-pavement-curb"), layer_ids.index("highway_major_inner"))
             self.assertLess(layer_ids.index("road-pavement-median"), min(bike_line_indices))
 
-            # Verify edge-offset expressions for dedicated/protected lanes and chevron sharrows
+            # Verify edge-offset expressions for dedicated/protected lanes and inline iconography
             lanes_layer = layers[layer_ids.index("bike-routes-lanes")]
             self.assertEqual(lanes_layer["paint"]["line-offset"][0], "interpolate")
             prot_layer = layers[layer_ids.index("bike-routes-protected")]
@@ -424,6 +431,28 @@ class MapTilesEndpointTests(unittest.TestCase):
             sharrow_layer = layers[layer_ids.index("bike-routes-sharrows")]
             self.assertEqual(sharrow_layer["layout"]["text-field"], "»")
             self.assertEqual(sharrow_layer["layout"]["symbol-placement"], "line")
+            lanes_icon_layer = layers[layer_ids.index("bike-routes-lanes-icons")]
+            self.assertEqual(lanes_icon_layer["layout"]["text-field"], "→")
+            self.assertEqual(lanes_icon_layer["layout"]["symbol-placement"], "line")
+            self.assertIn(["==", ["get", "curb_snapped"], True], lanes_icon_layer["filter"])
+            prot_icon_layer = layers[layer_ids.index("bike-routes-protected-icons")]
+            self.assertEqual(prot_icon_layer["layout"]["text-field"], "→")
+            self.assertEqual(prot_icon_layer["layout"]["symbol-placement"], "line")
+            self.assertIn(["==", ["get", "curb_snapped"], True], prot_icon_layer["filter"])
+
+            # Verify distinct visual differentiation across parallel bike facility types:
+            # multi-use paths, roadside sidepaths (dashed + distinct color), protected lanes, and painted lanes
+            paths_layer = layers[layer_ids.index("bike-routes-paths")]
+            sidepaths_layer = layers[layer_ids.index("bike-routes-sidepaths")]
+            self.assertNotEqual(paths_layer["paint"]["line-color"], lanes_layer["paint"]["line-color"])
+            self.assertNotEqual(sidepaths_layer["paint"]["line-color"], lanes_layer["paint"]["line-color"])
+            self.assertNotEqual(sidepaths_layer["paint"]["line-color"], paths_layer["paint"]["line-color"])
+            self.assertIn("line-dasharray", sidepaths_layer["paint"])
+            self.assertNotIn("line-dasharray", paths_layer["paint"])
+            self.assertNotIn("line-dasharray", lanes_layer["paint"])
+            # Prevent duplicate road-name labels on z15+ curb-snapped bike lanes
+            bike_lbl = layers[layer_ids.index("bike-routes-labels")]
+            self.assertIn(["!=", ["get", "curb_snapped"], True], bike_lbl["filter"])
 
             # Verify basemap path labels are suppressed and road/trail labels share unified halos
             if theme == "dark":
