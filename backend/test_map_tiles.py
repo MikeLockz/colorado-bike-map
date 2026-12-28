@@ -1374,6 +1374,63 @@ class MultiscaleCorridorGeneralizationTests(unittest.TestCase):
         self.assertEqual(len(whisker_out), 1)
         self.assertEqual(whisker_out[0]["tippecanoe"]["minzoom"], 15)
 
+    def test_optimizer_resolves_cross_street_side_flip_via_atomic_swap(self):
+        from minzoom_optimizer import optimize_minzoom_assignments
+
+        # North block 1 (visible z12) + South block 2 (visible z12, 18 m south -> side flip!)
+        # + North block 2 (deferred z15, orig_base_z=12, parallel to South block 2 and touching North block 1).
+        # A perpendicular crosswalk connects both sides at z15 so z15 is one connected component.
+        n1 = self._feat([[-105.0840, 39.95016], [-105.0800, 39.95016]], cat="lanes", sub="", tier=2, name="Corridor N1", base_z=12)
+        n2 = self._feat([[-105.0800, 39.95016], [-105.0760, 39.95016]], cat="lanes", sub="", tier=2, name="Corridor N2", base_z=15)
+        s2 = self._feat([[-105.0800, 39.95000], [-105.0760, 39.95000]], cat="lanes", sub="", tier=2, name="Corridor S2", base_z=12)
+        xw = self._feat([[-105.0800, 39.95016], [-105.0800, 39.95000]], cat="paths", sub="paved", tier=4, name="Crosswalk", base_z=15)
+        emitted = [(i, 0, feat) for i, feat in enumerate([n1, n2, s2, xw])]
+        orig_base = [12, 12, 12, 15]
+
+        stats = optimize_minzoom_assignments(emitted, orig_base, floor_z=8, ceil_z=15)
+        self.assertGreaterEqual(stats.get("opt_side_flip_swap_z12", 0), 1)
+        self.assertLessEqual(n1["tippecanoe"]["minzoom"], 12)
+        self.assertLessEqual(n2["tippecanoe"]["minzoom"], 12)
+        self.assertEqual(s2["tippecanoe"]["minzoom"], 15)
+
+    def test_optimizer_featured_bridge_jointly_defers_nonfeatured_parallel_blocker(self):
+        from minzoom_optimizer import optimize_minzoom_assignments
+
+        # Featured trail split by a 95 m deferred middle segment because a non-featured T3 path
+        # runs 20 m parallel alongside the gap. Move Family A must jointly promote the featured
+        # bridge and defer the non-featured parallel blocker to z14.
+        f_west = self._feat([[-105.0850, 39.95000], [-105.0810, 39.95000]], cat="paths", sub="paved", tier=1, name="US 36 Bikeway", featured="us36_bikeway", base_z=8)
+        f_mid = self._feat([[-105.0810, 39.95000], [-105.0799, 39.95000]], cat="paths", sub="paved", tier=1, name="US 36 Bikeway", featured="us36_bikeway", base_z=14)
+        f_east = self._feat([[-105.0799, 39.95000], [-105.0750, 39.95000]], cat="paths", sub="paved", tier=1, name="US 36 Bikeway", featured="us36_bikeway", base_z=8)
+        blocker = self._feat([[-105.0810, 39.95018], [-105.0799, 39.95018]], cat="paths", sub="sidepath", tier=3, name="Sidepath", base_z=12)
+        emitted = [(i, 0, feat) for i, feat in enumerate([f_west, f_mid, f_east, blocker])]
+        orig_base = [8, 8, 8, 12]
+
+        stats = optimize_minzoom_assignments(emitted, orig_base, floor_z=8, ceil_z=15)
+        self.assertGreaterEqual(stats.get("opt_featured_bridge_z12", 0), 1)
+        self.assertLessEqual(f_mid["tippecanoe"]["minzoom"], 12)
+        self.assertGreaterEqual(blocker["tippecanoe"]["minzoom"], 14)
+
+    def test_optimizer_rejects_barber_pole_bridge_and_is_idempotent(self):
+        from minzoom_optimizer import optimize_minzoom_assignments
+
+        # Two visible bike lanes separated by a 60 m deferred soft path (lanes -> paths:soft -> lanes).
+        # The optimizer must NOT inject a barber-pole flicker, and re-running on converged output makes 0 moves.
+        l1 = self._feat([[-105.0850, 39.95000], [-105.0810, 39.95000]], cat="lanes", sub="", tier=2, name="Main St", base_z=12)
+        soft_mid = self._feat([[-105.0810, 39.95000], [-105.0803, 39.95000]], cat="paths", sub="soft", tier=3, name="Dirt Cut", base_z=15)
+        l2 = self._feat([[-105.0803, 39.95000], [-105.0760, 39.95000]], cat="lanes", sub="", tier=2, name="Main St", base_z=12)
+        emitted = [(i, 0, feat) for i, feat in enumerate([l1, soft_mid, l2])]
+        orig_base = [12, 12, 12]
+
+        optimize_minzoom_assignments(emitted, orig_base, floor_z=8, ceil_z=15)
+        self.assertEqual(soft_mid["tippecanoe"]["minzoom"], 15)
+
+        # Second invocation on already-converged state must stop in 1 round with 0 moves
+        stats2 = optimize_minzoom_assignments(emitted, orig_base, floor_z=8, ceil_z=15)
+        self.assertEqual(stats2.get("opt_rounds"), 1)
+        move_keys = [k for k in stats2 if k.startswith("opt_") and k != "opt_rounds"]
+        self.assertEqual(move_keys, [])
+
 
 class ForbiddenHighwayFilterTests(unittest.TestCase):
     def _write_json(self, directory, filename, payload):

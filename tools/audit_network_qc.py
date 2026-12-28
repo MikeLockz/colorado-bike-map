@@ -3149,6 +3149,111 @@ def cluster_hotspots(
     return ranked
 
 
+def compute_visibility_coverage(records: list[dict], zooms: list[int]) -> dict:
+    """Compute visible corridor length (km) per zoom to prevent over-hiding regressions."""
+    visible_km: dict[str, float] = {}
+    featured_km: dict[str, float] = {}
+    tier12_km: dict[str, float] = {}
+    for z in sorted(zooms):
+        vis_m = 0.0
+        feat_m = 0.0
+        t12_m = 0.0
+        for rec in records:
+            if rec["is_connector"] or rec["minzoom"] > z:
+                continue
+            ln = rec["length_m"]
+            vis_m += ln
+            if rec["featured_route"]:
+                feat_m += ln
+            if rec["bike_tier"] <= 2:
+                t12_m += ln
+        visible_km[str(z)] = round(vis_m / 1000.0, 3)
+        featured_km[str(z)] = round(feat_m / 1000.0, 3)
+        tier12_km[str(z)] = round(t12_m / 1000.0, 3)
+    return {
+        "visible_km_by_zoom": visible_km,
+        "featured_km_by_zoom": featured_km,
+        "tier12_km_by_zoom": tier12_km,
+    }
+
+
+def diff_findings(
+    current_findings: list[dict],
+    previous_findings: list[dict],
+    match_radius_m: float = 35.0,
+) -> dict:
+    """Match findings 1-to-1 spatially by (detector, subtype, root_cause, zoom) to expose churn."""
+    prev_buckets: dict[tuple, list[tuple[int, dict]]] = defaultdict(list)
+    for idx, f in enumerate(previous_findings):
+        key = (f.get("detector"), f.get("subtype"), f.get("root_cause"), f.get("zoom"))
+        prev_buckets[key].append((idx, f))
+
+    prev_grids: dict[tuple, SpatialPointGrid] = {}
+    for key, items in prev_buckets.items():
+        grid = SpatialPointGrid(cell_deg=0.0005)
+        for idx, f in items:
+            grid.add(float(f.get("lon", 0.0)), float(f.get("lat", 0.0)), idx)
+        prev_grids[key] = grid
+
+    matched_prev: set[int] = set()
+    persisted_count = 0
+    introduced: list[dict] = []
+
+    for f in current_findings:
+        key = (f.get("detector"), f.get("subtype"), f.get("root_cause"), f.get("zoom"))
+        grid = prev_grids.get(key)
+        best_idx = None
+        if grid is not None:
+            hits = grid.query_radius(float(f.get("lon", 0.0)), float(f.get("lat", 0.0)), match_radius_m)
+            hits.sort(key=lambda h: h[0])
+            for _d, _lon, _lat, pidx in hits:
+                if pidx not in matched_prev:
+                    best_idx = pidx
+                    break
+        if best_idx is not None:
+            matched_prev.add(best_idx)
+            persisted_count += 1
+        else:
+            introduced.append(f)
+
+    resolved = [f for idx, f in enumerate(previous_findings) if idx not in matched_prev]
+
+    def _summarize(items: list[dict]) -> dict:
+        by_rc = Counter(f.get("root_cause") for f in items)
+        by_det = Counter(f.get("detector") for f in items)
+        by_zoom = Counter(str(f.get("zoom")) for f in items if f.get("zoom") is not None)
+        return {
+            "total": len(items),
+            "by_root_cause": dict(by_rc),
+            "by_detector": dict(by_det),
+            "by_zoom": dict(by_zoom),
+        }
+
+    intro_gen = [f for f in introduced if f.get("root_cause") == ROOT_CAUSE_GEN]
+    intro_gen.sort(key=lambda f: (-float(f.get("severity_score", 0.0)), str(f.get("detector")), int(f.get("zoom") or 0)))
+
+    return {
+        "match_radius_m": match_radius_m,
+        "persisted_count": persisted_count,
+        "resolved_summary": _summarize(resolved),
+        "introduced_summary": _summarize(introduced),
+        "top_introduced_generalization_bugs": [
+            {
+                "detector": f.get("detector"),
+                "subtype": f.get("subtype"),
+                "zoom": f.get("zoom"),
+                "severity": f.get("severity"),
+                "severity_score": f.get("severity_score"),
+                "lat": f.get("lat"),
+                "lon": f.get("lon"),
+                "corridor_name": f.get("corridor_name"),
+                "message": f.get("message"),
+            }
+            for f in intro_gen[:25]
+        ],
+    }
+
+
 def build_scorecard(
     findings: list[dict],
     zooms: list[int],
@@ -3156,6 +3261,7 @@ def build_scorecard(
     pmtiles_summary: dict,
     routing_summary: dict | None = None,
     feature_count: int = 0,
+    visibility_coverage: dict | None = None,
 ) -> dict:
     """Aggregate findings into a compact deterministic scorecard for ratchet & reporting."""
     totals = Counter(f["root_cause"] for f in findings)
@@ -3209,10 +3315,17 @@ def build_scorecard(
         "by_subregion": by_subregion,
         "pmtiles_summary": pmtiles_summary,
         "routing_summary": routing_summary,
+        "visibility_coverage": visibility_coverage,
     }
 
 
-def compare_against_baseline(current_report: dict, baseline_report: dict, tolerance: int = 0) -> dict:
+def compare_against_baseline(
+    current_report: dict,
+    baseline_report: dict,
+    tolerance: int = 0,
+    max_coverage_drop_pct: float = 2.0,
+    max_featured_drop_pct: float = 0.5,
+) -> dict:
     """Compare current scorecard counts against a saved baseline scorecard for ratchet gating."""
     cur_sc = current_report.get("scorecard") or {}
     base_sc = baseline_report.get("scorecard") or {}
@@ -3284,6 +3397,43 @@ def compare_against_baseline(current_report: dict, baseline_report: dict, tolera
                 int(b_counts.get(ROOT_CAUSE_GEN, 0)),
             )
 
+    # Guard against over-hiding ("cheating" gap metrics by dropping map visibility at overview zooms)
+    coverage_deltas: dict[str, dict] = {}
+    cur_cov = cur_sc.get("visibility_coverage") or {}
+    base_cov = base_sc.get("visibility_coverage") or {}
+    if cur_cov and base_cov:
+        for field, label, max_drop in (
+            ("visible_km_by_zoom", "visible_km", max_coverage_drop_pct),
+            ("featured_km_by_zoom", "featured_km", max_featured_drop_pct),
+            ("tier12_km_by_zoom", "tier12_km", max_coverage_drop_pct),
+        ):
+            cur_map = cur_cov.get(field) or {}
+            base_map = base_cov.get(field) or {}
+            for z_str, base_km in base_map.items():
+                if z_str not in cur_map or int(z_str) >= 15:
+                    continue
+                cur_km = float(cur_map[z_str])
+                base_km_f = float(base_km)
+                if base_km_f <= 0.0:
+                    continue
+                drop_pct = (base_km_f - cur_km) / base_km_f * 100.0
+                key = f"coverage.z{z_str}.{label}"
+                coverage_deltas[key] = {
+                    "baseline_km": round(base_km_f, 3),
+                    "current_km": round(cur_km, 3),
+                    "delta_km": round(cur_km - base_km_f, 3),
+                    "drop_pct": round(drop_pct, 2),
+                }
+                if drop_pct > max_drop:
+                    regressions.append({
+                        "metric": key,
+                        "baseline": round(base_km_f, 3),
+                        "current": round(cur_km, 3),
+                        "delta": round(cur_km - base_km_f, 3),
+                        "drop_pct": round(drop_pct, 2),
+                        "max_drop_pct": max_drop,
+                    })
+
     return {
         "passed": len(regressions) == 0,
         "tolerance": tolerance,
@@ -3291,6 +3441,7 @@ def compare_against_baseline(current_report: dict, baseline_report: dict, tolera
         "improvements": improvements,
         "unchanged_count": unchanged,
         "warnings": warnings,
+        "coverage_deltas": coverage_deltas,
     }
 
 
@@ -3309,6 +3460,10 @@ def run_network_qc_audit(
     cluster_radius_m: float = 250.0,
     baseline_report: dict | None = None,
     tolerance: int = 0,
+    max_coverage_drop_pct: float = 2.0,
+    max_featured_drop_pct: float = 0.5,
+    diff_previous_report: dict | None = None,
+    diff_match_radius_m: float = 35.0,
 ) -> dict:
     """Execute the full Phase A (+ optional Phase B) audit and return the structured report."""
     t0 = time.time()
@@ -3377,6 +3532,7 @@ def run_network_qc_audit(
         f["id"] = f"f{idx:05d}"
 
     hotspots = cluster_hotspots(findings, radius_m=cluster_radius_m, top_n=top_hotspots)
+    visibility_coverage = compute_visibility_coverage(records, zoom_list)
     scorecard = build_scorecard(
         findings,
         zoom_list,
@@ -3384,6 +3540,7 @@ def run_network_qc_audit(
         pmtiles_summary=pmtiles_summary,
         routing_summary=routing_summary,
         feature_count=len(records),
+        visibility_coverage=visibility_coverage,
     )
 
     report = {
@@ -3395,7 +3552,16 @@ def run_network_qc_audit(
         "findings": findings,
     }
     if baseline_report is not None:
-        report["baseline_comparison"] = compare_against_baseline(report, baseline_report, tolerance=tolerance)
+        report["baseline_comparison"] = compare_against_baseline(
+            report,
+            baseline_report,
+            tolerance=tolerance,
+            max_coverage_drop_pct=max_coverage_drop_pct,
+            max_featured_drop_pct=max_featured_drop_pct,
+        )
+    if diff_previous_report is not None:
+        prev_findings = diff_previous_report.get("findings") or []
+        report["findings_diff"] = diff_findings(findings, prev_findings, match_radius_m=diff_match_radius_m)
     return report
 
 
@@ -4383,7 +4549,37 @@ def print_console_summary(report: dict) -> None:
             f"unchanged={cmp_res['unchanged_count']}"
         )
         for reg in cmp_res["regressions"][:15]:
-            print(f"  REGRESSION {reg['metric']}: {reg['baseline']} -> {reg['current']} (+{reg['delta']})")
+            if "drop_pct" in reg:
+                print(
+                    f"  REGRESSION {reg['metric']}: {reg['baseline']} km -> {reg['current']} km "
+                    f"(-{reg['drop_pct']}% > {reg['max_drop_pct']}% limit)"
+                )
+            else:
+                print(f"  REGRESSION {reg['metric']}: {reg['baseline']} -> {reg['current']} (+{reg['delta']})")
+        cov_d = cmp_res.get("coverage_deltas") or {}
+        if cov_d:
+            print("  Coverage deltas:")
+            for k, v in sorted(cov_d.items()):
+                sign = "+" if v["delta_km"] >= 0 else ""
+                print(f"    {k:28s}: {v['baseline_km']:7.2f} -> {v['current_km']:7.2f} km ({sign}{v['delta_km']:.2f} km)")
+
+    fdiff = report.get("findings_diff")
+    if fdiff is not None:
+        res_s = fdiff["resolved_summary"]
+        int_s = fdiff["introduced_summary"]
+        res_gen = (res_s.get("by_root_cause") or {}).get(ROOT_CAUSE_GEN, 0)
+        int_gen = (int_s.get("by_root_cause") or {}).get(ROOT_CAUSE_GEN, 0)
+        print(
+            f"\nSpatial Churn Diff (r={fdiff['match_radius_m']} m): "
+            f"persisted={fdiff['persisted_count']:,}  "
+            f"resolved={res_s['total']:,} (gen={res_gen:,})  "
+            f"introduced={int_s['total']:,} (gen={int_gen:,})"
+        )
+        for item in (fdiff.get("top_introduced_generalization_bugs") or [])[:10]:
+            print(
+                f"  NEW [z{item['zoom']} {item['detector']}/{item['subtype']}] "
+                f"{item['corridor_name']} @ ({item['lat']:.5f}, {item['lon']:.5f}): {item['message']}"
+            )
 
 
 def parse_args(argv=None):
@@ -4404,6 +4600,10 @@ def parse_args(argv=None):
     parser.add_argument("--baseline", default=None, help="Baseline JSON report path for regression comparison")
     parser.add_argument("--fail-on-regression", action="store_true", help="Exit non-zero if any tracked count regresses above baseline")
     parser.add_argument("--tolerance", type=int, default=0, help="Allowed positive delta over baseline before failing (default: 0)")
+    parser.add_argument("--max-coverage-drop-pct", type=float, default=2.0, help="Max allowed %% drop in overview visible km vs baseline (default: 2.0)")
+    parser.add_argument("--max-featured-drop-pct", type=float, default=0.5, help="Max allowed %% drop in featured-route km vs baseline (default: 0.5)")
+    parser.add_argument("--diff-findings", default=None, help="Previous full JSON report path for spatial resolved/introduced churn diff")
+    parser.add_argument("--diff-radius-m", type=float, default=35.0, help="Spatial matching radius in meters for --diff-findings (default: 35)")
     return parser.parse_args(argv)
 
 
@@ -4422,6 +4622,11 @@ def main(argv=None) -> int:
         with open(args.baseline, "r", encoding="utf-8") as handle:
             baseline_report = json.load(handle)
 
+    diff_previous_report = None
+    if args.diff_findings:
+        with open(args.diff_findings, "r", encoding="utf-8") as handle:
+            diff_previous_report = json.load(handle)
+
     report = run_network_qc_audit(
         geojson,
         zooms=zooms,
@@ -4431,6 +4636,10 @@ def main(argv=None) -> int:
         cluster_radius_m=args.cluster_radius_m,
         baseline_report=baseline_report,
         tolerance=args.tolerance,
+        max_coverage_drop_pct=args.max_coverage_drop_pct,
+        max_featured_drop_pct=args.max_featured_drop_pct,
+        diff_previous_report=diff_previous_report,
+        diff_match_radius_m=args.diff_radius_m,
     )
 
     print_console_summary(report)
@@ -4438,11 +4647,16 @@ def main(argv=None) -> int:
     if args.json_path:
         os.makedirs(os.path.dirname(os.path.abspath(args.json_path)), exist_ok=True)
         if args.scorecard_only:
+            sc_clean = dict(report.get("scorecard") or {})
+            pm_clean = dict(sc_clean.get("pmtiles_summary") or {})
+            if pm_clean.get("path"):
+                pm_clean["path"] = os.path.basename(str(pm_clean["path"]))
+            sc_clean["pmtiles_summary"] = pm_clean
             out_payload = {
                 "generated_at": report.get("generated_at"),
                 "elapsed_seconds": report.get("elapsed_seconds"),
                 "findings_count": report.get("findings_count"),
-                "scorecard": report.get("scorecard"),
+                "scorecard": sc_clean,
             }
             if "baseline_comparison" in report:
                 out_payload["baseline_comparison"] = report["baseline_comparison"]
