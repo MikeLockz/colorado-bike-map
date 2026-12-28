@@ -946,6 +946,85 @@ class OsmConflationTests(unittest.TestCase):
         self.assertTrue(wb_f["properties"]["is_oneway"])
         self.assertLess(wb_f["geometry"]["coordinates"][-1][0], wb_f["geometry"]["coordinates"][0][0])
 
+    def test_north_sidepath_never_matches_south_sidewalk_across_road_or_drops_anchored_stub(self):
+        # Reproduces W 136th Ave / Kohl St:
+        # - Road centerline at y = 0 m
+        # - OSM south sidewalk at y = -10 m (continuous 0..240 m)
+        # - OSM north path ONLY from x = 120..145 m (25 m < 32 m whisker threshold) + crossing 145..160 m
+        # - GIS north sidepath runs continuously 0..240 m at y = +9 m (19 m from south sidewalk, across road!)
+        osm = _make_osm(
+            {
+                1: (0, 0), 2: (240, 0),          # road centerline
+                3: (0, -10), 4: (240, -10),      # south sidewalk (across road)
+                5: (120, 9), 6: (145, 9),        # short 25 m north path
+                7: (160, 9),                     # north crossing continuation
+            },
+            [
+                (10, [1, 2], {"highway": "tertiary", "cycleway:both": "lane"}),
+                (11, [3, 4], {"highway": "footway", "footway": "sidewalk"}),
+                (12, [5, 6], {"highway": "path", "surface": "concrete"}),
+                (13, [6, 7], {"highway": "footway", "footway": "crossing"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 0), (240, 0)], route_category="lanes", name="136th Ave"),
+                _make_feature([(0, -10), (240, -10)], route_category="paths", path_subtype="sidepath", name="South Sidepath"),
+                _make_feature([(0, 9), (145, 9)], route_category="paths", path_subtype="sidepath", name="North West"),
+                _make_feature([(145, 9), (160, 9)], route_category="paths", path_subtype="sidepath", name="North Cross"),
+                _make_feature([(160, 9), (240, 9)], route_category="paths", path_subtype="sidepath", name="North East"),
+            ],
+        }
+        out, _ = osm_conflation.run(fc, {"osm_data": osm})
+        paths = [f for f in out["features"] if f["properties"]["route_category"] == "paths"]
+        north_paths = [
+            f for f in paths
+            if all((pt[1] - LAT0) * M_PER_DEG_LAT > 4.0 for pt in f["geometry"]["coordinates"])
+        ]
+        # No diagonal cross-road segment should ever span from y < 0 to y > 0
+        for f in paths:
+            ys = [(pt[1] - LAT0) * M_PER_DEG_LAT for pt in f["geometry"]["coordinates"]]
+            self.assertFalse(min(ys) < -2.0 and max(ys) > 2.0, f"Fabricated cross-road path: {ys}")
+        # North sidepath stays intact along the full 240 m corridor including the 25 m anchored OSM stub!
+        north_len = sum(polyline_length_m(f["geometry"]["coordinates"]) for f in north_paths)
+        self.assertAlmostEqual(north_len, 240.0, delta=3.0)
+
+    def test_sidepath_crosswalk_never_snaps_onto_residential_footway_13m_away(self):
+        # Reproduces Sandra Lane south sidewalk:
+        # - OSM sidewalks end at x=80 and x=100 (20 m unmapped crosswalk gap at y=0)
+        # - Unrelated residential footway runs 13 m south (y=-13) across x=60..120
+        # - GIS crosswalk (x=80..100, y=0) must stay at y=0 and bridge the two sidewalks,
+        #   never snapping 13 m south onto the residential footway!
+        osm = _make_osm(
+            {
+                1: (0, 0), 2: (80, 0),
+                3: (100, 0), 4: (180, 0),
+                5: (60, -13), 6: (90, -13), 7: (120, -13),
+            },
+            [
+                (10, [1, 2], {"highway": "footway", "footway": "sidewalk"}),
+                (11, [3, 4], {"highway": "footway", "footway": "sidewalk"}),
+                (12, [5, 6, 7], {"highway": "footway", "surface": "paved"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 0), (80, 0)], route_category="paths", path_subtype="sidepath", name="West SW"),
+                _make_feature([(80, 0), (100, 0)], route_category="paths", path_subtype="sidepath", name="Crosswalk"),
+                _make_feature([(100, 0), (180, 0)], route_category="paths", path_subtype="sidepath", name="East SW"),
+            ],
+        }
+        out, _ = osm_conflation.run(fc, {"osm_data": osm})
+        paths = [f for f in out["features"] if f["properties"]["route_category"] == "paths"]
+        # Every output vertex stays at y ≈ 0 (none pulled onto the y=-13 residential footway!)
+        for f in paths:
+            for _lon, lat in f["geometry"]["coordinates"]:
+                self.assertAlmostEqual((lat - LAT0) * M_PER_DEG_LAT, 0.0, delta=1.0)
+        total_len = sum(polyline_length_m(f["geometry"]["coordinates"]) for f in paths)
+        self.assertAlmostEqual(total_len, 180.0, delta=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

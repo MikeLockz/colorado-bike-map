@@ -280,6 +280,31 @@ def _resolve_default_osm_files(region_id: str | None) -> list[str]:
     return [p for p in defaults if os.path.isfile(p)]
 
 
+def _segs_intersect(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    cx: float,
+    cy: float,
+    dx: float,
+    dy: float,
+    *,
+    allow_target_vertex: bool = False,
+) -> bool:
+    """Return True if segment (a->b) crosses segment (c->d)."""
+    def _orient(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    o1 = _orient(ax, ay, bx, by, cx, cy)
+    o2 = _orient(ax, ay, bx, by, dx, dy)
+    o3 = _orient(cx, cy, dx, dy, ax, ay)
+    o4 = _orient(cx, cy, dx, dy, bx, by)
+    if allow_target_vertex:
+        return (o3 * o4 < 0.0) and (o1 * o2 <= 0.0) and (o1 != 0.0 or o2 != 0.0)
+    return (o1 * o2 < 0.0) and (o3 * o4 < 0.0)
+
+
 def _outward_tangent(coords: list, at_end: bool) -> tuple[float, float]:
     """Unit tangent vector in local meter plane pointing OUTWARD from endpoint."""
     if len(coords) < 2:
@@ -599,6 +624,44 @@ class _OsmWayGraph:
                             best = (tot, [b1_id, b2_id])
         return best[1] if best is not None else None
 
+    def crosses_parallel_road(
+        self,
+        lon1: float,
+        lat1: float,
+        lon2: float,
+        lat2: float,
+        ref_tx: float,
+        ref_ty: float,
+        expected_layer: int,
+        *,
+        min_parallel_dot: float = 0.50,
+    ) -> bool:
+        """Return True if segment (lon1,lat1)->(lon2,lat2) crosses an OSM road running parallel to (ref_tx,ref_ty)."""
+        road_grid = self.grids["road"]
+        if not road_grid or (ref_tx == 0.0 and ref_ty == 0.0):
+            return False
+        inv = self.inv_cell
+        cx0 = int(math.floor(min(lon1, lon2) * inv))
+        cx1 = int(math.floor(max(lon1, lon2) * inv))
+        cy0 = int(math.floor(min(lat1, lat2) * inv))
+        cy1 = int(math.floor(max(lat1, lat2) * inv))
+        if (cx1 - cx0) > 10 or (cy1 - cy0) > 10:
+            return False
+        edges = self.edges
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                bucket = road_grid.get((cx, cy))
+                if not bucket:
+                    continue
+                for rx1, ry1, rx2, ry2, rtx, rty, _s_base, _seg_len, r_eid in bucket:
+                    if edges[r_eid].layer != expected_layer:
+                        continue
+                    if abs(ref_tx * rtx + ref_ty * rty) < min_parallel_dot:
+                        continue
+                    if _segs_intersect(lon1, lat1, lon2, lat2, rx1, ry1, rx2, ry2, allow_target_vertex=True):
+                        return True
+        return False
+
     def match_sample(
         self,
         lon: float,
@@ -652,6 +715,21 @@ class _OsmWayGraph:
                         continue
                     t_clamped = max(0.0, min(1.0, along / seg_len)) if seg_len > 1e-6 else 0.0
                     e = edges[eid]
+                    if way_class == "offstreet":
+                        # Plain residential/courtyard footways & sidewalks are narrow curb-level ways:
+                        # a 10-22 m lateral jump onto one almost always latches onto an unrelated walkway
+                        # or opposite-side sidewalk rather than the GIS path's true OSM counterpart.
+                        if e.highway == "footway" and e.footway != "crossing":
+                            footway_max_perp = 10.0 if e.footway == "sidewalk" else 9.0
+                            if perp > footway_max_perp:
+                                continue
+                        # Never match an off-street path across a parallel OSM road onto the opposite sidewalk
+                        if perp > 3.5:
+                            clon = x1 + t_clamped * (x2 - x1)
+                            clat = y1 + t_clamped * (y2 - y1)
+                            if self.crosses_parallel_road(lon, lat, clon, clat, tx, ty, e.layer):
+                                continue
+
                     score = perp
 
                     # Strong topological continuity keeps a corridor locked to ONE connected OSM
@@ -1503,7 +1581,21 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                         a_cur = _anchor_point_on_edge(osm, e_cur, join_pt, extend_to_node_m, dead_end_snap_m)
                         a_nxt = _anchor_point_on_edge(osm, e_nxt, join_pt, extend_to_node_m, dead_end_snap_m)
                         gap_m = point_distance_m(a_cur[0], a_cur[1], a_nxt[0], a_nxt[1])
-                        if 3.0 <= gap_m <= 120.0:
+                        allow_bridge = 3.0 <= gap_m <= 120.0
+                        if allow_bridge and way_class == "offstreet":
+                            j_idx = min(max(i1 - 1, 0), len(samples) - 1)
+                            jtx, jty = samples[j_idx][2], samples[j_idx][3]
+                            if osm.crosses_parallel_road(
+                                a_cur[0], a_cur[1], a_nxt[0], a_nxt[1], jtx, jty, feat_layer
+                            ):
+                                allow_bridge = False
+                            elif gap_m > 8.0 and (jtx != 0.0 or jty != 0.0):
+                                sx_j = scale_x(0.5 * (a_cur[1] + a_nxt[1]))
+                                bdx = (a_nxt[0] - a_cur[0]) * sx_j
+                                bdy = (a_nxt[1] - a_cur[1]) * 110540.0
+                                if abs((bdx * jtx + bdy * jty) / max(gap_m, 1e-6)) < 0.35:
+                                    allow_bridge = False
+                        if allow_bridge:
                             fb_feat = copy_feature(feat)
                             fb_feat["geometry"] = {"type": "LineString", "coordinates": [a_cur, a_nxt]}
                             fallback_items.append((fb_feat, way_class))
@@ -1913,7 +2005,30 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
 
     # 4c. Prune spurious short (< 32 m) conflation-induced full-edge dangling OSM whiskers
     #     created from grazing matches of much longer (> 60 m) GIS corridors, while preserving
-    #     genuine mid-block splits (where the official GIS facility ended mid-block).
+    #     genuine mid-block splits (where the official GIS facility ended mid-block) and any
+    #     edge that anchors a continuing unmatched fallback sub-run!
+    fb_anchor_inv = 1.0 / 0.0002
+    fb_anchor_grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    for fb_feat, _fb_wclass in fallback_items:
+        fb_coords = (fb_feat.get("geometry") or {}).get("coordinates") or []
+        if len(fb_coords) >= 2:
+            for ep in (fb_coords[0], fb_coords[-1]):
+                ex, ey = float(ep[0]), float(ep[1])
+                fb_anchor_grid[(int(math.floor(ex * fb_anchor_inv)), int(math.floor(ey * fb_anchor_inv)))].append((ex, ey))
+
+    def _node_anchored_by_fallback(nid: int) -> bool:
+        if not fb_anchor_grid:
+            return False
+        nlon, nlat = osm.nodes[nid]
+        ncx = int(math.floor(nlon * fb_anchor_inv))
+        ncy = int(math.floor(nlat * fb_anchor_inv))
+        for dcx in (-1, 0, 1):
+            for dcy in (-1, 0, 1):
+                for ex, ey in fb_anchor_grid.get((ncx + dcx, ncy + dcy), ()):
+                    if point_distance_m(nlon, nlat, ex, ey) <= 2.5:
+                        return True
+        return False
+
     for eid in list(spans_by_edge.keys()):
         edge = osm.edges[eid]
         kept_list = []
@@ -1929,6 +2044,10 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 # Check if truly dangling at one end and anchored at the other
                 deg_start = len(node_matched_ends.get(edge.u, ())) if sp["s0"] <= 1e-3 else 1
                 deg_end = len(node_matched_ends.get(edge.v, ())) if (edge.length_m - sp["s1"]) <= 1e-3 else 1
+                if deg_start == 1 and sp["s0"] <= 1e-3 and _node_anchored_by_fallback(edge.u):
+                    deg_start += 1
+                if deg_end == 1 and (edge.length_m - sp["s1"]) <= 1e-3 and _node_anchored_by_fallback(edge.v):
+                    deg_end += 1
                 if (deg_start == 1 and deg_end >= 2) or (deg_end == 1 and deg_start >= 2):
                     stats["pruned_conflation_whiskers"] += 1
                     continue
@@ -2147,6 +2266,15 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                                     continue
                             elif not same_cls and d > 14.0:
                                 continue
+                            if fb_wclass == "offstreet" and d > 3.5 and (tx != 0.0 or ty != 0.0):
+                                if not same_cls:
+                                    # Never pull a parallel sidepath sideways into a road bike lane centerline
+                                    dx = (nlon - lon) * sx
+                                    dy = (nlat - lat) * 110540.0
+                                    if (tx * dx + ty * dy) / max(d, 1e-6) < 0.60:
+                                        continue
+                                elif osm.crosses_parallel_road(lon, lat, nlon, nlat, tx, ty, fb_layer):
+                                    continue
                             cand_key = (0 if is_bike else 2, 0 if same_cls else 1, d)
                             if best_key is None or cand_key < best_key:
                                 best_key = cand_key
@@ -2166,6 +2294,14 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                                 same_cls = e_cls == fb_wclass
                                 if not same_cls and d > 14.0:
                                     continue
+                                if fb_wclass == "offstreet" and d > 3.5 and (tx != 0.0 or ty != 0.0):
+                                    if not same_cls:
+                                        dx = (clon - lon) * sx
+                                        dy = (clat - lat) * 110540.0
+                                        if (tx * dx + ty * dy) / max(d, 1e-6) < 0.60:
+                                            continue
+                                    elif osm.crosses_parallel_road(lon, lat, clon, clat, tx, ty, fb_layer):
+                                        continue
                                 cand_key = (1, 0 if same_cls else 1, d)
                                 if best_key is None or cand_key < best_key:
                                     best_key = cand_key
@@ -2916,15 +3052,6 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 x1, y1, x2, y2 = a[0], a[1], b[0], b[1]
                 for cell in _walk_segment_cells(x1, y1, x2, y2, t_inv):
                     road_seg_grid[cell].append((x1, y1, x2, y2, r_edge.layer))
-
-        def _segs_intersect(ax: float, ay: float, bx: float, by: float, cx_: float, cy_: float, dx_: float, dy_: float) -> bool:
-            def _orient(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
-                return (qx - px) * (ry - py) - (qy - py) * (rx - px)
-            o1 = _orient(ax, ay, bx, by, cx_, cy_)
-            o2 = _orient(ax, ay, bx, by, dx_, dy_)
-            o3 = _orient(cx_, cy_, dx_, dy_, ax, ay)
-            o4 = _orient(cx_, cy_, dx_, dy_, bx, by)
-            return (o1 * o2 < 0.0) and (o3 * o4 < 0.0)
 
         def _crosses_unmarked_road(lon1: float, lat1: float, lon2: float, lat2: float, layer: int) -> bool:
             cx0 = int(math.floor(min(lon1, lon2) * t_inv)) - 1
