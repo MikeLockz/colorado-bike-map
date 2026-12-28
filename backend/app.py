@@ -3876,11 +3876,14 @@ def _deduplicate_exact_bike_route_candidates(candidates):
     }
 
     def _quality_key(item):
+        cat = item.get("category", "")
+        onstreet_rank = {"protected": 0, "lanes": 1, "designated": 2}.get(cat, 0)
         return (
-            int(item.get("eff_priority", 50)),
             0 if item.get("featured_route") else 1,
+            onstreet_rank if cat in BIKE_ROUTE_ONSTREET_CATEGORIES else 0,
+            int(item.get("eff_priority", 50)),
             0 if item.get("label_name") else 1,
-            category_rank.get(item.get("category", ""), 9),
+            category_rank.get(cat, 9),
             subtype_rank.get(item.get("path_subtype", ""), 9),
             str(item.get("source_region", "")),
         )
@@ -4219,16 +4222,24 @@ def _harmonize_seam_bridge_subtypes(items, max_bridge_len_m=250.0, snap_m=7.5):
     for idx in path_idxs:
         item = items[idx]
         prio = int(item.get("eff_priority", 50))
-        if prio <= 10:
-            continue
-        line = item["line"]
-        if _bike_polyline_length_m(line) > max_bridge_len_m:
-            continue
         cur_sub = item.get("path_subtype") or ""
         if not cur_sub:
             continue
+        is_city_unlabeled_paved = (
+            prio <= 10
+            and cur_sub == "paved"
+            and not str(item.get("label_name") or "").strip()
+            and not str(item.get("featured_route") or "").strip()
+            and float(item.get("width_ft") or 0.0) <= 0.0
+        )
+        if prio <= 10 and not is_city_unlabeled_paved:
+            continue
+        line = item["line"]
+        if _bike_polyline_length_m(line) > (200.0 if is_city_unlabeled_paved else max_bridge_len_m):
+            continue
 
         end_subtypes = []
+        has_same_subtype_neighbor = False
         for pt in (line[0], line[-1]):
             lon, lat = float(pt[0]), float(pt[1])
             scale_x = 111320.0 * math.cos(math.radians(lat))
@@ -4242,16 +4253,26 @@ def _harmonize_seam_bridge_subtypes(items, max_bridge_len_m=250.0, snap_m=7.5):
                             continue
                         o_item = items[o_idx]
                         o_prio = int(o_item.get("eff_priority", 50))
-                        if o_prio >= prio:
+                        if is_city_unlabeled_paved:
+                            if o_prio > prio:
+                                continue
+                        elif o_prio >= prio:
                             continue
                         d2 = ((px - lon) * scale_x) ** 2 + ((py - lat) * 110540.0) ** 2
                         if d2 <= r2:
+                            o_sub = o_item.get("path_subtype") or ""
+                            if is_city_unlabeled_paved and o_sub == cur_sub:
+                                has_same_subtype_neighbor = True
                             rank = (o_prio, d2)
                             if best is None or rank < best[0]:
-                                best = (rank, o_item.get("path_subtype") or "")
+                                best = (rank, o_sub)
             end_subtypes.append(best[1] if best is not None else None)
 
-        if end_subtypes[0] and end_subtypes[0] == end_subtypes[1] and end_subtypes[0] != cur_sub:
+        if is_city_unlabeled_paved:
+            if not has_same_subtype_neighbor and end_subtypes[0] == "sidepath" and end_subtypes[1] == "sidepath":
+                item["path_subtype"] = "sidepath"
+                item["facility_type"] = subtype_to_fac["sidepath"]
+        elif end_subtypes[0] and end_subtypes[0] == end_subtypes[1] and end_subtypes[0] != cur_sub:
             target_sub = end_subtypes[0]
             item["path_subtype"] = target_sub
             if target_sub in subtype_to_fac:
@@ -4266,71 +4287,102 @@ def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
     paths_grid = _BikeRouteSpatialGrid()
     kept = []
 
-    tiers = sorted({item["eff_priority"] for item in candidates})
-    for tier in tiers:
-        tier_items = [item for item in candidates if item["eff_priority"] == tier]
-        tier_kept_onstreet = []
+    path_candidates = []
+    onstreet_candidates = []
+    other_candidates = []
+    for item in candidates:
+        category = item["category"]
+        if category == "paths":
+            path_candidates.append(item)
+        elif category in BIKE_ROUTE_ONSTREET_CATEGORIES:
+            onstreet_candidates.append(item)
+        else:
+            other_candidates.append(item)
+
+    # 1. Deduplicate off-street paths by agency priority tiers
+    path_tiers = sorted({item["eff_priority"] for item in path_candidates})
+    for tier in path_tiers:
+        tier_items = [item for item in path_candidates if item["eff_priority"] == tier]
         tier_kept_paths = []
         for item in tier_items:
-            category = item["category"]
             line = item["line"]
             eff_priority = item["eff_priority"]
-
-            if category == "paths":
-                path_dedupe_radius = (
-                    BIKE_ROUTE_DEDUPE_REGIONAL_PATHS_RADIUS_M
-                    if eff_priority >= 30
-                    else BIKE_ROUTE_DEDUPE_PATHS_RADIUS_M
+            path_dedupe_radius = (
+                BIKE_ROUTE_DEDUPE_REGIONAL_PATHS_RADIUS_M
+                if eff_priority >= 30
+                else BIKE_ROUTE_DEDUPE_PATHS_RADIUS_M
+            )
+            surviving = (
+                _clip_line_against_grid(
+                    line,
+                    paths_grid,
+                    path_dedupe_radius,
+                    min_alignment=BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT,
                 )
-                surviving = (
-                    _clip_line_against_grid(
-                        line,
-                        paths_grid,
-                        path_dedupe_radius,
-                        min_alignment=BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT,
-                    )
-                    if paths_grid.cells
-                    else [line]
-                )
-                if eff_priority > 10 and surviving and city_sidewalk_grid.cells:
-                    filtered = []
-                    for seg in surviving:
-                        filtered.extend(
-                            _clip_line_against_grid(
-                                seg,
-                                city_sidewalk_grid,
-                                BIKE_ROUTE_DEDUPE_SIDEWALK_RADIUS_M,
-                                min_alignment=BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT,
-                            )
+                if paths_grid.cells
+                else [line]
+            )
+            if eff_priority > 10 and surviving and city_sidewalk_grid.cells:
+                filtered = []
+                for seg in surviving:
+                    filtered.extend(
+                        _clip_line_against_grid(
+                            seg,
+                            city_sidewalk_grid,
+                            BIKE_ROUTE_DEDUPE_SIDEWALK_RADIUS_M,
+                            min_alignment=BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT,
                         )
-                    surviving = filtered
-                for seg in surviving:
-                    norm_seg = _normalize_bike_route_line(seg)
-                    if not norm_seg:
-                        continue
-                    kept.append({**item, "line": norm_seg})
-                    tier_kept_paths.append(norm_seg)
-            elif category in BIKE_ROUTE_ONSTREET_CATEGORIES:
-                surviving = (
-                    _clip_line_against_grid(line, onstreet_grid, BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M)
-                    if onstreet_grid.cells
-                    else [line]
-                )
-                for seg in surviving:
-                    norm_seg = _normalize_bike_route_line(seg)
-                    if not norm_seg:
-                        continue
-                    kept.append({**item, "line": norm_seg})
-                    tier_kept_onstreet.append(norm_seg)
-            else:
-                norm_seg = _normalize_bike_route_line(line)
-                if norm_seg:
-                    kept.append({**item, "line": norm_seg})
-
-        for seg in tier_kept_onstreet:
-            onstreet_grid.add_line(seg)
+                    )
+                surviving = filtered
+            for seg in surviving:
+                norm_seg = _normalize_bike_route_line(seg)
+                if not norm_seg:
+                    continue
+                kept.append({**item, "line": norm_seg})
+                tier_kept_paths.append(norm_seg)
         for seg in tier_kept_paths:
             paths_grid.add_line(seg)
+
+    # 2. Deduplicate on-street routes respecting facility hierarchy (protected > lanes > designated)
+    #    before agency priority so a city Low_Stress_Network 'designated' route never erases
+    #    dedicated 'protected' or 'lanes' infrastructure (e.g. DRCOG/city bike lanes).
+    onstreet_cat_rank = {
+        "protected": 0,
+        "lanes": 1,
+        "designated": 2,
+    }
+    onstreet_tiers = sorted({
+        (onstreet_cat_rank.get(item["category"], 2), item["eff_priority"])
+        for item in onstreet_candidates
+    })
+    for cat_rank, tier in onstreet_tiers:
+        tier_items = [
+            item
+            for item in onstreet_candidates
+            if onstreet_cat_rank.get(item["category"], 2) == cat_rank and item["eff_priority"] == tier
+        ]
+        tier_kept_onstreet = []
+        for item in tier_items:
+            line = item["line"]
+            surviving = (
+                _clip_line_against_grid(line, onstreet_grid, BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M)
+                if onstreet_grid.cells
+                else [line]
+            )
+            for seg in surviving:
+                norm_seg = _normalize_bike_route_line(seg)
+                if not norm_seg:
+                    continue
+                kept.append({**item, "line": norm_seg})
+                tier_kept_onstreet.append(norm_seg)
+        for seg in tier_kept_onstreet:
+            onstreet_grid.add_line(seg)
+
+    # 3. Preserve non-deduped categories (connectors, featured loops)
+    for item in other_candidates:
+        norm_seg = _normalize_bike_route_line(item["line"])
+        if norm_seg:
+            kept.append({**item, "line": norm_seg})
 
     return _harmonize_seam_bridge_subtypes(_deduplicate_exact_bike_route_candidates(kept))
 

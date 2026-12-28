@@ -1836,6 +1836,122 @@ class RawGisNormalizationTests(unittest.TestCase):
         self.assertEqual(bridge_items[1]["path_subtype"], "sidepath")
         self.assertEqual(bridge_items[1]["facility_type"], "Sidepath")
 
+    def test_onstreet_dedupe_respects_facility_hierarchy_and_city_sidepath_bridge_harmonizes(self):
+        # City Low_Stress_Network 'designated' (eff_priority=10) must never erase DRCOG/city 'lanes' (12/20)
+        # or 'protected' (30), even on exact-duplicate or parallel-offset polylines.
+        road_center = [[-105.078000, 39.943000], [-105.074000, 39.943000]]
+        road_curb = [[-105.078000, 39.943050], [-105.074000, 39.943050]]
+        candidates = [
+            {
+                "eff_priority": 10,
+                "category": "designated",
+                "facility_type": "Designated Bike Route",
+                "path_subtype": "",
+                "featured_route": "",
+                "label_name": "Broomfield Low-Stress Bikeway",
+                "source_region": "broomfield",
+                "line": road_center,
+            },
+            {
+                "eff_priority": 12,
+                "category": "lanes",
+                "facility_type": "On-Street Bike Lane",
+                "path_subtype": "",
+                "featured_route": "",
+                "label_name": "136th Ave",
+                "source_region": "drcog",
+                "line": road_center,
+            },
+            {
+                "eff_priority": 20,
+                "category": "lanes",
+                "facility_type": "On-Street Bike Lane",
+                "path_subtype": "",
+                "featured_route": "",
+                "label_name": "",
+                "source_region": "broomfield",
+                "line": road_curb,
+            },
+        ]
+        kept = router._deduplicate_bike_route_candidates(candidates, router._BikeRouteSpatialGrid())
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["category"], "lanes")
+        self.assertEqual(kept[0]["source_region"], "drcog")
+
+        # Protected bike lane (eff_priority=30) beats both lanes (12) and designated (10)
+        prot_candidates = [
+            candidates[0],
+            candidates[1],
+            {
+                "eff_priority": 30,
+                "category": "protected",
+                "facility_type": "Protected Bike Lane",
+                "path_subtype": "",
+                "featured_route": "",
+                "label_name": "Protected Corridor",
+                "source_region": "drcog",
+                "line": road_center,
+            },
+        ]
+        kept_prot = router._deduplicate_bike_route_candidates(prot_candidates, router._BikeRouteSpatialGrid())
+        self.assertEqual(len(kept_prot), 1)
+        self.assertEqual(kept_prot[0]["category"], "protected")
+
+        # City-internal unlabeled width-0 'paved' segment sandwiched strictly between two city 'sidepath'
+        # runs harmonizes to 'sidepath' (no z12 hole / z15 color switch), while a named or wide paved
+        # Multi-Use Path stays 'paved'.
+        city_sandwich = [
+            {
+                "eff_priority": 10,
+                "category": "paths",
+                "facility_type": "Sidepath",
+                "path_subtype": "sidepath",
+                "label_name": "",
+                "featured_route": "",
+                "width_ft": 0.0,
+                "source_region": "broomfield",
+                "line": [[-105.075000, 39.943380], [-105.073656, 39.943386]],
+            },
+            {
+                "eff_priority": 10,
+                "category": "paths",
+                "facility_type": "Multi-Use Path",
+                "path_subtype": "paved",
+                "label_name": "",
+                "featured_route": "",
+                "width_ft": 0.0,
+                "source_region": "broomfield",
+                "line": [[-105.073656, 39.943386], [-105.072083, 39.943378]],
+            },
+            {
+                "eff_priority": 10,
+                "category": "paths",
+                "facility_type": "Sidepath",
+                "path_subtype": "sidepath",
+                "label_name": "",
+                "featured_route": "",
+                "width_ft": 0.0,
+                "source_region": "broomfield",
+                "line": [[-105.072083, 39.943378], [-105.070000, 39.943380]],
+            },
+        ]
+        router._harmonize_seam_bridge_subtypes(city_sandwich)
+        self.assertEqual(city_sandwich[1]["path_subtype"], "sidepath")
+        self.assertEqual(city_sandwich[1]["facility_type"], "Sidepath")
+
+        named_middle = [
+            dict(city_sandwich[0]),
+            {
+                **city_sandwich[1],
+                "path_subtype": "paved",
+                "facility_type": "Multi-Use Path",
+                "label_name": "Broomfield Trail",
+            },
+            dict(city_sandwich[2]),
+        ]
+        router._harmonize_seam_bridge_subtypes(named_middle)
+        self.assertEqual(named_middle[1]["path_subtype"], "paved")
+
 
 if __name__ == "__main__":
     unittest.main()
