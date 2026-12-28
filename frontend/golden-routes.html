@@ -558,10 +558,12 @@ const OFFICIAL_BIKE_ROUTE_LAYERS = [
   "bike-routes-lanes-casing",
   "bike-routes-lanes",
   "bike-routes-lanes-opposite",
+  "bike-routes-lanes-icons",
   "bike-routes-protected-barrier",
   "bike-routes-protected-barrier-opposite",
   "bike-routes-protected",
   "bike-routes-protected-opposite",
+  "bike-routes-protected-icons",
   "bike-routes-connectors",
   "bike-routes-soft-trails",
   "bike-routes-sidepaths",
@@ -1187,11 +1189,11 @@ function applyLayerInspectionToMap(targetMap, inspection, layerColors, markerSin
   const labelColor = isDark ? "#e2e8f0" : "#0f172a";
   const labelHalo = isDark ? "rgba(11, 15, 23, 0.92)" : "rgba(255, 255, 255, 0.92)";
   const softColor = isDark ? "#e2b07e" : "#b45309";
-  const sidepathColor = isDark ? "#22d3ee" : "#0891b2";
-  const pathColor = isDark ? "#38bdf8" : "#0284c7";
-  const laneColor = isDark ? "#60a5fa" : "#2563eb";
-  const protectedColor = isDark ? "#6366f1" : "#4f46e5";
-  const designatedColor = isDark ? "#c084fc" : "#9333ea";
+  const sidepathColor = isDark ? "#7fa9a0" : "#58938a";
+  const pathColor = isDark ? "#2dd4bf" : "#0d9488";
+  const laneColor = isDark ? "#38bdf8" : "#0284c7";
+  const protectedColor = isDark ? "#818cf8" : "#4f46e5";
+  const designatedColor = isDark ? "#c084fc" : "#7c3aed";
 
   const lineFeatures = (inspection.polylines || []).flatMap(pl => {
     const line = toGeoLine(pl.c);

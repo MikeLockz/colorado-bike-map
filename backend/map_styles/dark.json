@@ -2038,7 +2038,7 @@
               4
             ],
             3,
-            0.78,
+            0.64,
             0.0
           ],
           13,
@@ -2053,8 +2053,8 @@
               4
             ],
             3,
-            0.84,
-            0.5
+            0.72,
+            0.44
           ],
           14.5,
           [
@@ -2068,13 +2068,13 @@
               4
             ],
             3,
-            0.88,
-            0.76
+            0.76,
+            0.66
           ]
         ],
         "line-dasharray": [
           2.4,
-          2.0
+          2.2
         ]
       }
     },
@@ -2448,7 +2448,7 @@
             4
           ],
           1,
-          "#22d3ee",
+          "#38bdf8",
           2,
           "#38bdf8",
           "#60a5fa"
@@ -2978,10 +2978,10 @@
               4
             ],
             1,
-            2.2,
+            2.0,
             2,
-            1.5,
-            1.0
+            1.4,
+            0.9
           ],
           12,
           [
@@ -2995,10 +2995,10 @@
               4
             ],
             1,
-            3.0,
+            2.7,
             2,
-            2.3,
-            1.4
+            2.1,
+            1.3
           ],
           14,
           [
@@ -3012,10 +3012,10 @@
               4
             ],
             1,
-            4.2,
+            3.8,
             2,
-            3.3,
-            2.4
+            3.0,
+            2.2
           ],
           15,
           [
@@ -3029,8 +3029,8 @@
               "center"
             ],
             "center",
-            4.0,
-            2.2
+            3.6,
+            1.9
           ],
           16,
           [
@@ -3044,8 +3044,8 @@
               "center"
             ],
             "center",
-            4.5,
-            2.6
+            4.1,
+            2.3
           ],
           17,
           [
@@ -3059,8 +3059,8 @@
               "center"
             ],
             "center",
-            5.2,
-            3.4
+            4.8,
+            3.0
           ],
           18,
           [
@@ -3074,8 +3074,8 @@
               "center"
             ],
             "center",
-            6.2,
-            4.8
+            5.8,
+            4.2
           ],
           19,
           [
@@ -3089,8 +3089,8 @@
               "center"
             ],
             "center",
-            8.0,
-            7.2
+            7.4,
+            6.4
           ],
           20,
           [
@@ -3104,8 +3104,8 @@
               "center"
             ],
             "center",
-            11.5,
-            12.6
+            10.6,
+            10.8
           ]
         ],
         "line-opacity": [
@@ -3128,9 +3128,9 @@
               4
             ],
             1,
-            0.94,
+            0.9,
             2,
-            0.82,
+            0.78,
             0.0
           ],
           11,
@@ -3145,9 +3145,9 @@
               4
             ],
             1,
-            0.95,
+            0.92,
             2,
-            0.9,
+            0.84,
             0.0
           ],
           12,
@@ -3162,10 +3162,10 @@
               4
             ],
             1,
-            0.96,
-            2,
             0.92,
-            0.76
+            2,
+            0.86,
+            0.7
           ],
           13.5,
           [
@@ -3179,11 +3179,13 @@
               4
             ],
             1,
-            0.96,
+            0.92,
             2,
-            0.94,
-            0.86
-          ]
+            0.88,
+            0.78
+          ],
+          15.0,
+          0.82
         ]
       }
     },
@@ -3249,7 +3251,7 @@
             4
           ],
           1,
-          "#22d3ee",
+          "#38bdf8",
           2,
           "#38bdf8",
           "#60a5fa"
@@ -3366,19 +3368,19 @@
             "zoom"
           ],
           14.5,
-          2.0,
+          1.7,
           15,
-          2.2,
+          1.9,
           16,
-          2.6,
+          2.3,
           17,
-          3.4,
+          3.0,
           18,
-          4.8,
+          4.2,
           19,
-          7.2,
+          6.4,
           20,
-          12.6
+          10.8
         ],
         "line-opacity": [
           "interpolate",
@@ -3391,7 +3393,86 @@
           14.5,
           0.0,
           15.1,
-          0.92
+          0.82
+        ]
+      }
+    },
+    {
+      "id": "bike-routes-lanes-icons",
+      "type": "symbol",
+      "source": "bike-routes",
+      "source-layer": "bike_routes",
+      "minzoom": 16,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "route_category"
+          ],
+          "lanes"
+        ],
+        [
+          "==",
+          [
+            "get",
+            "curb_snapped"
+          ],
+          true
+        ]
+      ],
+      "layout": {
+        "symbol-placement": "line",
+        "symbol-spacing": 95,
+        "text-field": "\u2192",
+        "text-font": [
+          "Noto Sans Bold"
+        ],
+        "text-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          16,
+          11.0,
+          17,
+          13.0,
+          19,
+          17.0,
+          20,
+          21.0
+        ],
+        "text-rotation-alignment": "map",
+        "text-pitch-alignment": "map",
+        "text-keep-upright": false,
+        "text-allow-overlap": true,
+        "text-ignore-placement": true,
+        "visibility": "visible",
+        "text-offset": [
+          0,
+          -0.14
+        ]
+      },
+      "paint": {
+        "text-color": "#e0f2fe",
+        "text-halo-color": "rgba(12, 74, 110, 0.92)",
+        "text-halo-width": 1.1,
+        "text-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          16.0,
+          0.0,
+          16.6,
+          0.88
         ]
       }
     },
@@ -4303,7 +4384,7 @@
         "visibility": "visible"
       },
       "paint": {
-        "line-color": "#38bdf8",
+        "line-color": "#818cf8",
         "line-offset": [
           "interpolate",
           [
@@ -4925,7 +5006,7 @@
           10,
           0.88,
           11.5,
-          0.95
+          0.94
         ]
       }
     },
@@ -4980,7 +5061,7 @@
         "visibility": "visible"
       },
       "paint": {
-        "line-color": "#38bdf8",
+        "line-color": "#818cf8",
         "line-offset": [
           "interpolate",
           [
@@ -5118,7 +5199,86 @@
           14.5,
           0.0,
           15.1,
-          0.95
+          0.94
+        ]
+      }
+    },
+    {
+      "id": "bike-routes-protected-icons",
+      "type": "symbol",
+      "source": "bike-routes",
+      "source-layer": "bike_routes",
+      "minzoom": 16,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "route_category"
+          ],
+          "protected"
+        ],
+        [
+          "==",
+          [
+            "get",
+            "curb_snapped"
+          ],
+          true
+        ]
+      ],
+      "layout": {
+        "symbol-placement": "line",
+        "symbol-spacing": 90,
+        "text-field": "\u2192",
+        "text-font": [
+          "Noto Sans Bold"
+        ],
+        "text-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          16,
+          11.5,
+          17,
+          13.5,
+          19,
+          17.5,
+          20,
+          21.5
+        ],
+        "text-rotation-alignment": "map",
+        "text-pitch-alignment": "map",
+        "text-keep-upright": false,
+        "text-allow-overlap": true,
+        "text-ignore-placement": true,
+        "visibility": "visible",
+        "text-offset": [
+          0,
+          -0.14
+        ]
+      },
+      "paint": {
+        "text-color": "#eef2ff",
+        "text-halo-color": "rgba(67, 56, 202, 0.92)",
+        "text-halo-width": 1.2,
+        "text-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          16.0,
+          0.0,
+          16.6,
+          0.94
         ]
       }
     },
@@ -5167,10 +5327,10 @@
           15,
           0.0,
           16,
-          0.76
+          0.65
         ],
         "line-dasharray": [
-          1.0,
+          0.8,
           1.8
         ]
       }
@@ -5364,7 +5524,7 @@
               4
             ],
             3,
-            0.72,
+            0.68,
             0.0
           ],
           13,
@@ -5379,8 +5539,8 @@
               4
             ],
             3,
-            0.85,
-            0.48
+            0.8,
+            0.44
           ],
           14.5,
           [
@@ -5394,12 +5554,12 @@
               4
             ],
             3,
-            0.92,
-            0.82
+            0.88,
+            0.78
           ]
         ],
         "line-dasharray": [
-          1.6,
+          1.4,
           1.6
         ]
       }
@@ -5470,12 +5630,12 @@
             4
           ],
           1,
-          "#22d3ee",
+          "#67e8f9",
           2,
-          "#38bdf8",
+          "#7dd3c8",
           3,
-          "#60a5fa",
-          "#6e93b8"
+          "#7fa9a0",
+          "#6c8c86"
         ],
         "line-width": [
           "interpolate",
@@ -5498,8 +5658,8 @@
               4
             ],
             2,
-            1.5,
-            1.0
+            1.2,
+            0.85
           ],
           12,
           [
@@ -5513,8 +5673,8 @@
               4
             ],
             2,
-            2.4,
-            1.4
+            1.8,
+            1.15
           ],
           14,
           [
@@ -5528,8 +5688,8 @@
               4
             ],
             2,
-            3.4,
-            2.4
+            2.5,
+            1.8
           ],
           17,
           [
@@ -5543,8 +5703,8 @@
               4
             ],
             2,
-            4.9,
-            3.7
+            3.5,
+            2.6
           ],
           18,
           [
@@ -5558,8 +5718,8 @@
               4
             ],
             2,
-            6.8,
-            5.4
+            4.8,
+            3.7
           ],
           19,
           [
@@ -5573,8 +5733,8 @@
               4
             ],
             2,
-            10.6,
-            8.6
+            7.4,
+            5.8
           ],
           20,
           [
@@ -5588,8 +5748,8 @@
               4
             ],
             2,
-            18.0,
-            15.0
+            12.4,
+            10.0
           ]
         ],
         "line-opacity": [
@@ -5612,7 +5772,7 @@
               4
             ],
             2,
-            0.84,
+            0.56,
             0.0
           ],
           11,
@@ -5627,7 +5787,7 @@
               4
             ],
             2,
-            0.92,
+            0.64,
             0.0
           ],
           12,
@@ -5642,10 +5802,10 @@
               4
             ],
             2,
-            0.94,
-            0.72
+            0.68,
+            0.48
           ],
-          13.5,
+          14,
           [
             "match",
             [
@@ -5657,9 +5817,13 @@
               4
             ],
             2,
-            0.95,
-            0.86
+            0.7,
+            0.62
           ]
+        ],
+        "line-dasharray": [
+          3.2,
+          2.2
         ]
       }
     },
@@ -5745,12 +5909,12 @@
             4
           ],
           1,
-          "#22d3ee",
+          "#14b8a6",
           2,
-          "#38bdf8",
+          "#2dd4bf",
           3,
-          "#60a5fa",
-          "#6e93b8"
+          "#5eead4",
+          "#5da8a3"
         ],
         "line-width": [
           "interpolate",
@@ -6315,6 +6479,14 @@
             ],
             2
           ]
+        ],
+        [
+          "!=",
+          [
+            "get",
+            "curb_snapped"
+          ],
+          true
         ]
       ],
       "layout": {
@@ -7569,9 +7741,17 @@
     "colorado_bike_map:theme": "dark",
     "colorado_bike_map:bike_routes_layers": [
       "bike-routes-designated",
+      "bike-routes-sharrows-band",
+      "bike-routes-sharrows",
       "bike-routes-lanes-casing",
       "bike-routes-lanes",
+      "bike-routes-lanes-opposite",
+      "bike-routes-lanes-icons",
+      "bike-routes-protected-barrier",
+      "bike-routes-protected-barrier-opposite",
       "bike-routes-protected",
+      "bike-routes-protected-opposite",
+      "bike-routes-protected-icons",
       "bike-routes-connectors",
       "bike-routes-soft-trails",
       "bike-routes-sidepaths",
