@@ -1622,8 +1622,11 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             if edge.length_m - sp["s1"] <= 1e-3:
                 node_matched_ends[edge.v].append((eid, sp, edge.end_tangent))
 
-    # 5. Snap fallback endpoints (<= 15 m) onto layer-compatible OSM bike/intersection nodes
-    #    (or matched OSM bike segment if no node is closer)
+    # 5. Snap genuinely dangling fallback endpoints (<= 15 m) onto layer-compatible OSM
+    #    bike-network nodes (or matched OSM bike segments if no bike node is closer).
+    #    Never snap already-connected fallback vertices (e.g. sidewalk/crosswalk boxes
+    #    around an intersection), never pull fallbacks onto unmarked non-bike road
+    #    intersections, and never snap both ends of one feature to the same target.
     bike_node_ids: set[int] = set(node_matched_ends.keys())
     bike_interior_layers: dict[int, set[int]] = defaultdict(set)
     bike_interior_classes: dict[int, set[str]] = defaultdict(set)
@@ -1658,78 +1661,234 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             (nlon, nlat, nid, is_bike)
         )
 
+    # Index all fallback + passthrough endpoints (with outward tangents) & segments so we can
+    # tell which fallback endpoints truly continue/turn into another GIS feature vs two
+    # co-directional agency duplicates both dangling at the same dead-end.
+    fb_seg_inv = 1.0 / 0.0004
+    fb_end_grid: dict[tuple[int, int], list[tuple[float, float, float, float, int]]] = defaultdict(list)
+    fb_seg_grid: dict[tuple[int, int], list[tuple[float, float, float, float, float, float, int]]] = defaultdict(list)
+
+    def _index_gis_feature(f_coords: list, f_idx: int) -> None:
+        if len(f_coords) < 2:
+            return
+        for at_end in (False, True):
+            ep = f_coords[-1] if at_end else f_coords[0]
+            ex, ey = float(ep[0]), float(ep[1])
+            etx, ety = _outward_tangent(f_coords, at_end=at_end)
+            fb_end_grid[(int(math.floor(ex * fb_seg_inv)), int(math.floor(ey * fb_seg_inv)))].append(
+                (ex, ey, etx, ety, f_idx)
+            )
+        for a, b in zip(f_coords, f_coords[1:]):
+            x1, y1, x2, y2 = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+            sx = scale_x(0.5 * (y1 + y2))
+            dx = (x2 - x1) * sx
+            dy = (y2 - y1) * 110540.0
+            ln = math.hypot(dx, dy)
+            if ln <= 1e-4:
+                continue
+            stx, sty = dx / ln, dy / ln
+            cx0 = int(math.floor(min(x1, x2) * fb_seg_inv))
+            cx1 = int(math.floor(max(x1, x2) * fb_seg_inv))
+            cy0 = int(math.floor(min(y1, y2) * fb_seg_inv))
+            cy1 = int(math.floor(max(y1, y2) * fb_seg_inv))
+            if (cx1 - cx0) <= 20 and (cy1 - cy0) <= 20:
+                for cx in range(cx0, cx1 + 1):
+                    for cy in range(cy0, cy1 + 1):
+                        fb_seg_grid[(cx, cy)].append((x1, y1, x2, y2, stx, sty, f_idx))
+
+    for fb_idx, (fb_feat, _fb_wclass) in enumerate(fallback_items):
+        _index_gis_feature((fb_feat.get("geometry") or {}).get("coordinates") or [], fb_idx)
+    for pt_feat in passthrough_features:
+        _index_gis_feature((pt_feat.get("geometry") or {}).get("coordinates") or [], -1)
+
+    def _endpoint_connected_to_other_gis(
+        lon: float,
+        lat: float,
+        tx: float,
+        ty: float,
+        self_idx: int,
+        tol_m: float = 2.0,
+    ) -> bool:
+        fcx = int(math.floor(lon * fb_seg_inv))
+        fcy = int(math.floor(lat * fb_seg_inv))
+        for dcx in (-1, 0, 1):
+            for dcy in (-1, 0, 1):
+                for ex, ey, etx, ety, oidx in fb_end_grid.get((fcx + dcx, fcy + dcy), ()):
+                    if oidx == self_idx:
+                        continue
+                    if point_distance_m(lon, lat, ex, ey) <= tol_m:
+                        # Two co-directional agency lines ending at the same dead-end both
+                        # point outward in the same direction (dot >= 0.80); a true corner
+                        # or continuation has dot < 0.80.
+                        if (tx != 0.0 or ty != 0.0) and (etx != 0.0 or ety != 0.0):
+                            if tx * etx + ty * ety >= 0.80:
+                                continue
+                        return True
+        for dcx in (-1, 0, 1):
+            for dcy in (-1, 0, 1):
+                for x1, y1, x2, y2, stx, sty, oidx in fb_seg_grid.get((fcx + dcx, fcy + dcy), ()):
+                    if oidx == self_idx:
+                        continue
+                    # Ignore parallel overlapping lines from another agency when checking T-junctions
+                    if (tx != 0.0 or ty != 0.0) and abs(tx * stx + ty * sty) >= 0.85:
+                        continue
+                    d, _t, _clon, _clat = point_to_segment_m(lon, lat, x1, y1, x2, y2)
+                    if d <= tol_m:
+                        return True
+        return False
+
     pinned_nodes: set[int] = set()
     snapped_fallbacks: list[dict] = []
 
-    for fb_feat, fb_wclass in fallback_items:
-        coords = fb_feat["geometry"]["coordinates"]
+    for fb_idx, (fb_feat, fb_wclass) in enumerate(fallback_items):
+        coords = list(fb_feat["geometry"]["coordinates"])
         if len(coords) < 2:
             continue
+        orig_len_m = polyline_length_m(coords)
+        is_closed_orig = point_distance_m(
+            float(coords[0][0]), float(coords[0][1]), float(coords[-1][0]), float(coords[-1][1])
+        ) < 2.0
         fb_layer = _fallback_layer(fb_feat["properties"])
 
-        for is_end in (False, True):
-            pt = coords[-1] if is_end else coords[0]
-            lon, lat = float(pt[0]), float(pt[1])
-            cx, cy = int(math.floor(lon * snap_inv)), int(math.floor(lat * snap_inv))
+        # Plan candidate snaps for both ends before mutating coords so we can prevent
+        # both ends of a segment from snapping onto the same target (closed triangle/starburst).
+        planned_snaps: dict[bool, tuple[float, float, int | None, float, bool]] = {}
 
-            best_key = None
-            best_target: tuple[float, float, int | None, float] | None = None
+        if not is_closed_orig:
+            for is_end in (False, True):
+                pt = coords[-1] if is_end else coords[0]
+                lon, lat = float(pt[0]), float(pt[1])
+                tx, ty = _outward_tangent(coords, at_end=is_end)
+                is_connected = _endpoint_connected_to_other_gis(lon, lat, tx, ty, fb_idx, tol_m=2.0)
+                # Connected fallback corners (e.g. crosswalk boxes) only allow a tiny
+                # move-only micro-snap (<= 2.5 m) onto an actual OSM bike node/segment so
+                # they never get pulled diagonally into a road intersection.
+                max_snap_here = 2.5 if is_connected else fallback_snap_m
 
-            for dcx in (-1, 0, 1):
-                for dcy in (-1, 0, 1):
-                    for nlon, nlat, nid, is_bike in snap_grid.get((cx + dcx, cy + dcy), ()):
-                        n_layers = osm.node_layers.get(nid) or bike_interior_layers.get(nid, ())
-                        if fb_layer not in n_layers:
-                            continue
-                        d = point_distance_m(lon, lat, nlon, nlat)
-                        if d > fallback_snap_m:
-                            continue
-                        n_classes = osm.node_classes.get(nid) or bike_interior_classes.get(nid, ())
-                        same_cls = fb_wclass in n_classes
-                        cand_key = (0 if is_bike else 2, 0 if same_cls else 1, d)
-                        if best_key is None or cand_key < best_key:
-                            best_key = cand_key
-                            best_target = (nlon, nlat, nid, d)
+                cx, cy = int(math.floor(lon * snap_inv)), int(math.floor(lat * snap_inv))
+                sx = scale_x(lat)
+                best_key = None
+                best_target: tuple[float, float, int | None, float] | None = None
 
-            # Fallback to projecting onto a layer-compatible matched bike segment if no bike node matched
-            if best_target is None or best_key[0] > 0:
-                scx, scy = int(math.floor(lon * bike_seg_inv)), int(math.floor(lat * bike_seg_inv))
                 for dcx in (-1, 0, 1):
                     for dcy in (-1, 0, 1):
-                        for x1, y1, x2, y2, e_layer, e_cls, _eid in bike_seg_grid.get((scx + dcx, scy + dcy), ()):
-                            if e_layer != fb_layer:
+                        for nlon, nlat, nid, is_bike in snap_grid.get((cx + dcx, cy + dcy), ()):
+                            if not is_bike and is_connected:
                                 continue
-                            d, _t, clon, clat = point_to_segment_m(lon, lat, x1, y1, x2, y2)
-                            if d > fallback_snap_m:
+                            n_layers = osm.node_layers.get(nid) or bike_interior_layers.get(nid, ())
+                            if fb_layer not in n_layers:
                                 continue
-                            cand_key = (1, 0 if e_cls == fb_wclass else 1, d)
+                            d = point_distance_m(lon, lat, nlon, nlat)
+                            if d > max_snap_here:
+                                continue
+                            n_classes = osm.node_classes.get(nid) or bike_interior_classes.get(nid, ())
+                            same_cls = fb_wclass in n_classes
+                            if not is_bike:
+                                # Non-bike OSM intersection nodes are only allowed for truly
+                                # dangling endpoints heading straight ahead across an unmarked
+                                # street (dot >= 0.60 same-class / >= 0.72 cross-class),
+                                # never pulling a sidewalk sideways across a curb.
+                                if d > 12.0:
+                                    continue
+                                if d > 2.0 and (tx != 0.0 or ty != 0.0):
+                                    dx = (nlon - lon) * sx
+                                    dy = (nlat - lat) * 110540.0
+                                    req_dot = 0.60 if same_cls else 0.72
+                                    if (tx * dx + ty * dy) / max(d, 1e-6) < req_dot:
+                                        continue
+                                elif not same_cls and d > 2.0:
+                                    continue
+                            elif not same_cls and d > 14.0:
+                                continue
+                            cand_key = (0 if is_bike else 2, 0 if same_cls else 1, d)
                             if best_key is None or cand_key < best_key:
                                 best_key = cand_key
-                                best_target = (clon, clat, None, d)
+                                best_target = (nlon, nlat, nid, d)
 
-            if best_target is not None:
+                # Fallback to projecting onto a layer-compatible matched bike segment if no bike node matched
+                if best_target is None or best_key[0] > 0:
+                    scx, scy = int(math.floor(lon * bike_seg_inv)), int(math.floor(lat * bike_seg_inv))
+                    for dcx in (-1, 0, 1):
+                        for dcy in (-1, 0, 1):
+                            for x1, y1, x2, y2, e_layer, e_cls, _eid in bike_seg_grid.get((scx + dcx, scy + dcy), ()):
+                                if e_layer != fb_layer:
+                                    continue
+                                d, _t, clon, clat = point_to_segment_m(lon, lat, x1, y1, x2, y2)
+                                if d > max_snap_here:
+                                    continue
+                                same_cls = e_cls == fb_wclass
+                                if not same_cls and d > 14.0:
+                                    continue
+                                cand_key = (1, 0 if same_cls else 1, d)
+                                if best_key is None or cand_key < best_key:
+                                    best_key = cand_key
+                                    best_target = (clon, clat, None, d)
+
+                if best_target is None:
+                    continue
                 nlon, nlat, nid, d = best_target
-                if d > 0.05:
-                    adj_pt = coords[-2] if is_end else coords[1]
-                    end_seg_len = point_distance_m(lon, lat, float(adj_pt[0]), float(adj_pt[1]))
-                    cand_coords = list(coords)
-                    if end_seg_len < 15.0 and d > 4.0:
-                        if is_end:
-                            cand_coords.append([nlon, nlat])
-                        else:
-                            cand_coords.insert(0, [nlon, nlat])
-                    else:
-                        if is_end:
-                            cand_coords[-1] = [nlon, nlat]
-                        else:
-                            cand_coords[0] = [nlon, nlat]
-                    if polyline_length_m(cand_coords) >= 2.0:
-                        coords = cand_coords
-                        if nid is not None:
-                            pinned_nodes.add(nid)
-                        stats["fallback_endpoints_snapped"] += 1
-                elif nid is not None:
-                    pinned_nodes.add(nid)
+                if d <= 0.05:
+                    if nid is not None:
+                        pinned_nodes.add(nid)
+                    continue
+
+                adj_pt = coords[-2] if is_end else coords[1]
+                end_seg_len = point_distance_m(lon, lat, float(adj_pt[0]), float(adj_pt[1]))
+                append_mode = (not is_connected) and end_seg_len < 15.0 and d > 4.0
+
+                # Reject sharp hairpin reversals (folding back > ~105° onto the segment)
+                # or sideways pulls on very short fallback segments.
+                if d > 4.0 and (tx != 0.0 or ty != 0.0):
+                    dx = (nlon - lon) * sx
+                    dy = (nlat - lat) * 110540.0
+                    dot = (tx * dx + ty * dy) / max(d, 1e-6)
+                    min_dot = 0.15 if orig_len_m < 25.0 else -0.25
+                    if dot < min_dot:
+                        continue
+
+                planned_snaps[is_end] = (nlon, nlat, nid, d, append_mode)
+
+        # Prevent both endpoints of the same fallback feature from snapping to the same target
+        if False in planned_snaps and True in planned_snaps:
+            s_lon, s_lat, _s_nid, s_d, _s_app = planned_snaps[False]
+            e_lon, e_lat, _e_nid, e_d, _e_app = planned_snaps[True]
+            if point_distance_m(s_lon, s_lat, e_lon, e_lat) < 2.0:
+                if orig_len_m < 20.0:
+                    planned_snaps.clear()
+                elif s_d <= e_d:
+                    del planned_snaps[True]
+                else:
+                    del planned_snaps[False]
+
+        for is_end in (False, True):
+            if is_end not in planned_snaps:
+                continue
+            nlon, nlat, nid, _d, append_mode = planned_snaps[is_end]
+            cand_coords = list(coords)
+            if append_mode:
+                if is_end:
+                    cand_coords.append([nlon, nlat])
+                else:
+                    cand_coords.insert(0, [nlon, nlat])
+            else:
+                if is_end:
+                    cand_coords[-1] = [nlon, nlat]
+                else:
+                    cand_coords[0] = [nlon, nlat]
+            # Never collapse a feature below 2 m or close an open line into a loop
+            if polyline_length_m(cand_coords) < 2.0:
+                continue
+            if point_distance_m(
+                float(cand_coords[0][0]),
+                float(cand_coords[0][1]),
+                float(cand_coords[-1][0]),
+                float(cand_coords[-1][1]),
+            ) < 2.0:
+                continue
+            coords = cand_coords
+            if nid is not None:
+                pinned_nodes.add(nid)
+            stats["fallback_endpoints_snapped"] += 1
 
         fb_feat["geometry"]["coordinates"] = coords
         snapped_fallbacks.append(fb_feat)

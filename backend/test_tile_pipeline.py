@@ -650,6 +650,69 @@ class OsmConflationTests(unittest.TestCase):
         total_len = sum(polyline_length_m(f["geometry"]["coordinates"]) for f in out_exc["features"])
         self.assertGreater(total_len, 320.0)
 
+    def test_connected_sidepath_intersection_box_never_starbursts_to_road_center(self):
+        # Reproduces East 10th Ave & Ash St (Broomfield): 6 connected off-street sidepath
+        # segments forming a crosswalk perimeter box around an unmarked road intersection
+        # (node 1 at (0, 0)), plus a separate short crosswalk near a bike-lane intersection.
+        osm = _make_osm(
+            {
+                1: (0, 0),
+                2: (-100, 0),
+                3: (100, 0),
+                4: (0, -100),
+                5: (0, 100),
+            },
+            [
+                (10, [2, 1, 3], {"highway": "residential", "name": "East 10th Avenue"}),
+                (11, [4, 1, 5], {"highway": "residential", "name": "Ash Street"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(-80, 7), (-8, 7)], route_category="paths", path_subtype="sidepath"),
+                _make_feature([(-8, 7), (6, 9)], route_category="paths", path_subtype="sidepath"),
+                _make_feature([(6, 9), (7, -4)], route_category="paths", path_subtype="sidepath"),
+                _make_feature([(7, -4), (7, -7), (5, -7)], route_category="paths", path_subtype="sidepath"),
+                _make_feature([(5, -7), (-7, -7)], route_category="paths", path_subtype="sidepath"),
+                _make_feature([(-7, -7), (-66, -16)], route_category="paths", path_subtype="sidepath"),
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(stats.get("fallback_endpoints_snapped", 0), 0)
+        center = _pt(0, 0)
+        for feat in out["features"]:
+            coords = feat["geometry"]["coordinates"]
+            # No vertex should be dragged into the (0, 0) street center
+            for lon, lat in coords:
+                self.assertGreater(point_distance_m(lon, lat, center[0], center[1]), 5.0)
+            # No open crosswalk segment should be closed into a triangle
+            self.assertGreater(
+                point_distance_m(coords[0][0], coords[0][1], coords[-1][0], coords[-1][1]),
+                2.0,
+            )
+
+        # Even when the crossroad HAS a bike lane at (0, 0), already-connected crosswalk corners
+        # must NOT starburst into (0, 0) and a single short unattached segment must NOT snap both
+        # ends onto (0, 0).
+        fc_with_lane = {
+            "type": "FeatureCollection",
+            "features": fc["features"]
+            + [
+                _make_feature([(-100, 0), (100, 0)], route_category="lanes"),
+                _make_feature([(-5, 6), (5, 6)], route_category="paths", path_subtype="sidepath"),
+            ],
+        }
+        out2, _stats2 = osm_conflation.run(fc_with_lane, {"osm_data": osm})
+        for feat in out2["features"]:
+            if feat["properties"]["route_category"] != "paths":
+                continue
+            coords = feat["geometry"]["coordinates"]
+            self.assertGreater(
+                point_distance_m(coords[0][0], coords[0][1], coords[-1][0], coords[-1][1]),
+                2.0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
