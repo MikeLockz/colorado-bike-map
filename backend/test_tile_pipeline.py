@@ -650,6 +650,142 @@ class OsmConflationTests(unittest.TestCase):
         total_len = sum(polyline_length_m(f["geometry"]["coordinates"]) for f in out_exc["features"])
         self.assertGreater(total_len, 320.0)
 
+    def test_divided_boulevard_splits_to_z15_dual_carriageways_and_caps_median_at_z14(self):
+        # Divided boulevard: EB oneway at y=-8m (west->east), WB oneway at y=+8m (east->west),
+        # with GIS single median centerline at y=0m.
+        osm = _make_osm(
+            {
+                1: (0, -8),
+                2: (100, -8),
+                3: (200, -8),
+                4: (200, 8),
+                5: (100, 8),
+                6: (0, 8),
+            },
+            [
+                (10, [1, 2, 3], {"highway": "primary", "oneway": "yes", "cycleway:right": "lane"}),
+                (11, [4, 5, 6], {"highway": "primary", "oneway": "yes", "cycleway:right": "lane"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature(
+                    [(0, 0), (200, 0)],
+                    route_category="lanes",
+                    facility_type="On-Street Bike Lane",
+                    label_name="Baseline Rd",
+                    bike_tier=2,
+                )
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(stats.get("divided_boulevard_medians_capped_z14"), 1)
+        self.assertEqual(stats.get("divided_carriageway_z15_features"), 2)
+
+        overview_feats = [f for f in out["features"] if f["properties"].get("divided_overview")]
+        detail_feats = [f for f in out["features"] if f["properties"].get("divided_carriageway")]
+        self.assertEqual(len(overview_feats), 1)
+        self.assertEqual(len(detail_feats), 2)
+
+        # Overview spine retires at z14 and stays centered
+        self.assertEqual(overview_feats[0]["tippecanoe"]["maxzoom"], 14)
+        self.assertEqual(overview_feats[0]["properties"]["lane_side"], "center")
+
+        # Both carriageways appear at z15+, forward-oriented (EB goes +x, WB goes -x), lane_side=right
+        dirs = []
+        for df in detail_feats:
+            self.assertEqual(df["tippecanoe"]["minzoom"], 15)
+            self.assertEqual(df["properties"]["lane_side"], "right")
+            self.assertEqual(df["properties"]["road_class"], "major")
+            self.assertEqual(df["properties"]["onroad_subtype"], "lane")
+            self.assertTrue(df["properties"]["is_oneway"])
+            coords = df["geometry"]["coordinates"]
+            dx = coords[-1][0] - coords[0][0]
+            avg_y = sum((p[1] - LAT0) * M_PER_DEG_LAT for p in coords) / len(coords)
+            dirs.append((round(avg_y), 1 if dx > 0 else -1))
+        self.assertEqual(sorted(dirs), [(-8, 1), (8, -1)])
+
+        # Run through Stages 4 + 5 (overview_select + overview_optimize):
+        # divided_carriageway stays locked at z15 and median keeps maxzoom=14!
+        from tile_pipeline import overview_optimize, overview_select
+
+        sel_out, _ = overview_select.run(out)
+        opt_out, _ = overview_optimize.run(sel_out)
+        opt_details = [f for f in opt_out["features"] if f["properties"].get("divided_carriageway")]
+        opt_overviews = [f for f in opt_out["features"] if f["properties"].get("divided_overview")]
+        self.assertEqual(len(opt_details), 2)
+        self.assertTrue(all(f["tippecanoe"]["minzoom"] == 15 for f in opt_details))
+        self.assertEqual(len(opt_overviews), 1)
+        self.assertEqual(opt_overviews[0]["tippecanoe"]["maxzoom"], 14)
+
+    def test_onroad_subtype_sharrow_vs_quiet_and_oneway_lane_side_preservation(self):
+        # 1. Designated route on residential street WITHOUT sharrow -> quiet_route
+        # 2. Designated route on residential street WITH cycleway=shared_lane -> sharrow
+        # 3. Oneway=-1 street with cycleway:left=lane -> normalized forward with lane_side=right
+        # 4. Two-way secondary street with cycleway:both=lane -> lane_side=both, road_class=major
+        # 5. Multi-segment oneway=yes chain preserves forward u -> v direction through coalescing
+        osm = _make_osm(
+            {
+                1: (0, 0),
+                2: (150, 0),
+                3: (0, 60),
+                4: (150, 60),
+                5: (0, 120),
+                6: (150, 120),
+                7: (0, 180),
+                8: (150, 180),
+                9: (200, 240),
+                10: (100, 240),
+                11: (0, 240),
+                12: (100, 290),  # side street creating degree-3 node at 10 to test split + coalesce
+            },
+            [
+                (100, [1, 2], {"highway": "residential"}),
+                (101, [3, 4], {"highway": "residential", "cycleway": "shared_lane"}),
+                (102, [5, 6], {"highway": "tertiary", "oneway": "-1", "cycleway:left": "lane"}),
+                (103, [7, 8], {"highway": "secondary", "cycleway:both": "lane"}),
+                (104, [9, 10, 11], {"highway": "secondary", "oneway": "yes", "cycleway:right": "track"}),
+                (105, [10, 12], {"highway": "residential"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 0), (150, 0)], route_category="designated", facility_type="Designated Bike Route", label_name="Quiet St"),
+                _make_feature([(0, 60), (150, 60)], route_category="designated", facility_type="Designated Bike Route", label_name="Sharrow St"),
+                _make_feature([(0, 120), (150, 120)], route_category="lanes", facility_type="On-Street Bike Lane", label_name="Reverse Oneway"),
+                _make_feature([(0, 180), (150, 180)], route_category="lanes", facility_type="On-Street Bike Lane", label_name="TwoWay Major"),
+                _make_feature([(200, 240), (0, 240)], route_category="protected", facility_type="Protected Bike Lane", label_name="WB Protected"),
+            ],
+        }
+        out, _ = osm_conflation.run(fc, {"osm_data": osm})
+        by_lbl = {f["properties"]["label_name"]: f for f in out["features"]}
+
+        self.assertEqual(by_lbl["Quiet St"]["properties"]["onroad_subtype"], "quiet_route")
+        self.assertEqual(by_lbl["Quiet St"]["properties"]["lane_side"], "center")
+        self.assertEqual(by_lbl["Quiet St"]["properties"]["road_class"], "minor")
+
+        self.assertEqual(by_lbl["Sharrow St"]["properties"]["onroad_subtype"], "sharrow")
+        self.assertEqual(by_lbl["Sharrow St"]["properties"]["lane_side"], "center")
+
+        # oneway=-1 normalized to east->west (dx < 0) and cycleway:left swapped to lane_side=right!
+        rev_f = by_lbl["Reverse Oneway"]
+        self.assertEqual(rev_f["properties"]["lane_side"], "right")
+        self.assertTrue(rev_f["properties"]["is_oneway"])
+        self.assertLess(rev_f["geometry"]["coordinates"][-1][0], rev_f["geometry"]["coordinates"][0][0])
+
+        self.assertEqual(by_lbl["TwoWay Major"]["properties"]["lane_side"], "both")
+        self.assertEqual(by_lbl["TwoWay Major"]["properties"]["road_class"], "major")
+        self.assertFalse(by_lbl["TwoWay Major"]["properties"]["is_oneway"])
+
+        # WB Protected split at node 10 and coalesced strictly forward (200 -> 0, dx < 0)
+        wb_f = by_lbl["WB Protected"]
+        self.assertEqual(wb_f["properties"]["onroad_subtype"], "protected")
+        self.assertEqual(wb_f["properties"]["lane_side"], "right")
+        self.assertTrue(wb_f["properties"]["is_oneway"])
+        self.assertLess(wb_f["geometry"]["coordinates"][-1][0], wb_f["geometry"]["coordinates"][0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

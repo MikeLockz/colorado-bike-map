@@ -223,9 +223,15 @@ private final class DraggablePinAnnotationView: MLNAnnotationView {
 struct MapLibreMapView: UIViewRepresentable {
     static let bikeRouteLayerIDs: Set<String> = [
         "bike-routes-designated",
+        "bike-routes-sharrows-band",
+        "bike-routes-sharrows",
         "bike-routes-lanes-casing",
         "bike-routes-lanes",
+        "bike-routes-lanes-opposite",
+        "bike-routes-protected-barrier",
+        "bike-routes-protected-barrier-opposite",
         "bike-routes-protected",
+        "bike-routes-protected-opposite",
         "bike-routes-connectors",
         "bike-routes-soft-trails",
         "bike-routes-sidepaths",
@@ -390,7 +396,10 @@ struct MapLibreMapView: UIViewRepresentable {
             if let feature = features.first {
                 let attrs = feature.attributes
                 let name = (attrs["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let facility = (attrs["FACILITYTYPE"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let onroadSubtype = (attrs["onroad_subtype"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let facility = onroadSubtype == "sharrow"
+                    ? "Shared Lane (Sharrow)"
+                    : (attrs["FACILITYTYPE"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let category = (attrs["route_category"] as? String) ?? "other"
                 let inspected = InspectedBikeRoute(
                     name: (name?.isEmpty == false ? name! : "Official Bike Route"),
@@ -582,8 +591,8 @@ struct MapLibreMapView: UIViewRepresentable {
         // MARK: - Style Layers
 
         func syncBikeRoutesVisibility(in style: MLNStyle) {
-            for layerID in MapLibreMapView.bikeRouteLayerIDs {
-                style.layer(withIdentifier: layerID)?.isVisible = parent.showOfficialRoutes
+            for layer in style.layers where layer.identifier.hasPrefix("bike-routes-") || MapLibreMapView.bikeRouteLayerIDs.contains(layer.identifier) {
+                layer.isVisible = parent.showOfficialRoutes
             }
         }
 
@@ -870,8 +879,8 @@ struct MapLibreHistoryPreviewView: UIViewRepresentable {
 
         func mapView(_ mapView: MLNMapView, didFinishLoading style: MLNStyle) {
             styleLoaded = true
-            for layerID in MapLibreMapView.bikeRouteLayerIDs {
-                style.layer(withIdentifier: layerID)?.isVisible = false
+            for layer in style.layers where layer.identifier.hasPrefix("bike-routes-") || MapLibreMapView.bikeRouteLayerIDs.contains(layer.identifier) {
+                layer.isVisible = false
             }
             applyRoute(to: style)
             fitCamera(on: mapView)

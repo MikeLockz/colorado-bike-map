@@ -764,6 +764,9 @@ def apply_multiscale_corridor_generalization(
         if len(coords) < 2:
             passthrough.append((orig_idx, 0, feat))
             continue
+        if props.get("divided_carriageway"):
+            passthrough.append((orig_idx, 0, feat))
+            continue
 
         try:
             tier = int(props.get("bike_tier") or 4)

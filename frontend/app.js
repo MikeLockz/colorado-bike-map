@@ -64,9 +64,15 @@ const MAP_THEME_KEY = "colorado_bike_map_theme";
 const VALID_MAP_THEMES = new Set(["dark", "daylight"]);
 const OFFICIAL_BIKE_ROUTE_LAYER_IDS = [
     "bike-routes-designated",
+    "bike-routes-sharrows-band",
+    "bike-routes-sharrows",
     "bike-routes-lanes-casing",
     "bike-routes-lanes",
+    "bike-routes-lanes-opposite",
+    "bike-routes-protected-barrier",
+    "bike-routes-protected-barrier-opposite",
     "bike-routes-protected",
+    "bike-routes-protected-opposite",
     "bike-routes-connectors",
     "bike-routes-soft-trails",
     "bike-routes-sidepaths",
@@ -934,9 +940,12 @@ function initMapThemeControls() {
 
 function formatBikeRouteTooltipHtml(props) {
     const rawName = (props?.name || "Official Bike Route").trim();
-    const rawType = (props?.FACILITYTYPE || props?.route_category || "Bike Route")
-        .replace(/_/g, " ")
-        .replace(/\b\w/g, (c) => c.toUpperCase());
+    const subtype = (props?.onroad_subtype || "").trim().toLowerCase();
+    const rawType = subtype === "sharrow"
+        ? "Shared Lane (Sharrow)"
+        : (props?.FACILITYTYPE || props?.route_category || "Bike Route")
+            .replace(/_/g, " ")
+            .replace(/\b\w/g, (c) => c.toUpperCase());
     return `<strong>${escapeHtml(rawName)}</strong><br>Designation: ${escapeHtml(rawType)}`;
 }
 

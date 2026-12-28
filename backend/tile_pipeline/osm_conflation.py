@@ -126,6 +126,30 @@ _LINK_HIGHWAYS: frozenset[str] = frozenset({
     "tertiary_link",
 })
 
+_MAJOR_ROAD_HIGHWAYS: frozenset[str] = frozenset({
+    "trunk",
+    "trunk_link",
+    "primary",
+    "primary_link",
+    "secondary",
+    "secondary_link",
+    "tertiary",
+    "tertiary_link",
+})
+
+_DEDICATED_CYCLEWAY_VALUES: frozenset[str] = frozenset({
+    "lane",
+    "track",
+    "shoulder",
+    "opposite_lane",
+    "opposite_track",
+})
+
+_SHARROW_CYCLEWAY_VALUES: frozenset[str] = frozenset({
+    "shared_lane",
+    "share_busway",
+})
+
 _ROAD_HIGHWAYS: frozenset[str] = frozenset({
     "trunk",
     "trunk_link",
@@ -291,6 +315,11 @@ class _OsmEdge:
         "oneway",
         "is_link",
         "layer",
+        "road_class",
+        "cycleway",
+        "cycleway_left",
+        "cycleway_right",
+        "cycleway_both",
         "u",
         "v",
         "node_ids",
@@ -313,6 +342,10 @@ class _OsmEdge:
         layer: int,
         node_ids: list[int],
         coords: list[list[float]],
+        cycleway: str = "",
+        cycleway_left: str = "",
+        cycleway_right: str = "",
+        cycleway_both: str = "",
     ):
         self.edge_id = edge_id
         self.way_id = way_id
@@ -322,6 +355,15 @@ class _OsmEdge:
         self.oneway = oneway
         self.is_link = highway in _LINK_HIGHWAYS
         self.layer = layer
+        self.road_class = (
+            ("major" if highway in _MAJOR_ROAD_HIGHWAYS else "minor")
+            if way_class == "road"
+            else ""
+        )
+        self.cycleway = cycleway
+        self.cycleway_left = cycleway_left
+        self.cycleway_right = cycleway_right
+        self.cycleway_both = cycleway_both
         self.u = node_ids[0]
         self.v = node_ids[-1]
         self.node_ids = node_ids
@@ -364,7 +406,7 @@ class _OsmWayGraph:
     def load_elements(self, payloads: list[dict]) -> None:
         nodes: dict[int, tuple[float, float]] = {}
         seen_ways: set[int] = set()
-        kept_ways: list[tuple[int, str, str, str, bool, int, list[int]]] = []
+        kept_ways: list[tuple[int, str, str, str, bool, int, str, str, str, str, list[int]]] = []
 
         for data in payloads:
             elements = data.get("elements") or ()
@@ -396,8 +438,28 @@ class _OsmWayGraph:
                 fw = str(tags.get("footway") or "").strip().lower()
                 ow_raw = str(tags.get("oneway") or "").strip().lower()
                 oneway = ow_raw in {"yes", "1", "true", "-1"}
+                cw = str(tags.get("cycleway") or "").strip().lower()
+                cw_l = str(tags.get("cycleway:left") or "").strip().lower()
+                cw_r = str(tags.get("cycleway:right") or "").strip().lower()
+                cw_b = str(tags.get("cycleway:both") or "").strip().lower()
+                if ow_raw == "-1":
+                    # Normalize reverse oneway so u -> v always matches traffic direction
+                    raw_nds = list(reversed(raw_nds))
+                    cw_l, cw_r = cw_r, cw_l
                 layer = _parse_osm_layer(tags)
-                kept_ways.append((wid if wid is not None else len(kept_ways), wclass, hw, fw, oneway, layer, raw_nds))
+                kept_ways.append((
+                    wid if wid is not None else len(kept_ways),
+                    wclass,
+                    hw,
+                    fw,
+                    oneway,
+                    layer,
+                    cw,
+                    cw_l,
+                    cw_r,
+                    cw_b,
+                    raw_nds,
+                ))
                 self.raw_ways_kept += 1
 
         self.nodes = nodes
@@ -405,11 +467,11 @@ class _OsmWayGraph:
             return
 
         node_ref_count: Counter = Counter()
-        for _wid, _wclass, _hw, _fw, _ow, _layer, nds in kept_ways:
+        for _wid, _wclass, _hw, _fw, _ow, _layer, _cw, _cwl, _cwr, _cwb, nds in kept_ways:
             for nid in nds:
                 node_ref_count[nid] += 1
 
-        for wid, wclass, hw, fw, oneway, layer, nds in kept_ways:
+        for wid, wclass, hw, fw, oneway, layer, cw, cw_l, cw_r, cw_b, nds in kept_ways:
             n_len = len(nds)
             split_indices = [0]
             for idx in range(1, n_len - 1):
@@ -425,7 +487,21 @@ class _OsmWayGraph:
                 if polyline_length_m(coords) < 0.5:
                     continue
                 eid = len(self.edges)
-                edge = _OsmEdge(eid, wid, wclass, hw, fw, oneway, layer, sub_nds, coords)
+                edge = _OsmEdge(
+                    eid,
+                    wid,
+                    wclass,
+                    hw,
+                    fw,
+                    oneway,
+                    layer,
+                    sub_nds,
+                    coords,
+                    cycleway=cw,
+                    cycleway_left=cw_l,
+                    cycleway_right=cw_r,
+                    cycleway_both=cw_b,
+                )
                 self.edges.append(edge)
                 self.node_edges[edge.u].append(eid)
                 self.node_edges[edge.v].append(eid)
@@ -638,6 +714,145 @@ class _OsmWayGraph:
                 best_res = (eid, s_val, perp)
         return best_res
 
+    def match_divided_pair(
+        self,
+        lon: float,
+        lat: float,
+        tx: float,
+        ty: float,
+        max_dist_m: float,
+        min_alignment: float,
+        *,
+        expected_layer: int = 0,
+    ) -> tuple[tuple[int, float], tuple[int, float]] | None:
+        """If sample straddles opposing oneway=yes carriageways, return ((left_eid, s), (right_eid, s))."""
+        grid = self.grids["road"]
+        if not grid:
+            return None
+        inv = self.inv_cell
+        cx = int(math.floor(lon * inv))
+        cy = int(math.floor(lat * inv))
+        edges = self.edges
+
+        left_best: tuple[float, int, float, float, float] | None = None
+        right_best: tuple[float, int, float, float, float] | None = None
+        has_close_twoway = False
+
+        for dcx in (-1, 0, 1):
+            for dcy in (-1, 0, 1):
+                bucket = grid.get((cx + dcx, cy + dcy))
+                if not bucket:
+                    continue
+                for x1, y1, x2, y2, otx, oty, s_base, seg_len, eid in bucket:
+                    dot_dir = tx * otx + ty * oty
+                    if abs(dot_dir) < min_alignment:
+                        continue
+                    sx = scale_x(0.5 * (lat + y1))
+                    vx = (lon - x1) * sx
+                    vy = (lat - y1) * 110540.0
+                    signed_lat = vx * (-ty) + vy * tx
+                    perp = abs(vx * (-oty) + vy * otx)
+                    if perp > max_dist_m:
+                        continue
+                    along = vx * otx + vy * oty
+                    slack = min(4.0, 0.25 * perp)
+                    if along < -slack or along > seg_len + slack:
+                        continue
+                    e = edges[eid]
+                    if e.is_link:
+                        continue
+                    if not e.oneway:
+                        if perp <= 12.0:
+                            has_close_twoway = True
+                        continue
+                    if perp < 4.0 or perp > max_dist_m:
+                        continue
+                    t_clamped = max(0.0, min(1.0, along / seg_len)) if seg_len > 1e-6 else 0.0
+                    s_val = s_base + t_clamped * seg_len
+                    score = perp + (10.0 if e.layer != expected_layer else 0.0)
+                    if signed_lat > 3.0:
+                        if left_best is None or score < left_best[0]:
+                            left_best = (score, eid, s_val, otx, oty)
+                    elif signed_lat < -3.0:
+                        if right_best is None or score < right_best[0]:
+                            right_best = (score, eid, s_val, otx, oty)
+
+        if has_close_twoway or left_best is None or right_best is None:
+            return None
+        if left_best[1] == right_best[1]:
+            return None
+        # Confirm opposing traffic directions (divided boulevard, not two parallel same-way lanes)
+        if left_best[3] * right_best[3] + left_best[4] * right_best[4] > -0.50:
+            return None
+        return ((left_best[1], left_best[2]), (right_best[1], right_best[2]))
+
+    def match_opposing_carriageway(
+        self,
+        edge: _OsmEdge,
+        lon: float,
+        lat: float,
+        tx: float,
+        ty: float,
+        *,
+        min_perp_m: float = 4.0,
+        max_perp_m: float = 24.0,
+        min_alignment: float = 0.80,
+    ) -> tuple[int, float] | None:
+        """For a oneway=yes carriageway sample, find the opposing divided partner to its left."""
+        if not edge.oneway or edge.way_class != "road" or edge.is_link:
+            return None
+        grid = self.grids["road"]
+        if not grid:
+            return None
+        inv = self.inv_cell
+        cx = int(math.floor(lon * inv))
+        cy = int(math.floor(lat * inv))
+        edges = self.edges
+
+        best: tuple[float, int, float] | None = None
+        for dcx in (-1, 0, 1):
+            for dcy in (-1, 0, 1):
+                bucket = grid.get((cx + dcx, cy + dcy))
+                if not bucket:
+                    continue
+                for x1, y1, x2, y2, otx, oty, s_base, seg_len, eid in bucket:
+                    if eid == edge.edge_id:
+                        continue
+                    # Must travel in OPPOSING direction (dot <= -min_alignment)
+                    if tx * otx + ty * oty > -min_alignment:
+                        continue
+                    e = edges[eid]
+                    if not e.oneway or e.is_link or e.layer != edge.layer:
+                        continue
+                    if e.road_class != edge.road_class:
+                        continue
+                    # Respect explicit OSM cycleway=no on the opposing carriageway
+                    if e.cycleway == "no" and e.cycleway_right in ("", "no") and e.cycleway_left in ("", "no"):
+                        continue
+                    sx = scale_x(0.5 * (lat + y1))
+                    vx = (lon - x1) * sx
+                    vy = (lat - y1) * 110540.0
+                    # Signed lateral offset of partner relative to `edge`'s forward tangent:
+                    # In right-hand traffic, the opposing carriageway sits to the LEFT of `edge`
+                    # so `edge` sits to the LEFT of the partner too -> signed_lat < 0 from edge's
+                    # point of view relative to partner's point:
+                    # Vector from sample (lon,lat) to partner (x1,y1) is (-vx, -vy); left of (tx,ty) is (-ty, tx).
+                    partner_left_offset = (-vx) * (-ty) + (-vy) * tx
+                    if partner_left_offset < min_perp_m or partner_left_offset > max_perp_m:
+                        continue
+                    perp = abs(vx * (-oty) + vy * otx)
+                    if perp < min_perp_m or perp > max_perp_m:
+                        continue
+                    along = vx * otx + vy * oty
+                    slack = min(4.0, 0.25 * perp)
+                    if along < -slack or along > seg_len + slack:
+                        continue
+                    t_clamped = max(0.0, min(1.0, along / seg_len)) if seg_len > 1e-6 else 0.0
+                    s_val = s_base + t_clamped * seg_len
+                    if best is None or perp < best[0]:
+                        best = (perp, eid, s_val)
+        return (best[1], best[2]) if best is not None else None
+
 
 def _subdivide_gis_line(
     coords: list,
@@ -813,10 +1028,86 @@ def _fallback_layer(props: dict) -> int:
     return 0
 
 
+def _enrich_onroad_display_props(props: dict, edge: _OsmEdge) -> dict:
+    """Attach road-aligned display attributes (onroad_subtype, lane_side, road_class, is_oneway)."""
+    cat = str(props.get("route_category") or "")
+    if edge.way_class != "road" or cat not in ONSTREET_CATEGORIES:
+        return props
+
+    fac_type = str(props.get("FACILITYTYPE") or "").strip().lower()
+    cw_vals = (edge.cycleway, edge.cycleway_left, edge.cycleway_right, edge.cycleway_both)
+    has_sharrow_tag = any(v in _SHARROW_CYCLEWAY_VALUES for v in cw_vals)
+
+    if cat == "protected":
+        subtype = "protected"
+    elif cat == "lanes":
+        subtype = "lane"
+    else:
+        if has_sharrow_tag or edge.highway in _MAJOR_ROAD_HIGHWAYS:
+            subtype = "sharrow"
+        else:
+            subtype = "quiet_route"
+
+    if subtype in ("sharrow", "quiet_route"):
+        lane_side = "center"
+    else:
+        has_l = edge.cycleway_left in _DEDICATED_CYCLEWAY_VALUES
+        has_r = edge.cycleway_right in _DEDICATED_CYCLEWAY_VALUES
+        has_b = edge.cycleway_both in _DEDICATED_CYCLEWAY_VALUES
+        has_any = edge.cycleway in _DEDICATED_CYCLEWAY_VALUES
+        is_contraflow = "contra" in fac_type or edge.cycleway_left in ("opposite_lane", "opposite_track")
+
+        if edge.oneway:
+            if is_contraflow and not (has_r and not has_l):
+                lane_side = "left"
+            elif (has_l and has_r) or has_b:
+                lane_side = "both"
+            elif has_l and not has_r:
+                lane_side = "left"
+            else:
+                lane_side = "right"
+        else:
+            if has_l and not has_r and not has_b and not has_any:
+                lane_side = "left"
+            elif has_r and not has_l and not has_b and not has_any:
+                lane_side = "right"
+            else:
+                lane_side = "both"
+
+    props["onroad_subtype"] = subtype
+    props["lane_side"] = lane_side
+    props["road_class"] = edge.road_class
+    props["is_oneway"] = bool(edge.oneway)
+    return props
+
+
+def _enrich_onroad_fallback_props(props: dict) -> dict:
+    """Attach safe centered defaults for unmatched on-street GIS fallback / median overview lines."""
+    cat = str(props.get("route_category") or "")
+    if cat not in ONSTREET_CATEGORIES:
+        return props
+    if cat == "protected":
+        subtype = "protected"
+    elif cat == "lanes":
+        subtype = "lane"
+    else:
+        subtype = "quiet_route"
+    props.setdefault("onroad_subtype", subtype)
+    props["lane_side"] = "center"
+    props.setdefault("road_class", "")
+    props["is_oneway"] = False
+    return props
+
+
 def _display_coalesce_key(props: dict, minzoom: int) -> tuple:
     return (
         str(props.get("route_category") or ""),
         str(props.get("path_subtype") or ""),
+        str(props.get("onroad_subtype") or ""),
+        str(props.get("lane_side") or ""),
+        str(props.get("road_class") or ""),
+        bool(props.get("is_oneway")),
+        bool(props.get("divided_carriageway")),
         str(props.get("featured_route") or ""),
         str(props.get("featured_tier") or ""),
         str(props.get("featured_color") or ""),
@@ -1290,6 +1581,7 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             if len(active) > 1:
                 stats["agency_overlap_merges"] += len(active) - 1
             merged_props, mz = _merge_claim_properties([p for p, _ in active], min_zoom=min_zoom, layer_name=layer_name)
+            _enrich_onroad_display_props(merged_props, edge)
             elem_spans.append({
                 "edge_id": eid,
                 "s0": a,
@@ -1501,12 +1793,13 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         stats["intersection_gaps_bridged"] += 1
         for beid in path_eids:
             bedge = osm.edges[beid]
+            b_edge_props = _enrich_onroad_display_props(dict(b_props), bedge)
             sp_b = {
                 "edge_id": beid,
                 "s0": 0.0,
                 "s1": bedge.length_m,
                 "full_edge": True,
-                "props": dict(b_props),
+                "props": b_edge_props,
                 "minzoom": b_mz,
                 "bridged": True,
                 "max_gis_len": 0.0,
@@ -1571,6 +1864,7 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
 
         for beid, tj_props, tj_mz in tj_bridges:
             bedge = osm.edges[beid]
+            _enrich_onroad_display_props(tj_props, bedge)
             sp_b = {
                 "edge_id": beid,
                 "s0": 0.0,
@@ -1732,7 +2026,477 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                     pinned_nodes.add(nid)
 
         fb_feat["geometry"]["coordinates"] = coords
+        _enrich_onroad_fallback_props(fb_feat["properties"])
         snapped_fallbacks.append(fb_feat)
+
+    # 5b. Divided-boulevard z15+ dual-carriageway expansion:
+    #     For on-street median centerlines preserved by the median guard, keep the single
+    #     median spine for z8-z14 (tippecanoe.maxzoom=14) and emit both opposing oneway=yes
+    #     OSM carriageways at z15+ (tippecanoe.minzoom=15) strictly forward-oriented so
+    #     MapLibre line-offset places dedicated bike lanes cleanly on each outer curb!
+    divided_edge_claims: dict[int, list[tuple[float, float, dict, float]]] = defaultdict(list)
+    for fb_feat in snapped_fallbacks:
+        fb_props = fb_feat["properties"]
+        if str(fb_props.get("route_category") or "") not in ONSTREET_CATEGORIES:
+            continue
+        fb_coords = fb_feat["geometry"]["coordinates"]
+        if len(fb_coords) < 2:
+            continue
+        sub_pts_d, samples_d = _subdivide_gis_line(fb_coords, sample_step_m=sample_step_m)
+        if not samples_d:
+            continue
+        fb_len = sum(s[4] for s in samples_d)
+        if fb_len < 12.0:
+            continue
+        fb_layer = _fallback_layer(fb_props)
+
+        pair_matches: list[tuple[tuple[int, float], tuple[int, float]] | None] = []
+        matched_len = 0.0
+        for mlon, mlat, tx, ty, slen in samples_d:
+            pair = osm.match_divided_pair(
+                mlon,
+                mlat,
+                tx,
+                ty,
+                max_dist_m=road_radius_m,
+                min_alignment=min_alignment,
+                expected_layer=fb_layer,
+            )
+            pair_matches.append(pair)
+            if pair is not None:
+                matched_len += slen
+
+        if matched_len < 20.0 or (matched_len / fb_len) < 0.50:
+            continue
+
+        # Collect per-side runs and record z15+ claims on both opposing carriageways
+        claimed_sides = 0
+        for side_idx in (0, 1):
+            side_runs: list[tuple[int, list[float], int, int]] = []
+            i = 0
+            n_d = len(pair_matches)
+            while i < n_d:
+                if pair_matches[i] is None:
+                    i += 1
+                    continue
+                eid_cur = pair_matches[i][side_idx][0]
+                s_vals = [pair_matches[i][side_idx][1]]
+                j = i + 1
+                while j < n_d and pair_matches[j] is not None and pair_matches[j][side_idx][0] == eid_cur:
+                    s_vals.append(pair_matches[j][side_idx][1])
+                    j += 1
+                side_runs.append((eid_cur, s_vals, i, j))
+                i = j
+
+            side_added = False
+            for r_i, (eid_cur, s_vals, i0, i1) in enumerate(side_runs):
+                if eid_cur in spans_by_edge:
+                    side_added = True
+                    continue
+                edge = osm.edges[eid_cur]
+                for v_pt in (sub_pts_d[i0], sub_pts_d[i1]):
+                    d_v, s_v, _cl, _ct = project_point_onto_polyline(edge.coords, edge.cum_lens, v_pt[0], v_pt[1])
+                    if d_v <= road_radius_m + 8.0:
+                        s_vals.append(s_v)
+                s_min = max(0.0, min(s_vals))
+                s_max = min(edge.length_m, max(s_vals))
+                if edge.length_m <= 20.0:
+                    s_min, s_max = 0.0, edge.length_m
+                elif s_max - s_min < 2.0:
+                    s_min = max(0.0, s_min - 1.5)
+                    s_max = min(edge.length_m, s_max + 1.5)
+                divided_edge_claims[eid_cur].append((s_min, s_max, dict(fb_props), fb_len))
+                side_added = True
+
+                # Bridge short 1-2 edge intersection gaps along the same oneway carriageway
+                if r_i + 1 < len(side_runs):
+                    eid_nxt = side_runs[r_i + 1][0]
+                    if eid_nxt != eid_cur:
+                        e_cur = osm.edges[eid_cur]
+                        e_nxt = osm.edges[eid_nxt]
+                        bridge_ids = osm.find_osm_path_within(e_cur, e_nxt, max_dist_m=max_bridge_gap_m)
+                        if bridge_ids:
+                            for beid in bridge_ids:
+                                if beid in spans_by_edge:
+                                    continue
+                                bedge = osm.edges[beid]
+                                if bedge.way_class == "road" and bedge.oneway and not bedge.is_link:
+                                    divided_edge_claims[beid].append((0.0, bedge.length_m, dict(fb_props), fb_len))
+            if side_added:
+                claimed_sides += 1
+
+        if claimed_sides == 2:
+            # Overview median spine retires cleanly at z14; z15+ renders the dual carriageways
+            tip_fb = dict(fb_feat.get("tippecanoe") or {})
+            tip_fb["layer"] = tip_fb.get("layer") or layer_name
+            tip_fb["maxzoom"] = 14
+            fb_feat["tippecanoe"] = tip_fb
+            fb_props["divided_overview"] = True
+            stats["divided_boulevard_medians_capped_z14"] += 1
+
+    # 5b-ii. Mirror primary oneway=yes spans on divided boulevards onto their opposing partner
+    #        carriageway at z15+ when GIS snapped to only one side of a divided road (e.g. Baseline Rd,
+    #        South Boulder Rd, Sheridan Blvd, Erie Pkwy), keeping both carriageways continuous!
+    for eid, sps in spans_by_edge.items():
+        edge = osm.edges[eid]
+        if edge.way_class != "road" or not edge.oneway or edge.is_link:
+            continue
+        for sp in sps:
+            sp_props = sp["props"]
+            if str(sp_props.get("route_category") or "") not in ONSTREET_CATEGORIES:
+                continue
+            sp_coords = (
+                edge.coords
+                if sp["full_edge"]
+                else slice_polyline_by_distance(edge.coords, edge.cum_lens, sp["s0"], sp["s1"])
+            )
+            if len(sp_coords) < 2:
+                continue
+            sub_pts_o, samples_o = _subdivide_gis_line(sp_coords, sample_step_m=sample_step_m)
+            if not samples_o:
+                continue
+            opp_hits: list[tuple[int, float] | None] = []
+            for mlon, mlat, tx, ty, _slen in samples_o:
+                opp_hits.append(
+                    osm.match_opposing_carriageway(
+                        edge,
+                        mlon,
+                        mlat,
+                        tx,
+                        ty,
+                        min_perp_m=4.0,
+                        max_perp_m=24.0,
+                        min_alignment=min_alignment,
+                    )
+                )
+            i = 0
+            n_o = len(opp_hits)
+            while i < n_o:
+                if opp_hits[i] is None:
+                    i += 1
+                    continue
+                oeid = opp_hits[i][0]
+                s_vals = [opp_hits[i][1]]
+                j = i + 1
+                while j < n_o and opp_hits[j] is not None and opp_hits[j][0] == oeid:
+                    s_vals.append(opp_hits[j][1])
+                    j += 1
+                if oeid not in spans_by_edge:
+                    oedge = osm.edges[oeid]
+                    for v_pt in (sub_pts_o[i], sub_pts_o[j]):
+                        d_v, s_v, _cl, _ct = project_point_onto_polyline(oedge.coords, oedge.cum_lens, v_pt[0], v_pt[1])
+                        if d_v <= 26.0:
+                            s_vals.append(s_v)
+                    s_min = max(0.0, min(s_vals))
+                    s_max = min(oedge.length_m, max(s_vals))
+                    if oedge.length_m <= 20.0:
+                        s_min, s_max = 0.0, oedge.length_m
+                    elif s_max - s_min < 2.0:
+                        s_min = max(0.0, s_min - 1.5)
+                        s_max = min(oedge.length_m, s_max + 1.5)
+                    divided_edge_claims[oeid].append((s_min, s_max, dict(sp_props), edge.length_m))
+                    stats["divided_opposing_mirrors_added"] += 1
+                i = j
+
+    divided_detail_features: list[dict] = []
+    if divided_edge_claims:
+        div_spans_by_edge: dict[int, list[dict]] = defaultdict(list)
+        for eid, claims in sorted(divided_edge_claims.items()):
+            edge = osm.edges[eid]
+            resolved = _resolve_claim_group(eid, edge, claims)
+            for sp in resolved:
+                sp["props"].pop("divided_overview", None)
+                sp["props"]["divided_carriageway"] = True
+                sp["minzoom"] = 15
+                div_spans_by_edge[eid].append(sp)
+
+        # 5c. Cross-feature forward intersection bridging along oneway=yes carriageways
+        #     (up to 3 edges / <= 80 m across wide divided-boulevard intersections & turn bays,
+        #     connecting into either another divided carriageway span or an existing primary road span).
+        div_start_at: dict[int, list[tuple[int, dict]]] = defaultdict(list)
+        div_end_at: dict[int, list[tuple[int, dict]]] = defaultdict(list)
+        for eid, sps in div_spans_by_edge.items():
+            e = osm.edges[eid]
+            for sp in sps:
+                if sp["s0"] <= 1e-3:
+                    div_start_at[e.u].append((eid, sp))
+                if e.length_m - sp["s1"] <= 1e-3:
+                    div_end_at[e.v].append((eid, sp))
+
+        # Also index primary road spans (which may touch the divided road where the median ends)
+        prim_road_at_node: dict[int, list[tuple[int, dict]]] = defaultdict(list)
+        for eid, sps in spans_by_edge.items():
+            e = osm.edges[eid]
+            if e.way_class != "road":
+                continue
+            for sp in sps:
+                if sp["s0"] <= 1e-3:
+                    prim_road_at_node[e.u].append((eid, sp))
+                if e.length_m - sp["s1"] <= 1e-3:
+                    prim_road_at_node[e.v].append((eid, sp))
+
+        div_bridge_max_m = 80.0
+        div_bridge_max_edges = 5
+        div_bridges: list[tuple[list[int], dict]] = []
+        div_bridged_eids: set[int] = set()
+
+        for n_from, end_items in list(div_end_at.items()):
+            if n_from in div_start_at or n_from in prim_road_at_node:
+                continue  # already cleanly connected forward
+            for eid_a, sp_a in end_items:
+                edge_a = osm.edges[eid_a]
+                # _outward_tangent(..., at_end=True) points forward along u -> v out of v!
+                fwd_a = edge_a.end_tangent
+                if fwd_a == (0.0, 0.0):
+                    continue
+                n_from_lon, n_from_lat = osm.nodes[n_from]
+                sx = scale_x(n_from_lat)
+
+                # BFS forward along oneway=yes road edges (u -> v) up to 3 hops / 80 m
+                best_path: tuple[float, list[int]] | None = None
+                frontier: list[tuple[int, float, list[int], set[int]]] = [(n_from, 0.0, [], {n_from})]
+                for _depth in range(div_bridge_max_edges):
+                    next_frontier = []
+                    for cur_n, cur_len, path_eids, vis_n in frontier:
+                        for beid in osm.node_class_edges.get(("road", cur_n), ()):
+                            if beid in spans_by_edge or beid in div_spans_by_edge or beid in div_bridged_eids:
+                                continue
+                            be = osm.edges[beid]
+                            if not be.oneway or be.u != cur_n or be.is_link:
+                                continue
+                            if abs(be.layer - edge_a.layer) > 0:
+                                continue
+                            # Step forward tangent at u is -start_tangent (since start_tangent points outward/backwards)
+                            step_dir = (-be.start_tangent[0], -be.start_tangent[1])
+                            if fwd_a[0] * step_dir[0] + fwd_a[1] * step_dir[1] < 0.45:
+                                continue
+                            tot_len = cur_len + be.length_m
+                            if tot_len > div_bridge_max_m:
+                                continue
+                            nxt_n = be.v
+                            if nxt_n in vis_n:
+                                continue
+                            new_path = path_eids + [beid]
+
+                            # Check if nxt_n lands on a compatible forward divided span or primary road span
+                            hit_target = False
+                            for _teid, tsp in div_start_at.get(nxt_n, ()):
+                                if _spans_compatible_for_bridge(sp_a["props"], tsp["props"]):
+                                    te = osm.edges[_teid]
+                                    fwd_b = (-te.start_tangent[0], -te.start_tangent[1])
+                                    if fwd_a[0] * fwd_b[0] + fwd_a[1] * fwd_b[1] >= 0.50:
+                                        hit_target = True
+                                        break
+                            if not hit_target:
+                                for _teid, tsp in prim_road_at_node.get(nxt_n, ()):
+                                    if _spans_compatible_for_bridge(sp_a["props"], tsp["props"]):
+                                        hit_target = True
+                                        break
+
+                            if hit_target:
+                                tlon, tlat = osm.nodes[nxt_n]
+                                dx = (tlon - n_from_lon) * sx
+                                dy = (tlat - n_from_lat) * 110540.0
+                                chord = math.hypot(dx, dy)
+                                if chord > 1e-4 and (fwd_a[0] * dx + fwd_a[1] * dy) / chord >= 0.55:
+                                    if best_path is None or tot_len < best_path[0]:
+                                        best_path = (tot_len, new_path)
+                            else:
+                                next_frontier.append((nxt_n, tot_len, new_path, vis_n | {nxt_n}))
+                    frontier = next_frontier
+                    if not frontier:
+                        break
+
+                if best_path is not None:
+                    _blen, path_eids = best_path
+                    if not any(pe in div_bridged_eids or pe in div_spans_by_edge or pe in spans_by_edge for pe in path_eids):
+                        div_bridges.append((path_eids, dict(sp_a["props"])))
+                        div_bridged_eids.update(path_eids)
+
+        # Also bridge backward from dangling divided starts (u) into nearby primary road spans
+        for n_to, start_items in list(div_start_at.items()):
+            if n_to in div_end_at or n_to in prim_road_at_node:
+                continue
+            for eid_b, sp_b in start_items:
+                edge_b = osm.edges[eid_b]
+                back_b = edge_b.start_tangent  # outward/backwards from u
+                if back_b == (0.0, 0.0):
+                    continue
+                n_to_lon, n_to_lat = osm.nodes[n_to]
+                sx = scale_x(n_to_lat)
+                best_path = None
+                frontier = [(n_to, 0.0, [], {n_to})]
+                for _depth in range(div_bridge_max_edges):
+                    next_frontier = []
+                    for cur_n, cur_len, path_eids, vis_n in frontier:
+                        for beid in osm.node_class_edges.get(("road", cur_n), ()):
+                            if beid in spans_by_edge or beid in div_spans_by_edge or beid in div_bridged_eids:
+                                continue
+                            be = osm.edges[beid]
+                            if not be.oneway or be.v != cur_n or be.is_link:
+                                continue
+                            if abs(be.layer - edge_b.layer) > 0:
+                                continue
+                            step_back = (-be.end_tangent[0], -be.end_tangent[1])
+                            if back_b[0] * step_back[0] + back_b[1] * step_back[1] < 0.45:
+                                continue
+                            tot_len = cur_len + be.length_m
+                            if tot_len > div_bridge_max_m:
+                                continue
+                            prev_n = be.u
+                            if prev_n in vis_n:
+                                continue
+                            new_path = path_eids + [beid]
+                            hit_target = any(
+                                _spans_compatible_for_bridge(sp_b["props"], tsp["props"])
+                                for _teid, tsp in prim_road_at_node.get(prev_n, ())
+                            )
+                            if hit_target:
+                                tlon, tlat = osm.nodes[prev_n]
+                                dx = (tlon - n_to_lon) * sx
+                                dy = (tlat - n_to_lat) * 110540.0
+                                chord = math.hypot(dx, dy)
+                                if chord > 1e-4 and (back_b[0] * dx + back_b[1] * dy) / chord >= 0.55:
+                                    if best_path is None or tot_len < best_path[0]:
+                                        best_path = (tot_len, new_path)
+                            else:
+                                next_frontier.append((prev_n, tot_len, new_path, vis_n | {prev_n}))
+                    frontier = next_frontier
+                    if not frontier:
+                        break
+                if best_path is not None:
+                    _blen, path_eids = best_path
+                    if not any(pe in div_bridged_eids or pe in div_spans_by_edge or pe in spans_by_edge for pe in path_eids):
+                        div_bridges.append((path_eids, dict(sp_b["props"])))
+                        div_bridged_eids.update(path_eids)
+
+        for path_eids, b_props in div_bridges:
+            stats["divided_intersection_gaps_bridged"] += 1
+            for beid in path_eids:
+                bedge = osm.edges[beid]
+                bp = _enrich_onroad_display_props(dict(b_props), bedge)
+                bp.pop("divided_overview", None)
+                bp["divided_carriageway"] = True
+                div_spans_by_edge[beid].append({
+                    "edge_id": beid,
+                    "s0": 0.0,
+                    "s1": bedge.length_m,
+                    "full_edge": True,
+                    "props": bp,
+                    "minzoom": 15,
+                    "bridged": True,
+                    "max_gis_len": 0.0,
+                })
+
+        # Prune isolated short (< 32 m) dangling divided-carriageway grazing whiskers
+        div_node_deg: Counter = Counter()
+        for eid, sps in div_spans_by_edge.items():
+            e = osm.edges[eid]
+            for sp in sps:
+                if sp["s0"] <= 1e-3:
+                    div_node_deg[e.u] += 1
+                if e.length_m - sp["s1"] <= 1e-3:
+                    div_node_deg[e.v] += 1
+        for nid in prim_road_at_node:
+            div_node_deg[nid] += 1
+
+        div_full_spans: list[dict] = []
+        div_partial_spans: list[dict] = []
+        for eid in sorted(div_spans_by_edge.keys()):
+            e = osm.edges[eid]
+            for sp in div_spans_by_edge[eid]:
+                sp_len = sp["s1"] - sp["s0"]
+                if (
+                    not sp["bridged"]
+                    and sp["full_edge"]
+                    and sp_len < 32.0
+                    and sp["max_gis_len"] > 60.0
+                    and not str(sp["props"].get("featured_route") or "").strip()
+                ):
+                    du = div_node_deg.get(e.u, 0) if sp["s0"] <= 1e-3 else 1
+                    dv = div_node_deg.get(e.v, 0) if (e.length_m - sp["s1"]) <= 1e-3 else 1
+                    if (du <= 1 and dv >= 2) or (dv <= 1 and du >= 2) or (du <= 1 and dv <= 1):
+                        stats["divided_whiskers_pruned"] += 1
+                        continue
+                if sp["full_edge"]:
+                    div_full_spans.append(sp)
+                else:
+                    div_partial_spans.append(sp)
+
+        # Coalesce divided oneway carriageways strictly forward (u -> v) without ever reversing
+        div_out_map: dict[int, list[int]] = defaultdict(list)
+        div_in_map: dict[int, list[int]] = defaultdict(list)
+        for idx, sp in enumerate(div_full_spans):
+            e = osm.edges[sp["edge_id"]]
+            div_out_map[e.u].append(idx)
+            div_in_map[e.v].append(idx)
+
+        div_next: dict[int, int] = {}
+        div_has_prev: set[int] = set()
+        for nid, in_idxs in div_in_map.items():
+            out_idxs = div_out_map.get(nid)
+            if len(in_idxs) != 1 or not out_idxs or len(out_idxs) != 1:
+                continue
+            ia, ib = in_idxs[0], out_idxs[0]
+            if ia == ib:
+                continue
+            spa, spb = div_full_spans[ia], div_full_spans[ib]
+            if _display_coalesce_key(spa["props"], spa["minzoom"]) != _display_coalesce_key(spb["props"], spb["minzoom"]):
+                continue
+            ea, eb = osm.edges[spa["edge_id"]], osm.edges[spb["edge_id"]]
+            if {ea.u, ea.v} == {eb.u, eb.v}:
+                continue
+            if ea.end_tangent[0] * eb.start_tangent[0] + ea.end_tangent[1] * eb.start_tangent[1] <= -0.30:
+                div_next[ia] = ib
+                div_has_prev.add(ib)
+
+        div_used = [False] * len(div_full_spans)
+        for pass_cycles in (False, True):
+            for s_idx in range(len(div_full_spans)):
+                if div_used[s_idx]:
+                    continue
+                if not pass_cycles and s_idx in div_has_prev:
+                    continue
+                div_used[s_idx] = True
+                sp0 = div_full_spans[s_idx]
+                e0 = osm.edges[sp0["edge_id"]]
+                c_coords = list(e0.coords)
+                c_len = e0.length_m
+                visited_n = {e0.u, e0.v}
+                cur_i = s_idx
+                while cur_i in div_next:
+                    nxt_i = div_next[cur_i]
+                    if div_used[nxt_i]:
+                        break
+                    en = osm.edges[div_full_spans[nxt_i]["edge_id"]]
+                    if en.v in visited_n or c_len + en.length_m > max_coalesce_len_m:
+                        break
+                    div_used[nxt_i] = True
+                    c_coords.extend(en.coords[1:])
+                    visited_n.add(en.v)
+                    c_len += en.length_m
+                    cur_i = nxt_i
+                cleaned, _nh = gis_hygiene.unfold_hairpins_and_dedupe_vertices(c_coords)
+                if len(cleaned) >= 2 and polyline_length_m(cleaned) >= 0.5:
+                    divided_detail_features.append({
+                        "type": "Feature",
+                        "properties": dict(sp0["props"]),
+                        "geometry": {"type": "LineString", "coordinates": cleaned},
+                        "tippecanoe": {"layer": layer_name, "minzoom": 15},
+                    })
+
+        for sp in div_partial_spans:
+            edge = osm.edges[sp["edge_id"]]
+            sub_coords = slice_polyline_by_distance(edge.coords, edge.cum_lens, sp["s0"], sp["s1"])
+            cleaned, _nh = gis_hygiene.unfold_hairpins_and_dedupe_vertices(sub_coords)
+            if len(cleaned) >= 2 and polyline_length_m(cleaned) >= 0.5:
+                divided_detail_features.append({
+                    "type": "Feature",
+                    "properties": dict(sp["props"]),
+                    "geometry": {"type": "LineString", "coordinates": cleaned},
+                    "tippecanoe": {"layer": layer_name, "minzoom": 15},
+                })
+        stats["divided_carriageway_z15_features"] = len(divided_detail_features)
 
     # 6. Smooth short (< 80 m) A->B->A paths-subtype flickers across degree-2 bike-network
     #    nodes (e.g. a 25 m paved bridge/crosswalk slab inside a continuous soft trail or
@@ -1759,19 +2523,20 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         bike_node_spans[e.u].append(idx)
         bike_node_spans[e.v].append(idx)
 
-    # Smooth isolated short (< 80 m) A -> B -> A path_subtype flickers (1 or 2 edges)
+    # Smooth isolated short (< 80 m) A -> B -> A path_subtype & on-road display attribute flickers
     for idx, sp in enumerate(full_spans):
         props = sp["props"]
-        if str(props.get("route_category") or "") != "paths":
-            continue
+        cat = str(props.get("route_category") or "")
         e = osm.edges[sp["edge_id"]]
         if e.length_m >= 80.0:
             continue
         nu_s = [o for o in bike_node_spans.get(e.u, ()) if o != idx]
         nv_s = [o for o in bike_node_spans.get(e.v, ()) if o != idx]
-        if len(nu_s) == 1 and len(nv_s) == 1:
-            pa = full_spans[nu_s[0]]["props"]
-            pb = full_spans[nv_s[0]]["props"]
+        if len(nu_s) != 1 or len(nv_s) != 1:
+            continue
+        pa = full_spans[nu_s[0]]["props"]
+        pb = full_spans[nv_s[0]]["props"]
+        if cat == "paths":
             if (
                 str(pa.get("route_category") or "") == "paths"
                 and str(pb.get("route_category") or "") == "paths"
@@ -1781,8 +2546,26 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 props["path_subtype"] = pa["path_subtype"]
                 props["FACILITYTYPE"] = pa.get("FACILITYTYPE", props.get("FACILITYTYPE", ""))
                 stats["smoothed_subtype_flickers"] += 1
+        elif cat in ONSTREET_CATEGORIES:
+            if (
+                str(pa.get("route_category") or "") == cat
+                and str(pb.get("route_category") or "") == cat
+                and bool(pa.get("is_oneway")) == bool(pb.get("is_oneway")) == bool(props.get("is_oneway"))
+            ):
+                for attr in ("onroad_subtype", "lane_side", "road_class"):
+                    va = pa.get(attr)
+                    vb = pb.get(attr)
+                    if va == vb and va != props.get(attr):
+                        props[attr] = va
+                        stats["smoothed_onroad_attr_flickers"] += 1
+
+    def _is_directed_span(sp: dict) -> bool:
+        p = sp["props"]
+        return bool(p.get("is_oneway")) or str(p.get("lane_side") or "") in ("right", "left")
 
     mergeable_node: dict[int, tuple[int, int]] = {}
+    directed_next: dict[int, int] = {}
+    directed_has_prev: set[int] = set()
     for nid, sidxs in bike_node_spans.items():
         if len(sidxs) != 2 or nid in pinned_nodes:
             continue
@@ -1798,7 +2581,16 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         ta = ea.start_tangent if ea.u == nid else ea.end_tangent
         tb = eb.start_tangent if eb.u == nid else eb.end_tangent
         if ta[0] * tb[0] + ta[1] * tb[1] <= -0.30:
-            mergeable_node[nid] = (i_a, i_b)
+            if _is_directed_span(sp_a):
+                # Preserve forward u -> v vertex order for oneway / single-sided bike lanes
+                if ea.v == nid and eb.u == nid:
+                    directed_next[i_a] = i_b
+                    directed_has_prev.add(i_b)
+                elif eb.v == nid and ea.u == nid:
+                    directed_next[i_b] = i_a
+                    directed_has_prev.add(i_a)
+            else:
+                mergeable_node[nid] = (i_a, i_b)
 
     used_full: list[bool] = [False] * len(full_spans)
     conflated_features: list[dict] = []
@@ -1824,14 +2616,39 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         for start_idx in range(len(full_spans)):
             if used_full[start_idx]:
                 continue
-            e0 = osm.edges[full_spans[start_idx]["edge_id"]]
+            sp0 = full_spans[start_idx]
+            e0 = osm.edges[sp0["edge_id"]]
+
+            if _is_directed_span(sp0):
+                if not pass_cycles and start_idx in directed_has_prev:
+                    continue
+                used_full[start_idx] = True
+                chain_coords = list(e0.coords)
+                visited_nodes = {e0.u, e0.v}
+                chain_len = e0.length_m
+                cur_idx = start_idx
+                while cur_idx in directed_next:
+                    nxt_idx = directed_next[cur_idx]
+                    if used_full[nxt_idx]:
+                        break
+                    en = osm.edges[full_spans[nxt_idx]["edge_id"]]
+                    if en.v in visited_nodes or chain_len + en.length_m > max_coalesce_len_m:
+                        break
+                    used_full[nxt_idx] = True
+                    chain_coords.extend(en.coords[1:])
+                    visited_nodes.add(en.v)
+                    chain_len += en.length_m
+                    cur_idx = nxt_idx
+                    stats["coalesced_osm_edges"] += 1
+                _emit_osm_feature(chain_coords, sp0["props"], sp0["minzoom"])
+                continue
+
             u_m = e0.u in mergeable_node
             v_m = e0.v in mergeable_node
             if not pass_cycles and u_m and v_m:
                 continue
 
             used_full[start_idx] = True
-            sp0 = full_spans[start_idx]
             if u_m and not v_m:
                 chain_coords = list(reversed(e0.coords))
                 cur_node = e0.u
@@ -1962,7 +2779,7 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
 
     raw_out = {
         "type": geojson.get("type", "FeatureCollection"),
-        "features": other_pass + all_bike_feats + loops,
+        "features": other_pass + all_bike_feats + divided_detail_features + loops,
     }
     if isinstance(geojson.get("metadata"), dict):
         raw_out["metadata"] = dict(geojson["metadata"])

@@ -87,10 +87,23 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
     min_zoom = int(cfg["min_zoom"])
     max_zoom = int(cfg["max_zoom"])
 
+    valid_features = []
+    for feat in features:
+        tip = feat.get("tippecanoe") or {}
+        mz_min = tip.get("minzoom")
+        mz_max = tip.get("maxzoom")
+        if mz_min is not None and mz_max is not None and int(mz_min) > int(mz_max):
+            continue
+        valid_features.append(feat)
+    if not valid_features:
+        raise RuntimeError("No visible bike route features available to compile into PMTiles.")
+
+    compile_fc = {"type": "FeatureCollection", "features": valid_features}
+
     with tempfile.TemporaryDirectory(prefix="bike-routes-tiles-") as tmpdir:
         tmp_geojson = os.path.join(tmpdir, "bike_routes.geojson")
         with open(tmp_geojson, "w", encoding="utf-8") as handle:
-            json.dump(geojson, handle, separators=(",", ":"))
+            json.dump(compile_fc, handle, separators=(",", ":"))
         out_path, size_bytes = compile_geojson_file_to_pmtiles(
             tmp_geojson,
             output_path=output_path,

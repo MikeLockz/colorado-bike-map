@@ -56,6 +56,9 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             continue
 
         props = feat["properties"]
+        if props.get("divided_carriageway"):
+            passthrough.append((orig_idx, 0, feat))
+            continue
         try:
             tier = int(props.get("bike_tier") or 4)
         except (TypeError, ValueError):
@@ -84,9 +87,20 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
 
     combined = emitted + passthrough
     combined.sort(key=lambda item: (item[0], item[1]))
+    kept_features = []
+    dropped_hidden_overview = 0
+    for _oi, _si, f_out in combined:
+        tip = f_out.get("tippecanoe") or {}
+        mz_min = tip.get("minzoom")
+        mz_max = tip.get("maxzoom")
+        if mz_min is not None and mz_max is not None and int(mz_min) > int(mz_max):
+            dropped_hidden_overview += 1
+            continue
+        kept_features.append(f_out)
+
     out_geojson: dict = {
         "type": geojson.get("type", "FeatureCollection"),
-        "features": [item[2] for item in combined],
+        "features": kept_features,
     }
     if isinstance(geojson.get("metadata"), dict):
         out_geojson["metadata"] = dict(geojson["metadata"])
@@ -94,6 +108,7 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
     stats = {
         "input_features": len(features),
         "output_features": len(out_geojson["features"]),
+        "dropped_hidden_overview": dropped_hidden_overview,
         **opt_stats,
     }
     return out_geojson, stats
