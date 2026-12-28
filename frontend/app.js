@@ -73,6 +73,7 @@ let activeHoverPopup = null;
 let activeInfoPopup = null;
 let activeWaypointPopup = null;
 let hoveredRouteFeatureId = null;
+let activeAppSection = "plan";
 let mapNonPlanMode = false;
 
 const EMPTY_FEATURE_COLLECTION = { type: "FeatureCollection", features: [] };
@@ -1163,6 +1164,7 @@ function initAppNavigation() {
 
 function switchAppSection(sectionName) {
     const target = sectionName || "plan";
+    activeAppSection = target;
     document.querySelectorAll(".app-tab-btn[data-app-tab]").forEach(button => {
         button.classList.toggle("active", button.dataset.appTab === target);
     });
@@ -1187,12 +1189,27 @@ function switchAppSection(sectionName) {
     setTimeout(() => map?.resize(), 50);
 }
 
-function syncMapPresentationForSection(sectionName) {
-    const isPlanSurface = sectionName === "plan" || sectionName === "debug";
-    mapNonPlanMode = !isPlanSurface;
+function ensurePlanSurfaceVisible() {
+    if (activeAppSection !== "plan" && activeAppSection !== "debug") {
+        switchAppSection("plan");
+        return;
+    }
+    if (mapNonPlanMode) {
+        syncMapPresentationForSection(activeAppSection);
+    }
+}
+
+function syncMapPresentationForSection(sectionName = activeAppSection) {
+    const target = sectionName || activeAppSection || "plan";
+    const isPlanSurface = target === "plan" || target === "debug";
+    const isRouteVisibleSection = isPlanSurface || target === "routes";
+    const controlPanel = document.getElementById("control-panel");
+    const isPanelCollapsed = Boolean(controlPanel && controlPanel.classList.contains("collapsed"));
+    const shouldHidePlanOverlays = !isRouteVisibleSection && !isPanelCollapsed && !homeSelectionActive;
+    mapNonPlanMode = shouldHidePlanOverlays;
     const mapContainer = map?.getContainer?.();
     if (mapContainer) {
-        mapContainer.classList.toggle("map-non-plan", !isPlanSurface);
+        mapContainer.classList.toggle("map-non-plan", shouldHidePlanOverlays);
     }
     syncPlanOverlayLayerVisibility();
 
@@ -1480,6 +1497,7 @@ function createPinMarker(latlngLike, options = {}) {
 }
 
 function setRoutePoint(target, latlngLike, options = {}) {
+    ensurePlanSurfaceVisible();
     if (activePlanMapSource === "history") {
         clearHistoryMapLayers();
     }
@@ -1635,6 +1653,7 @@ function initEventListeners() {
         } else {
             panelToggle.classList.add("hidden");
         }
+        syncMapPresentationForSection(activeAppSection);
         // Force MapLibre map resize layout update
         setTimeout(() => {
             map?.resize();
@@ -2825,11 +2844,17 @@ function initShareRouteControls() {
         planShareBtn.addEventListener("click", () => openShareRouteModal(buildSharePayloadFromCurrentPlan()));
     }
     if (closeBtn) {
-        closeBtn.addEventListener("click", closeShareRouteModal);
+        closeBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            closeShareRouteModal();
+        });
     }
     if (modal) {
         modal.addEventListener("click", (event) => {
-            if (event.target === modal) closeShareRouteModal();
+            if (event.target === modal) {
+                event.stopPropagation();
+                closeShareRouteModal();
+            }
         });
     }
     if (copyBtn) {
@@ -3465,6 +3490,11 @@ async function calculateRoute() {
 
 // Draw route segments on the MapLibre map with type-specific color styling
 function drawRoute(segments) {
+    if (mapNonPlanMode) {
+        mapNonPlanMode = false;
+        map?.getContainer?.()?.classList.remove("map-non-plan");
+        syncPlanOverlayLayerVisibility();
+    }
     clearPolylines();
 
     // Build one continuous casing underneath the entire route so segment joints stay seamless
@@ -3721,6 +3751,11 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
 }
 
 function drawOfficialGeoJSON(data, routeType) {
+    if (mapNonPlanMode) {
+        mapNonPlanMode = false;
+        map?.getContainer?.()?.classList.remove("map-non-plan");
+        syncPlanOverlayLayerVisibility();
+    }
     clearPolylines();
     const navSegments = [];
     const routeName = routeType === "b180" ? "Boulder Loops B-180" : "Boulder Loops B-360";
@@ -4784,6 +4819,7 @@ function onDemandLocate(isRetry = false) {
                     if (startMarker) {
                         removeMapMarker(startMarker);
                     }
+                    ensurePlanSurfaceVisible();
                     document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
                     clearWaypoints();
                     lockWeights(false);
@@ -6175,6 +6211,7 @@ function setControlPanelCollapsed(collapsed) {
     if (!controlPanel || !panelToggle) return;
     controlPanel.classList.toggle("collapsed", collapsed);
     panelToggle.classList.toggle("hidden", !collapsed);
+    syncMapPresentationForSection(activeAppSection);
     setTimeout(() => map?.resize(), 300);
 }
 
@@ -6194,6 +6231,7 @@ async function startHomeSelectionMode() {
     }
 
     homeSelectionActive = true;
+    syncMapPresentationForSection(activeAppSection);
     clearRoute();
     removeHomeRouteMarker();
     if (pendingHomeMarker) {
@@ -6239,6 +6277,7 @@ function stopHomeSelectionMode(removePendingMarker = true, returnToSettings = fa
     if (returnToSettings) {
         openHomeSettingsView();
     }
+    syncMapPresentationForSection(activeAppSection);
 }
 
 async function savePendingHomeLocation() {
