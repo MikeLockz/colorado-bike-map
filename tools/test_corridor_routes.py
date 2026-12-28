@@ -11,6 +11,7 @@ to catch regressions in:
 """
 
 import argparse
+import concurrent.futures
 import datetime
 import html as html_lib
 import json
@@ -836,29 +837,74 @@ buildCards();
 """
 
 
+def _run_scenario_request(api_base, sc):
+    try:
+        data = post_route(
+            api_base,
+            sc["start"],
+            sc["end"],
+            sc.get("waypoints"),
+            weights=sc.get("weights"),
+        )
+        return data, None
+    except Exception as exc:
+        return None, exc
+
+
+def _run_layer_request(api_base):
+    try:
+        return fetch_bike_routes(api_base, detail="full"), None
+    except Exception as exc:
+        return None, exc
+
+
+def fetch_all_checks(api_base, scenarios, *, include_layers=False, workers=None):
+    """Fetch scenario routes (and optional bike-routes GeoJSON) concurrently in deterministic order."""
+    total_tasks = len(scenarios) + (1 if include_layers else 0)
+    if total_tasks == 0:
+        return [], (None, None)
+    max_workers = max(1, workers if workers is not None else min(8, total_tasks))
+    if max_workers == 1:
+        scenario_outcomes = [_run_scenario_request(api_base, sc) for sc in scenarios]
+        layer_outcome = _run_layer_request(api_base) if include_layers else (None, None)
+        return scenario_outcomes, layer_outcome
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        scenario_futures = [pool.submit(_run_scenario_request, api_base, sc) for sc in scenarios]
+        layer_future = pool.submit(_run_layer_request, api_base) if include_layers else None
+        scenario_outcomes = [fut.result() for fut in scenario_futures]
+        layer_outcome = layer_future.result() if layer_future is not None else (None, None)
+    return scenario_outcomes, layer_outcome
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run Broomfield & Front Range corridor routing regressions")
     parser.add_argument("--api-base", default=DEFAULT_API_BASE)
     parser.add_argument("--html", metavar="PATH", help="Write a single-page visual review HTML gallery to PATH")
     parser.add_argument("--open", action="store_true", help="Open the generated HTML gallery in the default browser")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(8, max(1, len(SCENARIOS))),
+        help="Concurrent route requests (default: up to 8)",
+    )
     args = parser.parse_args()
 
     html_path = args.html
     if args.open and not html_path:
         html_path = os.path.join(tempfile.gettempdir(), "colorado-bike-map-golden-routes.html")
 
+    scenario_outcomes, layer_outcome = fetch_all_checks(
+        args.api_base,
+        SCENARIOS,
+        include_layers=bool(GOLDEN_LAYER_INSPECTIONS),
+        workers=max(1, args.workers),
+    )
+
     failures = []
     review_results = []
-    for sc in SCENARIOS:
-        try:
-            data = post_route(
-                args.api_base,
-                sc["start"],
-                sc["end"],
-                sc.get("waypoints"),
-                weights=sc.get("weights"),
-            )
-        except Exception as exc:
+    for sc, (data, exc) in zip(SCENARIOS, scenario_outcomes):
+        if exc is not None:
             print(f"[FAIL] {sc['name']}: request error: {exc}")
             failures.append(sc["name"])
             review_results.append({
@@ -917,10 +963,9 @@ def main():
 
     layer_results = []
     if GOLDEN_LAYER_INSPECTIONS:
-        try:
-            bike_routes_geojson = fetch_bike_routes(args.api_base, detail="full")
-        except Exception as exc:
-            print(f"[FAIL] official bike routes layer fetch error: {exc}")
+        bike_routes_geojson, layer_exc = layer_outcome
+        if layer_exc is not None:
+            print(f"[FAIL] official bike routes layer fetch error: {layer_exc}")
             bike_routes_geojson = None
         for spec in GOLDEN_LAYER_INSPECTIONS:
             res = evaluate_layer_inspection(spec, bike_routes_geojson)

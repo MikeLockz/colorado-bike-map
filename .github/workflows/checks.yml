@@ -2,6 +2,8 @@ name: Application checks
 on:
   pull_request:
   push:
+    branches:
+      - main
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,71 +18,19 @@ jobs:
       ios: ${{ steps.filter.outputs.ios }}
       docker_images: ${{ steps.filter.outputs.docker_images }}
       routing: ${{ steps.filter.outputs.routing }}
+      graph_key: ${{ steps.filter.outputs.graph_key }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           fetch-depth: 0
       - id: filter
-        name: Detect changed paths
+        name: Detect changed paths and routing graph cache key
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          emit() {
-            echo "ios=$1" >> "$GITHUB_OUTPUT"
-            echo "docker_images=$2" >> "$GITHUB_OUTPUT"
-            echo "routing=$3" >> "$GITHUB_OUTPUT"
-            echo "Path filter result: ios=$1 docker_images=$2 routing=$3"
-          }
-
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "workflow_dispatch: running all jobs"
-            emit true true true
-            exit 0
-          fi
-
-          BASE_SHA=""
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            BASE_SHA="$PR_BASE_SHA"
-          elif [ "$EVENT_NAME" = "push" ]; then
-            BASE_SHA="$PUSH_BEFORE_SHA"
-          fi
-
-          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            echo "Missing or zero base SHA ($BASE_SHA); running all jobs"
-            emit true true true
-            exit 0
-          fi
-
-          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            echo "Base commit $BASE_SHA not in history; running all jobs"
-            emit true true true
-            exit 0
-          fi
-
-          CHANGED_FILES="$(git diff --name-only "$BASE_SHA" HEAD)"
-          echo "Changed files since ${BASE_SHA:0:7}:"
-          printf '%s\n' "$CHANGED_FILES"
-
-          IOS_CHANGED=false
-          if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(ios/|tools/test_household_oauth_core\.py$)'; then
-            IOS_CHANGED=true
-          fi
-
-          DOCKER_CHANGED=false
-          if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(backend/|frontend/|rust/|pb_migrations/|pb_hooks/|deployment/|Dockerfile|.*compose.*\.yml$|requirements.*\.txt$|\.dockerignore$|\.github/workflows/(checks|release)\.yml$|tools/(data_bundle|test_production_compose|test_household_oidc_runtime|test_corridor_routes)\.py$|tools/fixtures/)'; then
-            DOCKER_CHANGED=true
-          fi
-
-          ROUTING_CHANGED=false
-          if printf '%s\n' "$CHANGED_FILES" | grep -Ev '^(backend/map_styles/|backend/test_[^/]+\.py$)' | grep -Eq '^(backend/|rust/|Dockerfile\.production$|requirements.*\.txt$|\.github/workflows/(checks|release)\.yml$|tools/(data_bundle|test_production_compose|test_corridor_routes)\.py$)'; then
-            ROUTING_CHANGED=true
-          fi
-
-          emit "$IOS_CHANGED" "$DOCKER_CHANGED" "$ROUTING_CHANGED"
+        run: python3 tools/ci_changes.py
   application-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -114,7 +64,7 @@ jobs:
       - name: Run graph, ownership and bounded-metrics tests
         env:
           PYTHONPATH: backend:.
-        run: python -m unittest backend.test_graph_cache backend.test_multi_region backend.test_guest_route_ownership backend.test_metrics backend.test_data_bundle backend.test_ship backend.test_rust_engine backend.test_map_tiles backend.test_tile_pipeline backend.test_network_qc backend.test_navigation_import backend.test_saved_routes backend.test_shared_routes -v
+        run: python -m unittest backend.test_ci_changes backend.test_graph_cache backend.test_multi_region backend.test_guest_route_ownership backend.test_metrics backend.test_data_bundle backend.test_ship backend.test_rust_engine backend.test_map_tiles backend.test_tile_pipeline backend.test_network_qc backend.test_navigation_import backend.test_saved_routes backend.test_shared_routes -v
       - name: Check web syntax, Cloudflare edge worker, and household identity boundaries
         run: |
           node --check frontend/mock-permissions.js
@@ -150,7 +100,7 @@ jobs:
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ runner.temp }}/ci-graph-cache
-          key: graph-cache-v2-${{ hashFiles('backend/data_bundle.json', 'rust/bike_routing_core/**', 'backend/graph_cache.py') }}
+          key: graph-cache-v3-${{ needs.changes.outputs.graph_key }}
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
         if: needs.changes.outputs.docker_images == 'true'
         with:
@@ -220,10 +170,43 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Test exact PKCE/callback logic on native Apple silicon
-        run: python3 tools/test_household_oauth_core.py
-      - name: Compile iOS app and test targets
-        run: xcodebuild -project ios/ColoradoBikeMap/ColoradoBikeMap.xcodeproj -scheme ColoradoBikeMap -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build-for-testing
+      - name: Cache SwiftPM packages for Xcode build
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/spm-packages
+          key: spm-v1-${{ runner.os }}-${{ hashFiles('ios/ColoradoBikeMap/ColoradoBikeMap.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            spm-v1-${{ runner.os }}-
+      - name: Run native PKCE/callback tests and compile iOS targets in parallel
+        run: |
+          set -u
+          mkdir -p "$RUNNER_TEMP/spm-packages"
+          OAUTH_LOG="$RUNNER_TEMP/ios-oauth-core.log"
+          XCODE_LOG="$RUNNER_TEMP/ios-xcodebuild.log"
+          python3 tools/test_household_oauth_core.py >"$OAUTH_LOG" 2>&1 &
+          PID_OAUTH=$!
+          xcodebuild \
+            -project ios/ColoradoBikeMap/ColoradoBikeMap.xcodeproj \
+            -scheme ColoradoBikeMap \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm-packages" \
+            CODE_SIGNING_ALLOWED=NO \
+            build-for-testing >"$XCODE_LOG" 2>&1 &
+          PID_XCODE=$!
+          RC_OAUTH=0
+          RC_XCODE=0
+          wait "$PID_OAUTH" || RC_OAUTH=$?
+          wait "$PID_XCODE" || RC_XCODE=$?
+          echo "=== test_household_oauth_core.py (exit=$RC_OAUTH) ==="
+          cat "$OAUTH_LOG"
+          echo "=== xcodebuild build-for-testing (exit=$RC_XCODE) ==="
+          if [ "$RC_XCODE" -eq 0 ]; then
+            tail -n 120 "$XCODE_LOG"
+          else
+            cat "$XCODE_LOG"
+          fi
+          test "$RC_OAUTH" -eq 0 && test "$RC_XCODE" -eq 0
   ios-auth-tests:
     runs-on: ubuntu-24.04
     needs: [changes, ios-auth-tests-xcode]
