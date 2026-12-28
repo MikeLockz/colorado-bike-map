@@ -713,6 +713,40 @@ class OsmConflationTests(unittest.TestCase):
                 2.0,
             )
 
+    def test_offstreet_trail_never_fabricates_crossing_across_unmarked_road(self):
+        # Reproduces The Field Trail x East 10th Ave (Broomfield):
+        # - South trail runs north and ends at y=0 (south sidewalk) in official GIS
+        # - OSM path way extends 8 m further north to touch unmarked residential road at y=8
+        # - North sidepath runs east-west at y=16 (no crosswalk exists in GIS or OSM)
+        # Conflation must NOT extend the trail into the road at y=8 and must NOT draw a
+        # synthetic T-junction crossing across East 10th Ave to y=16.
+        osm = _make_osm(
+            {
+                1: (-100, 8),
+                2: (0, 8),
+                3: (100, 8),
+                10: (0, -80),
+                11: (0, 0),
+            },
+            [
+                (10, [1, 2, 3], {"highway": "residential", "name": "East 10th Avenue"}),
+                (20, [10, 11, 2], {"highway": "path"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, -80), (0, 0)], route_category="paths", path_subtype="soft", name="The Field Trail"),
+                _make_feature([(-60, 16), (60, 16)], route_category="paths", path_subtype="sidepath", name="North Sidepath"),
+            ],
+        }
+        out, _stats = osm_conflation.run(fc, {"osm_data": osm})
+        field_feats = [f for f in out["features"] if f["properties"].get("name") == "The Field Trail"]
+        self.assertEqual(len(field_feats), 1)
+        max_y_m = max((p[1] - LAT0) * M_PER_DEG_LAT for p in field_feats[0]["geometry"]["coordinates"])
+        # Trail must stop honestly near the south sidewalk (y ≈ 0), well south of the road (y=8) and north sidepath (y=16)
+        self.assertLess(max_y_m, 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

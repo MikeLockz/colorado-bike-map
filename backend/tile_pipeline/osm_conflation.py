@@ -1233,8 +1233,26 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         L = edge.length_m
         deg_u = osm.node_degree(edge.u)
         deg_v = osm.node_degree(edge.v)
-        snap_u = extend_to_node_m if deg_u >= 2 else dead_end_snap_m
-        snap_v = extend_to_node_m if deg_v >= 2 else dead_end_snap_m
+        if edge.way_class == "offstreet":
+            # Do not extend an off-street trail past its GIS trailhead out into the middle
+            # of an unmarked non-bike road (where OSM only drew a connector stub to the
+            # street centerline for routing and no path continues across).
+            def _path_node_snap_m(nid: int, deg: int) -> float:
+                adj_eids = osm.node_edges.get(nid, ())
+                path_deg = sum(1 for oeid in adj_eids if osm.edges[oeid].way_class == "offstreet")
+                has_other_bike_claim = any(oeid != eid and oeid in edge_claims for oeid in adj_eids)
+                if path_deg >= 2 or has_other_bike_claim:
+                    return extend_to_node_m
+                has_road = any(osm.edges[oeid].way_class == "road" for oeid in adj_eids)
+                if has_road:
+                    return 1.5
+                return dead_end_snap_m
+
+            snap_u = _path_node_snap_m(edge.u, deg_u)
+            snap_v = _path_node_snap_m(edge.v, deg_v)
+        else:
+            snap_u = extend_to_node_m if deg_u >= 2 else dead_end_snap_m
+            snap_v = extend_to_node_m if deg_v >= 2 else dead_end_snap_m
 
         adjusted: list[tuple[float, float, dict, float]] = []
         for s0, s1, props, gis_len in group_claims:
@@ -1250,14 +1268,19 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
 
         raw_pts = sorted({0.0, L} | {p for s0, s1, _, _ in adjusted for p in (s0, s1)})
         snapped_pts: list[float] = [raw_pts[0]]
+        u_collapse_m = min(10.0, snap_u)
+        v_collapse_m = min(10.0, snap_v)
         for p in raw_pts[1:]:
-            if p - snapped_pts[-1] < 10.0:
-                if p == L:
-                    if len(snapped_pts) == 1:
-                        snapped_pts.append(L)
-                    else:
-                        snapped_pts[-1] = L
-            else:
+            if p == L:
+                if len(snapped_pts) > 1 and (L - snapped_pts[-1]) <= v_collapse_m:
+                    snapped_pts[-1] = L
+                elif L - snapped_pts[-1] > 1e-6:
+                    snapped_pts.append(L)
+            elif len(snapped_pts) == 1 and snapped_pts[0] == 0.0:
+                if p <= u_collapse_m:
+                    continue
+                snapped_pts.append(p)
+            elif p - snapped_pts[-1] >= 10.0:
                 snapped_pts.append(p)
         if snapped_pts[-1] < L - 1e-6:
             snapped_pts.append(L)
@@ -2030,11 +2053,55 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         _emit_osm_feature(sub_coords, sp["props"], sp["minzoom"])
 
     # 7. Final T-junction closure for any remaining truly-dangling endpoints stopping
-    #    5-15.5 m straight ahead of a crossing corridor (same layer, no OSM connector edge)
+    #    5-15.5 m straight ahead of a crossing corridor (same layer, no OSM connector edge).
+    #    Never fabricate a road crossing by shooting an off-street path across an unmarked
+    #    OSM road onto a sidepath on the far side of the street.
     all_bike_feats = conflated_features + snapped_fallbacks
     if max_tj_direct_snap_m > 0.0 and len(all_bike_feats) >= 2:
         t_inv = 1.0 / 0.0004
         t_seg_grid: dict[tuple[int, int], list[tuple[float, float, float, float, float, float, int, int]]] = defaultdict(list)
+        road_seg_grid: dict[tuple[int, int], list[tuple[float, float, float, float, int]]] = defaultdict(list)
+
+        for r_eid, r_edge in enumerate(osm.edges):
+            if r_edge.way_class != "road" or r_eid in spans_by_edge:
+                continue
+            for a, b in zip(r_edge.coords, r_edge.coords[1:]):
+                x1, y1, x2, y2 = a[0], a[1], b[0], b[1]
+                cx0 = int(math.floor(min(x1, x2) * t_inv))
+                cx1 = int(math.floor(max(x1, x2) * t_inv))
+                cy0 = int(math.floor(min(y1, y2) * t_inv))
+                cy1 = int(math.floor(max(y1, y2) * t_inv))
+                if (cx1 - cx0) <= 20 and (cy1 - cy0) <= 20:
+                    for cx in range(cx0, cx1 + 1):
+                        for cy in range(cy0, cy1 + 1):
+                            road_seg_grid[(cx, cy)].append((x1, y1, x2, y2, r_edge.layer))
+
+        def _segs_intersect(ax: float, ay: float, bx: float, by: float, cx_: float, cy_: float, dx_: float, dy_: float) -> bool:
+            def _orient(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+                return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+            o1 = _orient(ax, ay, bx, by, cx_, cy_)
+            o2 = _orient(ax, ay, bx, by, dx_, dy_)
+            o3 = _orient(cx_, cy_, dx_, dy_, ax, ay)
+            o4 = _orient(cx_, cy_, dx_, dy_, bx, by)
+            return (o1 * o2 < 0.0) and (o3 * o4 < 0.0)
+
+        def _crosses_unmarked_road(lon1: float, lat1: float, lon2: float, lat2: float, layer: int) -> bool:
+            cx0 = int(math.floor(min(lon1, lon2) * t_inv)) - 1
+            cx1 = int(math.floor(max(lon1, lon2) * t_inv)) + 1
+            cy0 = int(math.floor(min(lat1, lat2) * t_inv)) - 1
+            cy1 = int(math.floor(max(lat1, lat2) * t_inv)) + 1
+            for cx in range(cx0, cx1 + 1):
+                for cy in range(cy0, cy1 + 1):
+                    for x1, y1, x2, y2, r_layer in road_seg_grid.get((cx, cy), ()):
+                        if r_layer != layer:
+                            continue
+                        if _segs_intersect(lon1, lat1, lon2, lat2, x1, y1, x2, y2):
+                            return True
+                        d_start, _, _, _ = point_to_segment_m(lon1, lat1, x1, y1, x2, y2)
+                        if d_start <= 2.5:
+                            return True
+            return False
+
         feat_layers: list[int] = [_fallback_layer(f["properties"]) for f in all_bike_feats]
         for idx, f in enumerate(all_bike_feats):
             coords = f["geometry"]["coordinates"]
@@ -2062,6 +2129,7 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             if len(coords) < 2:
                 continue
             fl = feat_layers[idx]
+            is_offstreet = str((f.get("properties") or {}).get("route_category") or "") == "paths"
             for is_end in (False, True):
                 pt = coords[-1] if is_end else coords[0]
                 lon, lat = float(pt[0]), float(pt[1])
@@ -2094,6 +2162,8 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                             if dist < 5.0:
                                 continue
                             if (tx * dx + ty * dy) / dist < 0.72:
+                                continue
+                            if is_offstreet and _crosses_unmarked_road(lon, lat, clon, clat, fl):
                                 continue
                             if best_hit is None or dist < best_hit[0]:
                                 best_hit = (dist, clon, clat)
