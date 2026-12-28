@@ -1115,6 +1115,113 @@ class MultiscaleCorridorGeneralizationTests(unittest.TestCase):
             ]
             self.assertEqual(north_z14, [])
 
+    def test_lower_tier_designated_route_and_isolated_lane_stub_never_chop_higher_tier_sidepath(self):
+        # Models Midway Blvd / 136th Ave west of Main St (Broomfield):
+        # - Continuous tier-3 (z12) north & south generic detached sidewalks (multi-segment chains)
+        # - Overlapping tier-4 (z13) designated low-stress bikeway (lower prominence)
+        # - Isolated 32 m tier-3 bike-lane turn-pocket stub in the middle of the corridor
+        main_st = self._feat(
+            [[-105.07200, 39.9410], [-105.07200, 39.9450]],
+            cat="lanes",
+            sub="",
+            tier=3,
+            name="MAIN ST",
+            label_name="Main St",
+        )
+        # South chain (3 segments, 950 m total, reaches Main St)
+        south_1 = self._feat(
+            [[-105.07210, 39.94320], [-105.07500, 39.94320]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="South Seg 1",
+            label_name="",
+        )
+        south_2 = self._feat(
+            [[-105.07500, 39.94320], [-105.07900, 39.94320]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="South Seg 2",
+            label_name="",
+        )
+        south_3 = self._feat(
+            [[-105.07900, 39.94320], [-105.08300, 39.94320]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="South Seg 3",
+            label_name="",
+        )
+        # Shorter north chain (700 m, starts 250 m west of Main St)
+        north_1 = self._feat(
+            [[-105.07500, 39.94336], [-105.07900, 39.94336]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="North Seg 1",
+            label_name="",
+        )
+        north_2 = self._feat(
+            [[-105.07900, 39.94336], [-105.08300, 39.94336]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="North Seg 2",
+            label_name="",
+        )
+        # Tier-4 (z13) designated bikeway running down the centerline
+        designated_route = self._feat(
+            [[-105.07210, 39.94328], [-105.07950, 39.94328]],
+            cat="designated",
+            sub="",
+            tier=4,
+            name="Broomfield Low-Stress Bikeway",
+            label_name="Broomfield Low-Stress Bikeway",
+        )
+        # Isolated 32 m turn-pocket bike-lane stub mid-corridor
+        tiny_lane_stub = self._feat(
+            [[-105.07680, 39.94328], [-105.07643, 39.94328]],
+            cat="lanes",
+            sub="",
+            tier=3,
+            name="Broomfield Bike Lane",
+            label_name="",
+        )
+        out = tile_generalization.apply_multiscale_corridor_generalization(
+            {
+                "type": "FeatureCollection",
+                "features": [
+                    main_st,
+                    designated_route,
+                    tiny_lane_stub,
+                    north_1,
+                    north_2,
+                    south_1,
+                    south_2,
+                    south_3,
+                ],
+            }
+        )
+        ew_z13 = [
+            f
+            for f in out["features"]
+            if f["properties"]["name"] != "MAIN ST" and f["tippecanoe"]["minzoom"] <= 13
+        ]
+        # At z<=13: ONLY the unbroken longer south chain renders — zero designated confetti,
+        # zero 32 m bike-lane hole, and zero mid-corridor side-flipping!
+        self.assertEqual(
+            [f["properties"]["name"] for f in ew_z13],
+            ["South Seg 1", "South Seg 2", "South Seg 3"],
+        )
+        # Designated route and tiny lane stub defer intact to z15 (no permanent data loss)
+        des = [f for f in out["features"] if f["properties"]["route_category"] == "designated"]
+        self.assertEqual(len(des), 1)
+        self.assertEqual(des[0]["tippecanoe"]["minzoom"], 15)
+        stub = [f for f in out["features"] if f["properties"]["name"] == "Broomfield Bike Lane"]
+        self.assertEqual(len(stub), 1)
+        self.assertEqual(stub[0]["tippecanoe"]["minzoom"], 15)
+
     def test_named_and_featured_sidepaths_next_to_bike_lanes_are_preserved(self):
         lane = self._feat(
             [[-105.03462, 39.9760], [-105.03462, 39.9785]],
