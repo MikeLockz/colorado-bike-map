@@ -7,6 +7,11 @@ const Navigation = (() => {
         active: false,
         routeCoords: [],       // Flattened [lat, lng] array of entire route
         segments: [],          // Original segments from router
+        legs: [],              // Per-leg metadata from router
+        legBoundaries: [],     // Computed cumulative distances & coord indices per leg
+        waypoints: [],         // Canonical { id, lat, lon, name, kind } waypoints for current route
+        activeLegIdx: 0,       // Index of current leg (0 .. waypoints.length)
+        destinationName: 'Destination',
         maneuvers: [],         // Structured turn instructions
         currentManeuverIdx: 0,
         watchId: null,
@@ -26,41 +31,136 @@ const Navigation = (() => {
         lastLoggedTime: 0,
         idleAnchorPosition: null,
         destination: null,
+        routeRegion: null,
         rerouteWeights: {},
         rerouteOffsets: null,
+        onRouteModified: null,
         offRouteCount: 0,
-        isRerouting: false
+        isRerouting: false,
+        stopsDrawerOpen: false,
+        isPickingStopOnMap: false,
+        navSearchTimer: null,
+        navSearchAbort: null
     };
 
     // --- Constants ---
+    const MAX_NAV_WAYPOINTS = 25;
+    const STOP_PASS_RADIUS_METERS = 45;
     const CASUAL_SPEED_MPS = 4.47;  // 10 mph in m/s
     const PRE_ANNOUNCE_DIST = 200;  // meters — "In 600 feet..."
     const CONFIRM_DIST = 30;        // meters — "Turn left now"
     const PASSED_MANEUVER_DIST = 20; // meters beyond a maneuver before advancing
     const ANNOUNCED_PRE = new Set();
     const ANNOUNCED_CONFIRM = new Set();
+    let navControlsInitialized = false;
+
+    function normalizeNavWaypoints(rawWaypoints) {
+        if (!Array.isArray(rawWaypoints)) return [];
+        return rawWaypoints
+            .filter(wp => wp && typeof wp === 'object' && Number.isFinite(Number(wp.lat)) && Number.isFinite(Number(wp.lon)))
+            .slice(0, MAX_NAV_WAYPOINTS)
+            .map((wp, idx) => ({
+                id: wp.id || `nav-wp-${Date.now()}-${idx}`,
+                lat: Number(wp.lat),
+                lon: Number(wp.lon),
+                name: String(wp.name || '').trim().slice(0, 200),
+                kind: wp.kind === 'via' ? 'via' : 'stop'
+            }));
+    }
+
+    function getRemainingWaypoints() {
+        return state.waypoints.slice(state.activeLegIdx);
+    }
+
+    function toCanonicalApiWaypoints(list) {
+        return (list || []).map(wp => ({
+            lat: Number(wp.lat),
+            lon: Number(wp.lon),
+            name: String(wp.name || '').trim(),
+            kind: wp.kind === 'via' ? 'via' : 'stop'
+        }));
+    }
+
+    function computeLegBoundaries(segments, legs) {
+        const boundaries = [];
+        if (!Array.isArray(segments) || segments.length === 0) return boundaries;
+
+        const legRanges = (Array.isArray(legs) && legs.length > 0)
+            ? legs
+            : [{ leg_index: 0, segment_start: 0, segment_end: segments.length }];
+
+        let cumDist = 0;
+        let coordCursor = 0;
+        let lastCoord = null;
+
+        legRanges.forEach((leg, idx) => {
+            const segStart = Math.max(0, Number(leg.segment_start) || 0);
+            const segEnd = Math.min(segments.length, Number(leg.segment_end) || segments.length);
+            const startMeters = cumDist;
+            const coordStart = coordCursor;
+            for (let s = segStart; s < segEnd; s++) {
+                const seg = segments[s];
+                cumDist += Number(seg.length) || 0;
+                if (Array.isArray(seg.coords)) {
+                    for (const c of seg.coords) {
+                        if (!lastCoord || lastCoord[0] !== c[0] || lastCoord[1] !== c[1]) {
+                            coordCursor++;
+                            lastCoord = c;
+                        }
+                    }
+                }
+            }
+            boundaries.push({
+                legIndex: idx,
+                segmentStart: segStart,
+                segmentEnd: segEnd,
+                startMeters,
+                endMeters: cumDist,
+                distanceMeters: Math.max(0, cumDist - startMeters),
+                coordStart: Math.max(0, coordStart - (coordStart > 0 ? 1 : 0)),
+                coordEnd: Math.max(0, coordCursor - 1)
+            });
+        });
+
+        return boundaries;
+    }
 
     // --- Public API ---
     function start(segments, mapInstance, rerouteParams) {
         if (state.active) return;
 
         state.segments = segments;
+        state.legs = Array.isArray(rerouteParams?.legs) ? rerouteParams.legs : [];
+        state.waypoints = normalizeNavWaypoints(rerouteParams?.waypoints);
+        state.activeLegIdx = 0;
         state.routeCoords = flattenSegments(segments);
-        state.maneuvers = buildManeuvers(segments);
+        state.legBoundaries = computeLegBoundaries(segments, state.legs);
+        state.destinationName = String(rerouteParams?.destinationName || '').trim() || 'Destination';
+        state.maneuvers = buildManeuvers(segments, state.legs, state.waypoints, state.destinationName);
         state.currentManeuverIdx = 0;
         state.active = true;
         state.muted = false;
-        state.destination = state.routeCoords.length > 0
-            ? { lat: state.routeCoords[state.routeCoords.length - 1][0], lng: state.routeCoords[state.routeCoords.length - 1][1] }
-            : null;
+        state.destination = rerouteParams?.destination && Number.isFinite(rerouteParams.destination.lat)
+            ? { lat: Number(rerouteParams.destination.lat), lng: Number(rerouteParams.destination.lng) }
+            : (state.routeCoords.length > 0
+                ? { lat: state.routeCoords[state.routeCoords.length - 1][0], lng: state.routeCoords[state.routeCoords.length - 1][1] }
+                : null);
+        state.routeRegion = rerouteParams?.region ?? null;
         state.rerouteWeights = rerouteParams?.weights ?? {};
         state.rerouteOffsets = rerouteParams?.offsets ?? null;
+        state.onRouteModified = typeof rerouteParams?.onRouteModified === 'function' ? rerouteParams.onRouteModified : null;
         state.offRouteCount = 0;
         state.isRerouting = false;
+        state.stopsDrawerOpen = false;
+        state.isPickingStopOnMap = false;
         state.sessionToken = (state.sessionToken || 0) + 1;
         const activeSessionToken = state.sessionToken;
         ANNOUNCED_PRE.clear();
         ANNOUNCED_CONFIRM.clear();
+
+        initNavStopsControls();
+        setStopsDrawerOpen(false);
+        setMapPickMode(false);
 
         // Save map state for restore
         state.mapInstance = mapInstance;
@@ -161,6 +261,7 @@ const Navigation = (() => {
         requestDeviceOrientation();
 
         updateBottomBar();
+        renderNavStopsUI();
     }
 
     function stop(mapInstance) {
@@ -211,19 +312,34 @@ const Navigation = (() => {
         hideOverlay();
 
         // Reset state
+        setStopsDrawerOpen(false);
+        setMapPickMode(false);
+        clearTimeout(state.navSearchTimer);
+        if (state.navSearchAbort) {
+            state.navSearchAbort.abort();
+            state.navSearchAbort = null;
+        }
         state.lastPositions = [];
         state.position = null;
         state.heading = 0;
         state.maneuvers = [];
         state.routeCoords = [];
         state.segments = [];
+        state.legs = [];
+        state.legBoundaries = [];
+        state.waypoints = [];
+        state.activeLegIdx = 0;
         state.destination = null;
+        state.destinationName = 'Destination';
+        state.routeRegion = null;
+        state.onRouteModified = null;
         state.offRouteCount = 0;
         state.isRerouting = false;
         state.sessionToken = (state.sessionToken || 0) + 1;
         const activeSessionToken = state.sessionToken;
         ANNOUNCED_PRE.clear();
         ANNOUNCED_CONFIRM.clear();
+        renderNavStopsUI();
     }
 
     function toggleMute() {
@@ -302,15 +418,17 @@ const Navigation = (() => {
         // Update blue dot & heading cone
         updateUserMarker(mapInstance, smoothLat, smoothLng);
 
-        // Smoothly re-center and rotate map natively with MapLibre GL JS
-        mapInstance.easeTo({
-            center: [smoothLng, smoothLat],
-            bearing: state.heading,
-            pitch: 0,
-            duration: 450
-        });
-        state.lastCameraBearing = state.heading;
-        state.lastCameraUpdateMs = Date.now();
+        // Smoothly re-center and rotate map natively with MapLibre GL JS (paused while picking a stop on map)
+        if (!state.isPickingStopOnMap) {
+            mapInstance.easeTo({
+                center: [smoothLng, smoothLat],
+                bearing: state.heading,
+                pitch: 0,
+                duration: 450
+            });
+            state.lastCameraBearing = state.heading;
+            state.lastCameraUpdateMs = Date.now();
+        }
 
         // Check maneuver proximity
         checkManeuvers();
@@ -506,95 +624,175 @@ const Navigation = (() => {
         }
     }
 
-    // --- Maneuver System ---
-    function buildManeuvers(segments) {
+    // --- Maneuver System (Multi-Leg & Stop-Aware) ---
+    function buildManeuvers(segments, legs = [], waypoints = [], destinationName = 'Destination') {
         if (!segments || segments.length === 0) return [];
 
-        // Group consecutive segments by street name
-        const grouped = [];
-        segments.forEach(seg => {
-            const last = grouped[grouped.length - 1];
-            if (last && last.name === seg.name) {
-                last.length += seg.length;
-                if (seg.coords && seg.coords.length > 1) {
-                    last.coords.push(seg.coords[1]);
+        const buildSliceManeuvers = (slice, baseDist, isFirstLeg) => {
+            if (!slice || slice.length === 0) return { maneuvers: [], length: 0 };
+            const grouped = [];
+            slice.forEach(seg => {
+                const last = grouped[grouped.length - 1];
+                if (last && last.name === seg.name) {
+                    last.length += seg.length;
+                    if (seg.coords && seg.coords.length > 1) {
+                        last.coords.push(seg.coords[1]);
+                    }
+                } else {
+                    grouped.push({
+                        name: seg.name || 'Unnamed Path',
+                        length: seg.length,
+                        type: seg.type,
+                        coords: seg.coords ? [...seg.coords] : []
+                    });
                 }
-            } else {
-                grouped.push({
-                    name: seg.name || 'Unnamed Path',
-                    length: seg.length,
-                    type: seg.type,
-                    coords: seg.coords ? [...seg.coords] : []
+            });
+
+            const out = [];
+            let dist = baseDist;
+            if (isFirstLeg) {
+                out.push({
+                    instruction: `Head onto ${grouped[0].name}`,
+                    shortInstruction: grouped[0].name,
+                    distanceFromStart: 0,
+                    triggerCoord: grouped[0].coords[0] || null,
+                    icon: 'fa-location-arrow',
+                    distanceToNext: grouped[0].length
                 });
+            }
+
+            for (let i = 0; i < grouped.length - 1; i++) {
+                dist += grouped[i].length;
+                const legA = grouped[i];
+                const legB = grouped[i + 1];
+
+                const coordsA = legA.coords;
+                const ptA1 = coordsA[coordsA.length - 2] || coordsA[0];
+                const ptA2 = coordsA[coordsA.length - 1];
+                const bearingA = getBearing(ptA1, ptA2);
+
+                const coordsB = legB.coords;
+                const ptB1 = coordsB[0];
+                const ptB2 = coordsB[1] || coordsB[0];
+                const bearingB = getBearing(ptB1, ptB2);
+
+                let diff = bearingB - bearingA;
+                if (diff > 180) diff -= 360;
+                if (diff < -180) diff += 360;
+
+                let action, icon;
+                if (diff > 135) { action = 'Sharp right onto'; icon = 'fa-arrow-right'; }
+                else if (diff > 45) { action = 'Turn right onto'; icon = 'fa-arrow-right'; }
+                else if (diff > 15) { action = 'Slight right onto'; icon = 'fa-arrow-right'; }
+                else if (diff < -135) { action = 'Sharp left onto'; icon = 'fa-arrow-left'; }
+                else if (diff < -45) { action = 'Turn left onto'; icon = 'fa-arrow-left'; }
+                else if (diff < -15) { action = 'Slight left onto'; icon = 'fa-arrow-left'; }
+                else { action = 'Continue onto'; icon = 'fa-arrow-up'; }
+
+                out.push({
+                    instruction: `${action} ${legB.name}`,
+                    shortInstruction: legB.name,
+                    distanceFromStart: dist,
+                    triggerCoord: ptA2,
+                    icon: icon,
+                    distanceToNext: legB.length
+                });
+            }
+
+            const sliceLength = grouped.reduce((acc, g) => acc + g.length, 0);
+            return { maneuvers: out, length: sliceLength, lastCoord: grouped[grouped.length - 1].coords.slice(-1)[0] || null };
+        };
+
+        const hasMultipleLegs = Array.isArray(legs) && legs.length > 1 && Array.isArray(waypoints) && waypoints.length > 0;
+        if (!hasMultipleLegs) {
+            const built = buildSliceManeuvers(segments, 0, true);
+            const destLabel = destinationName && destinationName !== 'Destination' ? destinationName : 'your destination';
+            built.maneuvers.push({
+                instruction: `Arrive at ${destLabel}`,
+                shortInstruction: destinationName || 'Destination',
+                distanceFromStart: built.length,
+                triggerCoord: built.lastCoord,
+                icon: 'fa-flag-checkered',
+                distanceToNext: 0
+            });
+            return built.maneuvers;
+        }
+
+        const maneuvers = [];
+        let baseDist = 0;
+        let sliceStart = 0;
+        let stopNum = 0;
+        let isFirst = true;
+
+        legs.forEach((leg, i) => {
+            const targetWp = waypoints[i];
+            const isLastLeg = i === legs.length - 1;
+            // Via points pass through silently: merge their segments into the next named stop or final destination
+            if (isLastLeg || !targetWp || targetWp.kind !== 'via') {
+                const sliceEnd = Math.min(segments.length, Number(leg.segment_end) || segments.length);
+                const legSlice = segments.slice(sliceStart, sliceEnd);
+                const built = buildSliceManeuvers(legSlice, baseDist, isFirst);
+                maneuvers.push(...built.maneuvers);
+                baseDist += built.length;
+                sliceStart = sliceEnd;
+                isFirst = false;
+
+                if (!isLastLeg && targetWp) {
+                    stopNum += 1;
+                    const stopLabel = targetWp.name ? `Stop ${stopNum}: ${targetWp.name}` : `Stop ${stopNum}`;
+                    maneuvers.push({
+                        instruction: `Arrive at ${stopLabel}`,
+                        shortInstruction: stopLabel,
+                        distanceFromStart: baseDist,
+                        triggerCoord: [targetWp.lat, targetWp.lon],
+                        icon: 'fa-location-dot',
+                        distanceToNext: 0,
+                        isStopArrival: true,
+                        waypointId: targetWp.id
+                    });
+                } else {
+                    const destLabel = destinationName && destinationName !== 'Destination' ? destinationName : 'your destination';
+                    maneuvers.push({
+                        instruction: `Arrive at ${destLabel}`,
+                        shortInstruction: destinationName || 'Destination',
+                        distanceFromStart: baseDist,
+                        triggerCoord: built.lastCoord,
+                        icon: 'fa-flag-checkered',
+                        distanceToNext: 0
+                    });
+                }
             }
         });
 
-        const maneuvers = [];
-        let distFromStart = 0;
+        return maneuvers;
+    }
 
-        // Starting instruction
-        maneuvers.push({
-            instruction: `Head onto ${grouped[0].name}`,
-            shortInstruction: grouped[0].name,
-            distanceFromStart: 0,
-            triggerCoord: grouped[0].coords[0] || null,
-            icon: 'fa-location-arrow',
-            distanceToNext: grouped[0].length
-        });
+    function checkStopProgression(progress) {
+        if (!state.position || state.waypoints.length === 0) return;
+        let advanced = false;
 
-        for (let i = 0; i < grouped.length - 1; i++) {
-            distFromStart += grouped[i].length;
-            const legA = grouped[i];
-            const legB = grouped[i + 1];
+        while (state.activeLegIdx < state.waypoints.length) {
+            const targetWp = state.waypoints[state.activeLegIdx];
+            const boundary = state.legBoundaries[state.activeLegIdx];
+            const distToWp = getDistance(state.position.lat, state.position.lng, targetWp.lat, targetWp.lon);
+            const passedLegBoundary = boundary && progress.traversed >= Math.max(0, boundary.endMeters - 20);
 
-            // Get bearings for turn classification
-            const coordsA = legA.coords;
-            const ptA1 = coordsA[coordsA.length - 2] || coordsA[0];
-            const ptA2 = coordsA[coordsA.length - 1];
-            const bearingA = getBearing(ptA1, ptA2);
-
-            const coordsB = legB.coords;
-            const ptB1 = coordsB[0];
-            const ptB2 = coordsB[1] || coordsB[0];
-            const bearingB = getBearing(ptB1, ptB2);
-
-            let diff = bearingB - bearingA;
-            if (diff > 180) diff -= 360;
-            if (diff < -180) diff += 360;
-
-            let action, icon;
-            if (diff > 135) { action = 'Sharp right onto'; icon = 'fa-arrow-right'; }
-            else if (diff > 45) { action = 'Turn right onto'; icon = 'fa-arrow-right'; }
-            else if (diff > 15) { action = 'Slight right onto'; icon = 'fa-arrow-right'; }
-            else if (diff < -135) { action = 'Sharp left onto'; icon = 'fa-arrow-left'; }
-            else if (diff < -45) { action = 'Turn left onto'; icon = 'fa-arrow-left'; }
-            else if (diff < -15) { action = 'Slight left onto'; icon = 'fa-arrow-left'; }
-            else { action = 'Continue onto'; icon = 'fa-arrow-up'; }
-
-            maneuvers.push({
-                instruction: `${action} ${legB.name}`,
-                shortInstruction: legB.name,
-                distanceFromStart: distFromStart,
-                triggerCoord: ptA2, // The point where the turn happens
-                icon: icon,
-                distanceToNext: legB.length
-            });
+            if (distToWp <= STOP_PASS_RADIUS_METERS || passedLegBoundary) {
+                state.activeLegIdx += 1;
+                advanced = true;
+                if (targetWp.kind !== 'via') {
+                    const nextNamed = state.waypoints.slice(state.activeLegIdx).find(w => w.kind !== 'via');
+                    const nextLabel = nextNamed ? (nextNamed.name || 'Next Stop') : (state.destinationName || 'Destination');
+                    showToast(`Reached ${targetWp.name || 'stop'} · Next: ${nextLabel}`);
+                }
+            } else {
+                break;
+            }
         }
 
-        // Arrival
-        const lastGroup = grouped[grouped.length - 1];
-        distFromStart += lastGroup.length;
-        const lastCoords = lastGroup.coords;
-        maneuvers.push({
-            instruction: 'Arrive at your destination',
-            shortInstruction: 'Destination',
-            distanceFromStart: distFromStart,
-            triggerCoord: lastCoords[lastCoords.length - 1] || null,
-            icon: 'fa-flag-checkered',
-            distanceToNext: 0
-        });
-
-        return maneuvers;
+        if (advanced) {
+            renderNavStopsUI();
+        }
     }
 
     function checkManeuvers() {
@@ -602,6 +800,8 @@ const Navigation = (() => {
 
         const progress = getRouteProgressMeters();
         if (!progress) return;
+
+        checkStopProgression(progress);
 
         const lastIdx = state.maneuvers.length - 1;
         let activeIdx = state.currentManeuverIdx;
@@ -628,62 +828,537 @@ const Navigation = (() => {
         if (distanceAlongRoute <= CONFIRM_DIST && !ANNOUNCED_CONFIRM.has(activeIdx)) {
             ANNOUNCED_CONFIRM.add(activeIdx);
             if (maneuver.icon === 'fa-flag-checkered') {
-                speak('You have arrived at your destination.');
+                speak(`You have arrived at ${state.destinationName || 'your destination'}.`);
+            } else if (maneuver.isStopArrival) {
+                speak(`You have arrived at ${maneuver.shortInstruction}.`);
             } else {
                 speak(`${maneuver.instruction}`);
             }
         }
     }
 
-    // --- Rerouting ---
-    async function triggerReroute(mapInstance) {
-        if (state.isRerouting || !state.destination || !state.position) return;
+    // --- Rerouting & Active Mid-Ride Stop Mutations ---
+    async function triggerReroute(mapInstance, options = {}) {
+        if ((state.isRerouting && !options.force) || !state.destination) return;
+        const originPos = state.position || (state.routeCoords.length > 0
+            ? { lat: state.routeCoords[0][0], lng: state.routeCoords[0][1] }
+            : null);
+        if (!originPos) return;
+
         state.isRerouting = true;
         state.offRouteCount = 0;
-        speak('Rerouting.');
+        if (!options.silentStart) {
+            speak('Rerouting.');
+        }
 
         const apiBase = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
             ? 'http://localhost:3001'
             : '';
+
+        const remainingWaypoints = options.overrideWaypoints !== undefined
+            ? normalizeNavWaypoints(options.overrideWaypoints)
+            : getRemainingWaypoints();
+        const dest = options.overrideDestination || state.destination;
+        const destName = options.overrideDestinationName || state.destinationName;
 
         try {
             const response = await fetch(`${apiBase}/api/route`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    start_lat: state.position.lat,
-                    start_lon: state.position.lng,
-                    end_lat: state.destination.lat,
-                    end_lon: state.destination.lng,
-                    waypoints: [],
+                    start_lat: originPos.lat,
+                    start_lon: originPos.lng,
+                    end_lat: dest.lat,
+                    end_lon: dest.lng,
+                    waypoints: toCanonicalApiWaypoints(remainingWaypoints),
                     weights: state.rerouteWeights,
-                    offsets: state.rerouteOffsets
+                    offsets: state.rerouteOffsets,
+                    region: state.routeRegion || undefined
                 })
             });
             const data = await response.json();
             if (data.error || !data.segments || data.segments.length === 0) {
-                throw new Error(data.error || 'Empty route response');
+                const msg = typeof data.error === 'string' ? data.error : data.error?.message;
+                throw new Error(msg || 'Empty route response');
             }
-            applyReroute(data.segments, mapInstance);
+            applyReroute(data, mapInstance || state.mapInstance, {
+                waypoints: remainingWaypoints,
+                destination: dest,
+                destinationName: destName,
+                announcement: options.announcement || 'Route updated.'
+            });
+            return true;
         } catch (err) {
             console.error('[Navigation] Reroute failed:', err);
+            showToast(err.message || 'Unable to update route.');
             state.isRerouting = false;
+            return false;
         }
     }
 
-    function applyReroute(newSegments, mapInstance) {
+    function applyReroute(routeData, mapInstance, meta = {}) {
+        const newSegments = Array.isArray(routeData) ? routeData : (routeData?.segments || []);
+        const newLegs = Array.isArray(routeData?.legs) ? routeData.legs : [];
+        if (meta.waypoints !== undefined) {
+            state.waypoints = normalizeNavWaypoints(meta.waypoints);
+            state.activeLegIdx = 0;
+        }
+        if (meta.destination) {
+            state.destination = { lat: Number(meta.destination.lat), lng: Number(meta.destination.lng) };
+        }
+        if (meta.destinationName) {
+            state.destinationName = meta.destinationName;
+        }
         state.segments = newSegments;
+        state.legs = newLegs;
         state.routeCoords = flattenSegments(newSegments);
-        state.maneuvers = buildManeuvers(newSegments);
+        state.legBoundaries = computeLegBoundaries(newSegments, newLegs);
+        state.maneuvers = buildManeuvers(newSegments, newLegs, state.waypoints, state.destinationName);
         state.currentManeuverIdx = 0;
         state.offRouteCount = 0;
         state.isRerouting = false;
-        state.sessionToken = (state.sessionToken || 0) + 1;
-        const activeSessionToken = state.sessionToken;
         ANNOUNCED_PRE.clear();
         ANNOUNCED_CONFIRM.clear();
-        if (window.drawRoute) window.drawRoute(newSegments);
-        speak('Route updated.');
+
+        if (state.onRouteModified) {
+            state.onRouteModified({
+                segments: newSegments,
+                legs: newLegs,
+                waypoints: toCanonicalApiWaypoints(state.waypoints),
+                destination: state.destination ? { ...state.destination, name: state.destinationName } : null
+            });
+        } else if (window.drawRoute) {
+            window.drawRoute(newSegments, { skipFitBounds: true });
+        }
+
+        if (state.maneuvers.length > 0) {
+            updateManeuverBanner(state.maneuvers[0], null);
+        }
+        updateBottomBar();
+        renderNavStopsUI();
+        speak(meta.announcement || 'Route updated.');
+    }
+
+    // --- Active Navigation Stop Management (Google Maps Style) ---
+
+    async function addNextStopDuringNavigation(stop) {
+        if (!state.active || !stop || !Number.isFinite(Number(stop.lat)) || !Number.isFinite(Number(stop.lon))) return false;
+        const remaining = getRemainingWaypoints();
+        if (remaining.length >= MAX_NAV_WAYPOINTS) {
+            showToast(`Maximum of ${MAX_NAV_WAYPOINTS} waypoints reached.`);
+            return false;
+        }
+        // Per Google Maps: adding a stop during active navigation inserts it as the NEXT immediate stop
+        const newStop = {
+            id: `nav-wp-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+            lat: Number(stop.lat),
+            lon: Number(stop.lon),
+            name: String(stop.name || '').trim().slice(0, 200) || `${Number(stop.lat).toFixed(4)}, ${Number(stop.lon).toFixed(4)}`,
+            kind: 'stop'
+        };
+        const updatedWaypoints = [newStop, ...remaining];
+        setMapPickMode(false);
+        const ok = await triggerReroute(state.mapInstance, {
+            force: true,
+            silentStart: true,
+            overrideWaypoints: updatedWaypoints,
+            announcement: `Added ${newStop.name} as your next stop. Route updated.`
+        });
+        if (ok) {
+            showToast(`Next stop added: ${newStop.name}`);
+            setStopsDrawerOpen(false);
+        }
+        return ok;
+    }
+
+    async function removeRemainingStopDuringNavigation(waypointId) {
+        if (!state.active) return false;
+        const remaining = getRemainingWaypoints();
+        const removed = remaining.find(w => w.id === waypointId);
+        if (!removed) return false;
+        const updatedWaypoints = remaining.filter(w => w.id !== waypointId);
+        const ok = await triggerReroute(state.mapInstance, {
+            force: true,
+            silentStart: true,
+            overrideWaypoints: updatedWaypoints,
+            announcement: 'Stop skipped. Route updated.'
+        });
+        if (ok) {
+            showToast(`Removed stop: ${removed.name || 'Stop'}`);
+        }
+        return ok;
+    }
+
+    async function reorderRemainingTripSlots(fromIdx, toIdx) {
+        if (!state.active || !state.destination) return false;
+        // Build slots of visible upcoming named stops + Final Destination.
+        // Clearing via shaping points on reorder matches Google Maps behavior.
+        const remainingNamed = getRemainingWaypoints().filter(w => w.kind !== 'via');
+        const slots = [
+            ...remainingNamed.map(w => ({ id: w.id, lat: w.lat, lon: w.lon, name: w.name })),
+            { id: '__dest__', lat: state.destination.lat, lon: state.destination.lng, name: state.destinationName }
+        ];
+        if (fromIdx < 0 || fromIdx >= slots.length || toIdx < 0 || toIdx >= slots.length || fromIdx === toIdx) return false;
+        const [moved] = slots.splice(fromIdx, 1);
+        slots.splice(toIdx, 0, moved);
+
+        const newDest = slots[slots.length - 1];
+        const newWaypoints = slots.slice(0, -1).map(item => ({
+            id: item.id === '__dest__' ? `nav-wp-${Date.now()}` : item.id,
+            lat: item.lat,
+            lon: item.lon,
+            name: item.name,
+            kind: 'stop'
+        }));
+
+        const ok = await triggerReroute(state.mapInstance, {
+            force: true,
+            silentStart: true,
+            overrideWaypoints: newWaypoints,
+            overrideDestination: { lat: newDest.lat, lng: newDest.lon },
+            overrideDestinationName: newDest.name || 'Destination',
+            announcement: 'Stops reordered. Route updated.'
+        });
+        if (ok) {
+            showToast('Trip stops reordered.');
+        }
+        return ok;
+    }
+
+    function setStopsDrawerOpen(open) {
+        state.stopsDrawerOpen = Boolean(open);
+        const drawer = document.getElementById('nav-stops-drawer');
+        if (drawer) {
+            drawer.classList.toggle('hidden', !state.stopsDrawerOpen);
+        }
+        if (state.stopsDrawerOpen) {
+            renderNavStopsUI();
+        } else {
+            hideNavSearchSuggestions();
+        }
+    }
+
+    function setMapPickMode(active) {
+        state.isPickingStopOnMap = Boolean(active);
+        const banner = document.getElementById('nav-pick-map-banner');
+        if (banner) {
+            banner.classList.toggle('hidden', !state.isPickingStopOnMap);
+        }
+        if (state.isPickingStopOnMap) {
+            setStopsDrawerOpen(false);
+        }
+    }
+
+    function handleMapClick(latlng) {
+        if (!state.active || !state.isPickingStopOnMap) return false;
+        setMapPickMode(false);
+        const ctx = typeof window.getNavigationHelperContext === 'function' ? window.getNavigationHelperContext() : null;
+        const fallbackLabel = `${latlng.lat.toFixed(4)}, ${latlng.lng.toFixed(4)}`;
+        const apiBase = ctx?.apiBase ?? ((window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') ? 'http://localhost:3001' : '');
+
+        fetch(`${apiBase}/api/nearest-place?lat=${latlng.lat}&lng=${latlng.lng}`)
+            .then(r => r.ok ? r.json() : null)
+            .then(data => {
+                const name = data?.display_name || fallbackLabel;
+                addNextStopDuringNavigation({ lat: latlng.lat, lon: latlng.lng, name });
+            })
+            .catch(() => {
+                addNextStopDuringNavigation({ lat: latlng.lat, lon: latlng.lng, name: fallbackLabel });
+            });
+        return true;
+    }
+
+    function hideNavSearchSuggestions() {
+        const listEl = document.getElementById('nav-add-stop-suggestions');
+        if (listEl) {
+            listEl.innerHTML = '';
+            listEl.classList.add('hidden');
+        }
+    }
+
+    function renderNavSearchSuggestions(places, query = '') {
+        const listEl = document.getElementById('nav-add-stop-suggestions');
+        if (!listEl) return;
+        listEl.innerHTML = '';
+        if (!Array.isArray(places) || places.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'route-place-empty';
+            empty.textContent = query ? `0 results for "${query}"` : '0 results found';
+            listEl.appendChild(empty);
+            listEl.classList.remove('hidden');
+            return;
+        }
+        places.slice(0, 8).forEach(place => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'route-place-suggestion';
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'route-place-name';
+            nameSpan.textContent = place.name;
+            const metaSpan = document.createElement('span');
+            metaSpan.className = 'route-place-meta';
+            metaSpan.textContent = place.subtitle || place.city || String(place.type || 'Place');
+            btn.append(nameSpan, metaSpan);
+            btn.addEventListener('click', () => {
+                const input = document.getElementById('nav-add-stop-input');
+                if (input) input.value = '';
+                document.getElementById('btn-nav-add-stop-clear')?.classList.add('hidden');
+                hideNavSearchSuggestions();
+                addNextStopDuringNavigation({
+                    lat: Number(place.lat),
+                    lon: Number(place.lng),
+                    name: place.name
+                });
+            });
+            listEl.appendChild(btn);
+        });
+        listEl.classList.remove('hidden');
+    }
+
+    async function fetchNavAutocomplete(query) {
+        if (state.navSearchAbort) state.navSearchAbort.abort();
+        const controller = new AbortController();
+        state.navSearchAbort = controller;
+        const ctx = typeof window.getNavigationHelperContext === 'function' ? window.getNavigationHelperContext() : null;
+        const apiBase = ctx?.apiBase ?? ((window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') ? 'http://localhost:3001' : '');
+
+        try {
+            const params = new URLSearchParams({
+                q: query,
+                limit: '8',
+                target: 'waypoint',
+                source: 'web'
+            });
+            const biasPos = state.position || (state.routeCoords[0] ? { lat: state.routeCoords[0][0], lng: state.routeCoords[0][1] } : null);
+            if (biasPos) {
+                params.set('lat', biasPos.lat.toFixed(5));
+                params.set('lng', biasPos.lng.toFixed(5));
+            }
+            if (state.routeRegion || ctx?.region) {
+                params.set('region', state.routeRegion || ctx.region);
+            }
+            const resp = await fetch(`${apiBase}/api/autocomplete?${params.toString()}`, { signal: controller.signal });
+            if (!resp.ok) {
+                hideNavSearchSuggestions();
+                return;
+            }
+            const places = await resp.json();
+            renderNavSearchSuggestions(Array.isArray(places) ? places : [], query);
+        } catch (err) {
+            if (err?.name !== 'AbortError') {
+                console.warn('[NavSearch] Failed:', err);
+            }
+        }
+    }
+
+    function initNavStopsControls() {
+        if (navControlsInitialized) return;
+        navControlsInitialized = true;
+
+        document.getElementById('nav-stops-btn')?.addEventListener('click', () => {
+            setStopsDrawerOpen(!state.stopsDrawerOpen);
+        });
+        document.getElementById('btn-nav-close-stops')?.addEventListener('click', () => {
+            setStopsDrawerOpen(false);
+        });
+        document.getElementById('btn-nav-cancel-pick')?.addEventListener('click', () => {
+            setMapPickMode(false);
+        });
+        document.getElementById('btn-nav-skip-next-stop')?.addEventListener('click', () => {
+            const nextNamed = getRemainingWaypoints().find(w => w.kind !== 'via');
+            if (nextNamed) {
+                removeRemainingStopDuringNavigation(nextNamed.id);
+            }
+        });
+
+        const searchInput = document.getElementById('nav-add-stop-input');
+        const clearBtn = document.getElementById('btn-nav-add-stop-clear');
+        if (searchInput) {
+            searchInput.addEventListener('input', () => {
+                const q = searchInput.value.trim();
+                clearBtn?.classList.toggle('hidden', !q);
+                clearTimeout(state.navSearchTimer);
+                if (q.length < 2) {
+                    hideNavSearchSuggestions();
+                    return;
+                }
+                state.navSearchTimer = setTimeout(() => fetchNavAutocomplete(q), 200);
+            });
+        }
+        if (clearBtn && searchInput) {
+            clearBtn.addEventListener('click', () => {
+                searchInput.value = '';
+                clearBtn.classList.add('hidden');
+                hideNavSearchSuggestions();
+                searchInput.focus();
+            });
+        }
+
+        document.getElementById('btn-nav-add-playground')?.addEventListener('click', async () => {
+            const ctx = typeof window.getNavigationHelperContext === 'function' ? window.getNavigationHelperContext() : null;
+            if (!ctx || typeof ctx.loadPlaygrounds !== 'function') return;
+            const playgrounds = await ctx.loadPlaygrounds();
+            const origin = state.position || (state.routeCoords[0] ? { lat: state.routeCoords[0][0], lng: state.routeCoords[0][1] } : null);
+            const sorted = [...(playgrounds || [])].sort((a, b) => {
+                if (!origin) return 0;
+                return getDistance(origin.lat, origin.lng, Number(a.lat), Number(a.lng))
+                    - getDistance(origin.lat, origin.lng, Number(b.lat), Number(b.lng));
+            });
+            renderNavSearchSuggestions(sorted, 'playgrounds');
+        });
+
+        document.getElementById('btn-nav-add-home')?.addEventListener('click', () => {
+            const ctx = typeof window.getNavigationHelperContext === 'function' ? window.getNavigationHelperContext() : null;
+            const home = ctx?.homeLocation;
+            if (!home || !Number.isFinite(home.lat) || !Number.isFinite(home.lng)) {
+                showToast('Set your Home location in Settings first.');
+                return;
+            }
+            addNextStopDuringNavigation({ lat: home.lat, lon: home.lng, name: 'Home' });
+        });
+
+        document.getElementById('btn-nav-pick-on-map')?.addEventListener('click', () => {
+            setMapPickMode(true);
+            showToast('Tap anywhere on the map to add your next stop.');
+        });
+    }
+
+    function renderNavStopsUI(progress = null) {
+        const remaining = getRemainingWaypoints();
+        const remainingNamed = remaining.filter(w => w.kind !== 'via');
+
+        // 1. Update badge count on Stops button
+        const badge = document.getElementById('nav-stops-badge');
+        if (badge) {
+            if (remainingNamed.length > 0) {
+                badge.textContent = String(remainingNamed.length);
+                badge.classList.remove('hidden');
+            } else {
+                badge.classList.add('hidden');
+            }
+        }
+
+        // 2. Update Next Stop floating pill
+        const pill = document.getElementById('nav-next-stop-pill');
+        const pillText = document.getElementById('nav-next-stop-text');
+        if (pill && pillText) {
+            if (state.active && remainingNamed.length > 0) {
+                const nextStop = remainingNamed[0];
+                const nextLegIdx = state.waypoints.findIndex((w, idx) => idx >= state.activeLegIdx && w.id === nextStop.id);
+                const boundary = nextLegIdx >= 0 ? state.legBoundaries[nextLegIdx] : null;
+                let distSuffix = '';
+                if (boundary && progress) {
+                    const distToStop = Math.max(0, boundary.endMeters - progress.traversed);
+                    const etaMin = Math.max(1, Math.ceil(distToStop / CASUAL_SPEED_MPS / 60));
+                    distSuffix = ` · ${formatDistanceShort(distToStop)} (${etaMin} min)`;
+                }
+                pillText.textContent = `Next stop: ${nextStop.name || 'Stop'}${distSuffix}`;
+                pill.classList.remove('hidden');
+            } else {
+                pill.classList.add('hidden');
+            }
+        }
+
+        // 3. Render drawer list if open
+        if (!state.stopsDrawerOpen) return;
+        const listEl = document.getElementById('nav-stops-list');
+        if (!listEl) return;
+        listEl.innerHTML = '';
+
+        const totalSlots = remainingNamed.length + (state.destination ? 1 : 0);
+        remainingNamed.forEach((wp, idx) => {
+            const row = document.createElement('div');
+            row.className = 'nav-stop-row';
+            const legIdx = state.waypoints.findIndex((w, i) => i >= state.activeLegIdx && w.id === wp.id);
+            const boundary = legIdx >= 0 ? state.legBoundaries[legIdx] : null;
+            let metaText = 'Upcoming stop';
+            if (boundary && progress) {
+                const distM = Math.max(0, boundary.endMeters - progress.traversed);
+                metaText = `${formatDistanceShort(distM)} · ${Math.max(1, Math.ceil(distM / CASUAL_SPEED_MPS / 60))} min`;
+            } else if (boundary) {
+                metaText = `${formatDistanceShort(boundary.endMeters)} from start`;
+            }
+
+            const badgeEl = document.createElement('span');
+            badgeEl.className = 'route-stop-badge';
+            badgeEl.textContent = String(idx + 1);
+
+            const info = document.createElement('div');
+            info.className = 'nav-stop-row-info';
+            const nameEl = document.createElement('span');
+            nameEl.className = 'nav-stop-row-name';
+            nameEl.textContent = wp.name || `Stop ${idx + 1}`;
+            const metaEl = document.createElement('span');
+            metaEl.className = 'nav-stop-row-meta';
+            metaEl.textContent = metaText;
+            info.append(nameEl, metaEl);
+
+            const actions = document.createElement('div');
+            actions.className = 'nav-stop-row-actions';
+
+            if (idx > 0) {
+                const upBtn = document.createElement('button');
+                upBtn.type = 'button';
+                upBtn.className = 'nav-stop-icon-btn';
+                upBtn.title = 'Move stop earlier';
+                upBtn.innerHTML = '<i class="fa-solid fa-arrow-up"></i>';
+                upBtn.addEventListener('click', () => reorderRemainingTripSlots(idx, idx - 1));
+                actions.appendChild(upBtn);
+            }
+            if (idx < totalSlots - 1) {
+                const downBtn = document.createElement('button');
+                downBtn.type = 'button';
+                downBtn.className = 'nav-stop-icon-btn';
+                downBtn.title = 'Move stop later';
+                downBtn.innerHTML = '<i class="fa-solid fa-arrow-down"></i>';
+                downBtn.addEventListener('click', () => reorderRemainingTripSlots(idx, idx + 1));
+                actions.appendChild(downBtn);
+            }
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'nav-stop-icon-btn danger';
+            delBtn.title = 'Remove / skip stop';
+            delBtn.innerHTML = '<i class="fa-solid fa-trash-can"></i>';
+            delBtn.addEventListener('click', () => removeRemainingStopDuringNavigation(wp.id));
+            actions.appendChild(delBtn);
+
+            row.append(badgeEl, info, actions);
+            listEl.appendChild(row);
+        });
+
+        // Final destination row
+        if (state.destination) {
+            const destRow = document.createElement('div');
+            destRow.className = 'nav-stop-row';
+
+            const dot = document.createElement('i');
+            dot.className = 'fa-solid fa-square route-point-dot end';
+
+            const info = document.createElement('div');
+            info.className = 'nav-stop-row-info';
+            const nameEl = document.createElement('span');
+            nameEl.className = 'nav-stop-row-name';
+            nameEl.textContent = state.destinationName || 'Destination';
+            const metaEl = document.createElement('span');
+            metaEl.className = 'nav-stop-row-meta';
+            metaEl.textContent = 'Final destination';
+            info.append(nameEl, metaEl);
+
+            const actions = document.createElement('div');
+            actions.className = 'nav-stop-row-actions';
+            if (remainingNamed.length > 0) {
+                const upBtn = document.createElement('button');
+                upBtn.type = 'button';
+                upBtn.className = 'nav-stop-icon-btn';
+                upBtn.title = 'Move destination earlier';
+                upBtn.innerHTML = '<i class="fa-solid fa-arrow-up"></i>';
+                upBtn.addEventListener('click', () => reorderRemainingTripSlots(remainingNamed.length, remainingNamed.length - 1));
+                actions.appendChild(upBtn);
+            }
+
+            destRow.append(dot, info, actions);
+            listEl.appendChild(destRow);
+        }
     }
 
     // --- Voice ---
@@ -872,26 +1547,47 @@ const Navigation = (() => {
 
         if (distEl) distEl.textContent = `${remainingMiles} mi`;
         if (etaEl) etaEl.textContent = `${etaMinutes} min`;
+        renderNavStopsUI(progress);
     }
 
     function getRouteProgressMeters() {
         if (!state.position || state.routeCoords.length === 0) return null;
 
-        let minDist = Infinity;
-        let closestIdx = 0;
-        for (let i = 0; i < state.routeCoords.length; i++) {
-            const d = getDistance(
-                state.position.lat,
-                state.position.lng,
-                state.routeCoords[i][0],
-                state.routeCoords[i][1]
-            );
-            if (d < minDist) {
-                minDist = d;
-                closestIdx = i;
+        const findClosestInRange = (startIdx, endIdx) => {
+            let minD = Infinity;
+            let bestI = startIdx;
+            const clampedStart = Math.max(0, startIdx);
+            const clampedEnd = Math.min(state.routeCoords.length - 1, endIdx);
+            for (let i = clampedStart; i <= clampedEnd; i++) {
+                const d = getDistance(
+                    state.position.lat,
+                    state.position.lng,
+                    state.routeCoords[i][0],
+                    state.routeCoords[i][1]
+                );
+                if (d < minD) {
+                    minD = d;
+                    bestI = i;
+                }
+            }
+            return { closestIdx: bestI, distanceFromRoute: minD };
+        };
+
+        // Prefer active leg window (activeLegIdx .. activeLegIdx+1) so out-and-back legs don't jump early
+        let match = null;
+        if (state.legBoundaries.length > 1 && state.activeLegIdx < state.legBoundaries.length) {
+            const cur = state.legBoundaries[state.activeLegIdx];
+            const next = state.legBoundaries[Math.min(state.legBoundaries.length - 1, state.activeLegIdx + 1)];
+            const localMatch = findClosestInRange(cur.coordStart, next.coordEnd);
+            if (localMatch.distanceFromRoute <= 60) {
+                match = localMatch;
             }
         }
+        if (!match) {
+            match = findClosestInRange(0, state.routeCoords.length - 1);
+        }
 
+        const { closestIdx, distanceFromRoute: minDist } = match;
         let traversed = 0;
         for (let i = 0; i < closestIdx; i++) {
             traversed += getDistance(
@@ -1093,6 +1789,7 @@ const Navigation = (() => {
             end_point_name: endName,
             start_near_name: startNearName,
             end_near_name: endNearName,
+            waypoints: toCanonicalApiWaypoints(state.waypoints),
             total_length_meters: totalLength,
             total_estimated_time_seconds: totalEstimatedTime,
             started_at: new Date().toISOString(),
@@ -1376,5 +2073,14 @@ const Navigation = (() => {
     }
 
     // --- Expose public API ---
-    return { start, stop, toggleMute, state };
+    return {
+        start,
+        stop,
+        toggleMute,
+        handleMapClick,
+        addNextStop: addNextStopDuringNavigation,
+        removeStop: removeRemainingStopDuringNavigation,
+        reorderStops: reorderRemainingTripSlots,
+        state
+    };
 })();

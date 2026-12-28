@@ -1130,7 +1130,7 @@ function applyRouteToMap(targetMap, route, infraColors, markerSink) {
     markerSink.push(new maplibregl.Marker({ element: makePinElement("pin-s", "S"), anchor: "center" }).setLngLat(toLngLat(route.start)).addTo(targetMap));
   }
   (route.waypoints || []).forEach((wp, i) => {
-    markerSink.push(new maplibregl.Marker({ element: makePinElement("pin-w", String(i + 1)), anchor: "center" }).setLngLat(toLngLat(wp)).addTo(targetMap));
+    markerSink.push(new maplibregl.Marker({ element: makePinElement("pin-w", String(i + 1)), anchor: "center" }).setLngLat([wp.lon, wp.lat]).addTo(targetMap));
   });
   if (route.end) {
     markerSink.push(new maplibregl.Marker({ element: makePinElement("pin-e", "E"), anchor: "center" }).setLngLat(toLngLat(route.end)).addTo(targetMap));

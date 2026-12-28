@@ -4355,7 +4355,99 @@ def region_error(code, message, **details):
     return jsonify(payload), 400
 
 
+MAX_ROUTE_WAYPOINTS = 25
+VALID_WAYPOINT_KINDS = {"stop", "via"}
+
+
+def parse_canonical_waypoint(raw, index=None):
+    """Parse and validate a single canonical waypoint object: {lat, lon, name?, kind?}."""
+    label = f"waypoint[{index}]" if index is not None else "waypoint"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be an object with numeric lat and lon")
+    lat = _parse_finite_coordinate(raw.get("lat"), -90.0, 90.0)
+    lon = _parse_finite_coordinate(raw.get("lon"), -180.0, 180.0)
+    if lat is None or lon is None:
+        raise ValueError(f"{label} must contain valid finite lat and lon coordinates")
+    raw_kind = raw.get("kind")
+    if raw_kind is None or raw_kind == "":
+        kind = "stop"
+    elif isinstance(raw_kind, str) and raw_kind.strip().lower() in VALID_WAYPOINT_KINDS:
+        kind = raw_kind.strip().lower()
+    else:
+        raise ValueError(f"{label} kind must be 'stop' or 'via'")
+    raw_name = raw.get("name")
+    name = str(raw_name).strip()[:200] if raw_name is not None else ""
+    return {
+        "lat": lat,
+        "lon": lon,
+        "name": name,
+        "kind": kind,
+    }
+
+
+def sanitize_waypoints_list(raw_waypoints, *, max_waypoints=MAX_ROUTE_WAYPOINTS):
+    """Validate and normalize a list of canonical waypoint objects."""
+    if raw_waypoints is None:
+        return [], None
+    if not isinstance(raw_waypoints, list):
+        return None, "waypoints must be a list"
+    if len(raw_waypoints) > max_waypoints:
+        return None, f"At most {max_waypoints} waypoints are allowed"
+    normalized = []
+    for index, wp in enumerate(raw_waypoints):
+        try:
+            normalized.append(parse_canonical_waypoint(wp, index=index))
+        except ValueError as exc:
+            return None, str(exc)
+    return normalized, None
+
+
+def normalize_stored_waypoints(raw_waypoints):
+    """Normalize persisted PocketBase waypoint arrays into canonical waypoint objects."""
+    if not isinstance(raw_waypoints, list):
+        return []
+    out = []
+    for wp in raw_waypoints:
+        if not isinstance(wp, dict):
+            continue
+        lat = _parse_finite_coordinate(wp.get("lat"), -90.0, 90.0)
+        lon = _parse_finite_coordinate(wp.get("lon"), -180.0, 180.0)
+        if lat is None or lon is None:
+            continue
+        raw_kind = str(wp.get("kind") or "stop").strip().lower()
+        kind = raw_kind if raw_kind in VALID_WAYPOINT_KINDS else "stop"
+        name = str(wp.get("name") or "").strip()[:200]
+        out.append({"lat": lat, "lon": lon, "name": name, "kind": kind})
+    return out
+
+
+def enrich_route_legs(raw_legs, segments):
+    """Attach per-leg elevation summaries to Rust or NetworkX leg metadata."""
+    enriched = []
+    for leg in raw_legs or []:
+        seg_start = int(leg.get("segment_start", 0))
+        seg_end = int(leg.get("segment_end", seg_start))
+        leg_segments = segments[seg_start:seg_end] if 0 <= seg_start <= seg_end <= len(segments) else []
+        elev_summary, _ = build_route_elevation_data(leg_segments)
+        entry = {
+            "leg_index": int(leg.get("leg_index", len(enriched))),
+            "segment_start": seg_start,
+            "segment_end": seg_end,
+            "distance_meters": float(leg.get("distance_meters", 0.0)),
+            "total_weight": float(leg.get("total_weight", 0.0)),
+            "start_snap_dist_meters": float(leg.get("start_snap_dist_meters", 0.0)),
+            "end_snap_dist_meters": float(leg.get("end_snap_dist_meters", 0.0)),
+        }
+        if elev_summary is not None:
+            entry["elevation_summary"] = elev_summary
+        enriched.append(entry)
+    return enriched
+
+
 def parse_route_point(value, label, index=None):
+    if isinstance(value, dict):
+        wp = parse_canonical_waypoint(value, index=index)
+        return {"label": label, "index": index, "lat": wp["lat"], "lon": wp["lon"]}
     try:
         lat, lon = value
         lat = float(lat)
@@ -4619,7 +4711,9 @@ def get_route():
     if any(value is None for value in [start_lat, start_lon, end_lat, end_lon]):
         return region_error("unsupported_coordinate", "Start and destination coordinates are required")
 
-    waypoints = data.get("waypoints", [])
+    waypoints, wp_error = sanitize_waypoints_list(data.get("waypoints"))
+    if wp_error:
+        return region_error("invalid_waypoints", wp_error)
     try:
         route_point_details = [
             parse_route_point((start_lat, start_lon), "start"),
@@ -4665,12 +4759,14 @@ def get_route():
                 return jsonify({"error": "No route exists between the selected points."}), 404
 
             segments = rust_res["segments"]
+            legs = enrich_route_legs(rust_res.get("legs") or [], segments)
             total_length = rust_res["total_length_meters"]
             total_weight = rust_res["total_weight"]
             elevation_summary, elevation_profile = build_route_elevation_data(segments)
             response_payload = {
                 "region": region_id,
                 "segments": segments,
+                "legs": legs,
                 "total_length_meters": total_length,
                 "total_weight": total_weight,
                 "start_node_dist_meters": rust_res["start_node_dist_meters"],
@@ -4707,6 +4803,7 @@ def get_route():
 
     try:
         segments = []
+        raw_legs = []
         total_length = 0
         total_weight = 0
         
@@ -4752,6 +4849,9 @@ def get_route():
                 weight=edge_weight,
             )
             
+            seg_start = len(segments)
+            leg_length = 0.0
+            leg_weight = 0.0
             for i in range(len(path_nodes) - 1):
                 u = path_nodes[i]
                 v = path_nodes[i+1]
@@ -4760,6 +4860,8 @@ def get_route():
                 infra_type = edge_data.get("type", "residential")
                 name = edge_data.get("name", "Unnamed Path")
                 multiplier, calculated_edge_weight = edge_cost_components(edge_data, custom_weights)
+                leg_length += length
+                leg_weight += calculated_edge_weight
                 total_length += length
                 total_weight += calculated_edge_weight
                 
@@ -4767,6 +4869,7 @@ def get_route():
                 node_v_data = graph.nodes[v]
                 
                 seg_dict = {
+                    "leg_index": p,
                     "coords": [
                         [node_u_data["lat"], node_u_data["lon"]],
                         [node_v_data["lat"], node_v_data["lon"]]
@@ -4791,11 +4894,22 @@ def get_route():
                 if edge_data.get("bike_route_name"):
                     seg_dict["bike_route_name"] = edge_data["bike_route_name"]
                 segments.append(seg_dict)
+            raw_legs.append({
+                "leg_index": p,
+                "segment_start": seg_start,
+                "segment_end": len(segments),
+                "distance_meters": leg_length,
+                "total_weight": leg_weight,
+                "start_snap_dist_meters": sub_start_dist,
+                "end_snap_dist_meters": sub_end_dist,
+            })
                 
+        legs = enrich_route_legs(raw_legs, segments)
         elevation_summary, elevation_profile = build_route_elevation_data(segments)
         response_payload = {
             "region": region_id,
             "segments": segments,
+            "legs": legs,
             "total_length_meters": total_length,
             "total_weight": total_weight,
             "start_node_dist_meters": start_node_dist,
@@ -4841,10 +4955,13 @@ def _compute_route_for_graph(graph, route_points, custom_weights, region_id):
         )
         if not rust_res.get("ok"):
             raise RuntimeError(rust_res.get("error_kind") or "no_path")
-        elev_summary, elev_profile = build_route_elevation_data(rust_res["segments"])
+        segments = rust_res["segments"]
+        legs = enrich_route_legs(rust_res.get("legs") or [], segments)
+        elev_summary, elev_profile = build_route_elevation_data(segments)
         out = {
             "region": region_id,
-            "segments": rust_res["segments"],
+            "segments": segments,
+            "legs": legs,
             "total_length_meters": rust_res["total_length_meters"],
             "total_weight": rust_res["total_weight"],
             "start_node_dist_meters": rust_res["start_node_dist_meters"],
@@ -4858,6 +4975,7 @@ def _compute_route_for_graph(graph, route_points, custom_weights, region_id):
     edge_weight = make_edge_weight(custom_weights)
     min_edge_multiplier = compute_min_edge_multiplier(custom_weights)
     segments = []
+    raw_legs = []
     total_length = 0.0
     total_weight = 0.0
     start_node_dist = None
@@ -4881,17 +4999,23 @@ def _compute_route_for_graph(graph, route_points, custom_weights, region_id):
             heuristic=heuristic,
             weight=edge_weight,
         )
+        seg_start = len(segments)
+        leg_length = 0.0
+        leg_weight = 0.0
         for i in range(len(path_nodes) - 1):
             u = path_nodes[i]
             v = path_nodes[i + 1]
             edge_data = graph.get_edge_data(u, v)
             length = edge_data.get("length", 0.0)
             multiplier, calculated_edge_weight = edge_cost_components(edge_data, custom_weights)
+            leg_length += length
+            leg_weight += calculated_edge_weight
             total_length += length
             total_weight += calculated_edge_weight
             node_u_data = graph.nodes[u]
             node_v_data = graph.nodes[v]
             seg_dict = {
+                "leg_index": p,
                 "coords": [
                     [node_u_data["lat"], node_u_data["lon"]],
                     [node_v_data["lat"], node_v_data["lon"]],
@@ -4916,10 +5040,21 @@ def _compute_route_for_graph(graph, route_points, custom_weights, region_id):
             if edge_data.get("bike_route_name"):
                 seg_dict["bike_route_name"] = edge_data["bike_route_name"]
             segments.append(seg_dict)
+        raw_legs.append({
+            "leg_index": p,
+            "segment_start": seg_start,
+            "segment_end": len(segments),
+            "distance_meters": leg_length,
+            "total_weight": leg_weight,
+            "start_snap_dist_meters": sub_start_dist,
+            "end_snap_dist_meters": sub_end_dist,
+        })
+    legs = enrich_route_legs(raw_legs, segments)
     elev_summary, elev_profile = build_route_elevation_data(segments)
     out = {
         "region": region_id,
         "segments": segments,
+        "legs": legs,
         "total_length_meters": total_length,
         "total_weight": total_weight,
         "start_node_dist_meters": start_node_dist,
@@ -4968,7 +5103,7 @@ def get_golden_routes():
             scenario_weights.update(sc["weights"])
         pts = [
             (float(sc["start"][0]), float(sc["start"][1])),
-            *[(float(wp[0]), float(wp[1])) for wp in (sc.get("waypoints") or [])],
+            *[(float(wp["lat"]), float(wp["lon"])) for wp in (sc.get("waypoints") or [])],
             (float(sc["end"][0]), float(sc["end"][1])),
         ]
         try:
@@ -5347,14 +5482,14 @@ ROUTE_PRESETS = [
         "start": [40.030, -105.234],
         "end": [40.030, -105.234],
         "waypoints": [
-            [40.033, -105.253],
-            [40.038, -105.263],
-            [40.028, -105.281],
-            [40.028, -105.283],
-            [40.021, -105.291],
-            [40.015, -105.292],
-            [40.014, -105.275],
-            [40.015, -105.253]
+            {"lat": 40.033, "lon": -105.253, "name": "", "kind": "via"},
+            {"lat": 40.038, "lon": -105.263, "name": "", "kind": "via"},
+            {"lat": 40.028, "lon": -105.281, "name": "", "kind": "via"},
+            {"lat": 40.028, "lon": -105.283, "name": "", "kind": "via"},
+            {"lat": 40.021, "lon": -105.291, "name": "", "kind": "via"},
+            {"lat": 40.015, "lon": -105.292, "name": "", "kind": "via"},
+            {"lat": 40.014, "lon": -105.275, "name": "", "kind": "via"},
+            {"lat": 40.015, "lon": -105.253, "name": "", "kind": "via"},
         ],
         "route_type": "b180",
         "region": "boulder"
@@ -5365,21 +5500,21 @@ ROUTE_PRESETS = [
         "start": [40.030, -105.234],
         "end": [40.030, -105.234],
         "waypoints": [
-            [40.034, -105.225],
-            [40.052, -105.207],
-            [40.054, -105.228],
-            [40.040, -105.249],
-            [40.046, -105.265],
-            [40.060, -105.275],
-            [40.039, -105.289],
-            [40.028, -105.289],
-            [40.015, -105.292],
-            [39.998, -105.283],
-            [39.991, -105.263],
-            [39.986, -105.238],
-            [39.981, -105.233],
-            [39.998, -105.228],
-            [40.030, -105.210]
+            {"lat": 40.034, "lon": -105.225, "name": "", "kind": "via"},
+            {"lat": 40.052, "lon": -105.207, "name": "", "kind": "via"},
+            {"lat": 40.054, "lon": -105.228, "name": "", "kind": "via"},
+            {"lat": 40.040, "lon": -105.249, "name": "", "kind": "via"},
+            {"lat": 40.046, "lon": -105.265, "name": "", "kind": "via"},
+            {"lat": 40.060, "lon": -105.275, "name": "", "kind": "via"},
+            {"lat": 40.039, "lon": -105.289, "name": "", "kind": "via"},
+            {"lat": 40.028, "lon": -105.289, "name": "", "kind": "via"},
+            {"lat": 40.015, "lon": -105.292, "name": "", "kind": "via"},
+            {"lat": 39.998, "lon": -105.283, "name": "", "kind": "via"},
+            {"lat": 39.991, "lon": -105.263, "name": "", "kind": "via"},
+            {"lat": 39.986, "lon": -105.238, "name": "", "kind": "via"},
+            {"lat": 39.981, "lon": -105.233, "name": "", "kind": "via"},
+            {"lat": 39.998, "lon": -105.228, "name": "", "kind": "via"},
+            {"lat": 40.030, "lon": -105.210, "name": "", "kind": "via"},
         ],
         "route_type": "b360",
         "region": "boulder"
@@ -5390,9 +5525,9 @@ ROUTE_PRESETS = [
         "start": [39.93577, -105.05090],
         "end": [39.93577, -105.05090],
         "waypoints": [
-            [39.93486, -105.03598],
-            [39.92907, -105.04047],
-            [39.93046, -105.05112]
+            {"lat": 39.93486, "lon": -105.03598, "name": "", "kind": "via"},
+            {"lat": 39.92907, "lon": -105.04047, "name": "", "kind": "via"},
+            {"lat": 39.93046, "lon": -105.05112, "name": "", "kind": "via"},
         ],
         "route_type": "broomfield_loop",
         "region": "broomfield"
@@ -5403,10 +5538,10 @@ ROUTE_PRESETS = [
         "start": [39.927, -105.080],
         "end": [39.927, -105.080],
         "waypoints": [
-            [39.9255, -105.0595],
-            [39.9145, -105.0525],
-            [39.91025, -105.08812],
-            [39.9300, -105.1060]
+            {"lat": 39.9255, "lon": -105.0595, "name": "", "kind": "via"},
+            {"lat": 39.9145, "lon": -105.0525, "name": "", "kind": "via"},
+            {"lat": 39.91025, "lon": -105.08812, "name": "", "kind": "via"},
+            {"lat": 39.9300, "lon": -105.1060, "name": "", "kind": "via"},
         ],
         "route_type": "broomfield_loop",
         "region": "broomfield"
@@ -5426,8 +5561,8 @@ ROUTE_PRESETS = [
         "start": [39.9985, -105.2470],
         "end": [39.9945, -105.0895],
         "waypoints": [
-            [39.97809, -105.16642],
-            [39.9780, -105.1325]
+            {"lat": 39.97809, "lon": -105.16642, "name": "Davidson Mesa", "kind": "via"},
+            {"lat": 39.9780, "lon": -105.1325, "name": "Coal Creek Trail", "kind": "via"},
         ],
         "route_type": "corridor_loop",
         "region": UNIFIED_GRAPH_ID
@@ -6757,22 +6892,9 @@ def sanitize_saved_route_payload(data, partial=False):
         payload["end_point_name"] = str(data.get("end_point_name") or "").strip()[:200]
 
     if "waypoints" in data or not partial:
-        raw_waypoints = data.get("waypoints")
-        if raw_waypoints is None:
-            raw_waypoints = []
-        if not isinstance(raw_waypoints, list):
-            return None, "waypoints must be a list"
-        if len(raw_waypoints) > 25:
-            return None, "At most 25 waypoints are allowed"
-        waypoints = []
-        for wp in raw_waypoints:
-            if not isinstance(wp, (list, tuple)) or len(wp) < 2:
-                return None, "Each waypoint must be a [lat, lon] pair"
-            lat = _parse_finite_coordinate(wp[0], -90.0, 90.0)
-            lon = _parse_finite_coordinate(wp[1], -180.0, 180.0)
-            if lat is None or lon is None:
-                return None, "Each waypoint must contain valid coordinates"
-            waypoints.append([lat, lon])
+        waypoints, wp_error = sanitize_waypoints_list(data.get("waypoints"))
+        if wp_error:
+            return None, wp_error
         payload["waypoints"] = waypoints
 
     if not partial or "region" in data:
@@ -6800,8 +6922,7 @@ def sanitize_saved_route_payload(data, partial=False):
 
 
 def saved_route_record_to_api(record):
-    raw_waypoints = record.get("waypoints")
-    waypoints = raw_waypoints if isinstance(raw_waypoints, list) else []
+    waypoints = normalize_stored_waypoints(record.get("waypoints"))
     raw_length = record.get("total_length_meters")
     total_length_meters = float(raw_length) if isinstance(raw_length, (int, float)) and math.isfinite(raw_length) else None
     return {
@@ -7134,9 +7255,13 @@ def nav_start():
     import datetime
     now_str = datetime.datetime.utcnow().isoformat() + "Z"
     start_near_name, end_near_name = navigation_near_names(data, pb_url=pb_url)
+    waypoints, wp_error = sanitize_waypoints_list(data.get("waypoints"))
+    if wp_error:
+        return region_error("invalid_waypoints", wp_error)
     try:
         navigation_points = [
             parse_route_point((data.get("start_lat"), data.get("start_lon")), "start"),
+            *[parse_route_point(wp, "waypoint", idx) for idx, wp in enumerate(waypoints)],
             parse_route_point((data.get("end_lat"), data.get("end_lon")), "destination"),
         ]
     except ValueError as error:
@@ -7160,6 +7285,7 @@ def nav_start():
         "end_point_name": data.get("end_point_name") or "Destination",
         "start_near_name": start_near_name,
         "end_near_name": end_near_name,
+        "waypoints": waypoints,
         "route_geojson": data.get("route_geojson"),
         "total_length_meters": data.get("total_length_meters", 0),
         "total_estimated_time_seconds": data.get("total_estimated_time_seconds", 0),
@@ -8117,8 +8243,7 @@ def sanitize_shared_route_payload(data):
 
 def shared_route_record_to_api(record, base_origin=None):
     token = record.get("share_token") or ""
-    raw_waypoints = record.get("waypoints")
-    waypoints = raw_waypoints if isinstance(raw_waypoints, list) else []
+    waypoints = normalize_stored_waypoints(record.get("waypoints"))
     raw_length = record.get("total_length_meters")
     total_length_meters = float(raw_length) if isinstance(raw_length, (int, float)) and math.isfinite(raw_length) and raw_length > 0 else None
     raw_elev = record.get("elevation_gain_meters")
@@ -8339,10 +8464,10 @@ def stateless_route_preview():
     waypoints = []
     raw_wp = str(request.args.get("wp") or "").strip()
     if raw_wp:
-        for item in raw_wp.split(";")[:10]:
+        for item in raw_wp.split(";")[:MAX_ROUTE_WAYPOINTS]:
             parsed = _parse_lat_lon_query_param(item)
             if parsed:
-                waypoints.append([parsed[0], parsed[1]])
+                waypoints.append({"lat": parsed[0], "lon": parsed[1], "name": "", "kind": "stop"})
 
     if not name:
         if start_name and end_name:
@@ -8453,6 +8578,7 @@ def nav_sync():
             "end_point_name": r.get("end_point_name") or "Destination",
             "start_near_name": clean_optional_text(r.get("start_near_name"), 300),
             "end_near_name": clean_optional_text(r.get("end_near_name"), 300),
+            "waypoints": normalize_stored_waypoints(r.get("waypoints")),
             "route_geojson": r.get("route_geojson") or {
                 "type": "Feature",
                 "geometry": {

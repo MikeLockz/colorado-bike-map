@@ -702,8 +702,8 @@ def render_route_preview_png(
 
     all_points = [(float(start_lat), float(start_lon)), (float(end_lat), float(end_lon))]
     for wp in waypoints:
-        if isinstance(wp, (list, tuple)) and len(wp) >= 2:
-            all_points.append((float(wp[0]), float(wp[1])))
+        if isinstance(wp, dict) and wp.get("lat") is not None and wp.get("lon") is not None:
+            all_points.append((float(wp["lat"]), float(wp["lon"])))
     for seg in segments:
         for pt in seg.get("coords") or []:
             if isinstance(pt, (list, tuple)) and len(pt) >= 2:
@@ -749,8 +749,8 @@ def render_route_preview_png(
     if not projected_segments:
         fallback_pts = [project(start_lat, start_lon)]
         for wp in waypoints:
-            if isinstance(wp, (list, tuple)) and len(wp) >= 2:
-                fallback_pts.append(project(wp[0], wp[1]))
+            if isinstance(wp, dict) and wp.get("lat") is not None and wp.get("lon") is not None:
+                fallback_pts.append(project(float(wp["lat"]), float(wp["lon"])))
         fallback_pts.append(project(end_lat, end_lon))
         projected_segments.append((fallback_pts, DEFAULT_ROUTE_RGB))
 
@@ -771,10 +771,14 @@ def render_route_preview_png(
 
     # 3. Waypoint, Start, and Destination pins
     for wp in waypoints:
-        if isinstance(wp, (list, tuple)) and len(wp) >= 2:
-            wx, wy = project(wp[0], wp[1])
-            canvas.draw_circle(wx, wy, 7.5, (255, 255, 255), 0.95)
-            canvas.draw_circle(wx, wy, 5.0, (255, 179, 0), 1.0)
+        if isinstance(wp, dict) and wp.get("lat") is not None and wp.get("lon") is not None:
+            wx, wy = project(float(wp["lat"]), float(wp["lon"]))
+            if wp.get("kind") == "via":
+                canvas.draw_circle(wx, wy, 5.5, (6, 12, 18), 0.95)
+                canvas.draw_circle(wx, wy, 3.8, (255, 255, 255), 1.0)
+            else:
+                canvas.draw_circle(wx, wy, 7.5, (255, 255, 255), 0.95)
+                canvas.draw_circle(wx, wy, 5.0, (255, 179, 0), 1.0)
 
     sx, sy = project(start_lat, start_lon)
     ex, ey = project(end_lat, end_lon)

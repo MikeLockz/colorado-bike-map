@@ -52,9 +52,9 @@ if __name__ == "__main__":
         start=(40.030, -105.234),
         end=(40.030, -105.234),
         waypoints=[
-            [40.040, -105.265],
-            [40.015, -105.292],
-            [39.998, -105.263]
+            {"lat": 40.040, "lon": -105.265, "name": "North-Central", "kind": "via"},
+            {"lat": 40.015, "lon": -105.292, "name": "West", "kind": "via"},
+            {"lat": 39.998, "lon": -105.263, "name": "South/Campus", "kind": "via"},
         ]
     )
     
@@ -70,9 +70,9 @@ if __name__ == "__main__":
         start=(40.030, -105.234),
         end=(40.030, -105.234),
         waypoints=[
-            [40.060, -105.275],
-            [39.998, -105.283],
-            [39.970, -105.245],
-            [40.045, -105.210]
+            {"lat": 40.060, "lon": -105.275, "name": "Wonderland", "kind": "via"},
+            {"lat": 39.998, "lon": -105.283, "name": "Chautauqua", "kind": "via"},
+            {"lat": 39.970, "lon": -105.245, "name": "Marshall", "kind": "via"},
+            {"lat": 40.045, "lon": -105.210, "name": "Gunbarrel", "kind": "via"},
         ]
     )

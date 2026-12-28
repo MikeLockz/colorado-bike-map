@@ -104,7 +104,7 @@ jobs:
           node --check cloudflare/src/pmtiles.js
           node --check cloudflare/src/index.js
           python3 cloudflare/build_styles.py --check
-          node --test cloudflare/test_worker.mjs tools/test_household_oidc.mjs tools/test_household_web.mjs tools/test_geolocation_web.mjs
+          node --test cloudflare/test_worker.mjs tools/test_household_oidc.mjs tools/test_household_web.mjs tools/test_geolocation_web.mjs tools/test_waypoints_web.mjs
   image-build-components:
     needs: [changes]
     if: needs.changes.outputs.docker_images == 'true'

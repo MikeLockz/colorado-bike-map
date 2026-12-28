@@ -150,7 +150,10 @@ LONG_ROUTES: list[dict[str, Any]] = [
         "start_lon": -105.2435,
         "end_lat": 39.9270,
         "end_lon": -105.0800,
-        "waypoints": [[39.963, -105.166], [39.946, -105.125]],
+        "waypoints": [
+            {"lat": 39.963, "lon": -105.166, "name": "", "kind": "via"},
+            {"lat": 39.946, "lon": -105.125, "name": "", "kind": "via"},
+        ],
     },
     {
         "label": "long:boulder-louisville-lafayette",
@@ -158,7 +161,10 @@ LONG_ROUTES: list[dict[str, Any]] = [
         "start_lon": -105.2470,
         "end_lat": 39.9945,
         "end_lon": -105.0895,
-        "waypoints": [[39.9745, -105.1675], [39.9780, -105.1325]],
+        "waypoints": [
+            {"lat": 39.9745, "lon": -105.1675, "name": "", "kind": "via"},
+            {"lat": 39.9780, "lon": -105.1325, "name": "", "kind": "via"},
+        ],
     },
     {
         "label": "long:boulder-b180-loop",
@@ -166,7 +172,11 @@ LONG_ROUTES: list[dict[str, Any]] = [
         "start_lon": -105.234,
         "end_lat": 40.030,
         "end_lon": -105.234,
-        "waypoints": [[40.040, -105.265], [40.015, -105.292], [39.998, -105.263]],
+        "waypoints": [
+            {"lat": 40.040, "lon": -105.265, "name": "", "kind": "via"},
+            {"lat": 40.015, "lon": -105.292, "name": "", "kind": "via"},
+            {"lat": 39.998, "lon": -105.263, "name": "", "kind": "via"},
+        ],
     },
     {
         "label": "long:boulder-b360-loop",
@@ -175,10 +185,10 @@ LONG_ROUTES: list[dict[str, Any]] = [
         "end_lat": 40.030,
         "end_lon": -105.234,
         "waypoints": [
-            [40.060, -105.275],
-            [39.998, -105.283],
-            [39.970, -105.245],
-            [40.045, -105.210],
+            {"lat": 40.060, "lon": -105.275, "name": "", "kind": "via"},
+            {"lat": 39.998, "lon": -105.283, "name": "", "kind": "via"},
+            {"lat": 39.970, "lon": -105.245, "name": "", "kind": "via"},
+            {"lat": 40.045, "lon": -105.210, "name": "", "kind": "via"},
         ],
     },
 ]

@@ -449,7 +449,7 @@ struct MainMapView: View {
     }
 
     private var routeMarkerCoordinates: [CLLocationCoordinate2D] {
-        [viewModel.startLocation, viewModel.endLocation].compactMap { $0 } + viewModel.waypoints
+        [viewModel.startLocation, viewModel.endLocation].compactMap { $0 } + viewModel.waypointCoordinates
     }
 
     private func currentStartCoordinate() -> CLLocationCoordinate2D? {
@@ -1493,7 +1493,7 @@ struct MainMapView: View {
             pendingHomeCoordinate: viewModel.pendingHomeCoordinate,
             userCoordinate: locationManager.currentLocation?.coordinate,
             routeCoordinatePaths: viewModel.routeResponse?.routeCoordinatePaths ?? [],
-            waypoints: viewModel.waypoints,
+            waypoints: viewModel.waypointCoordinates,
             showOfficialRoutes: viewModel.showOfficialRoutesLayer,
             isSelectingHomeLocation: viewModel.isSelectingHomeLocation,
             mapSelectionMode: mapSelectionMode,

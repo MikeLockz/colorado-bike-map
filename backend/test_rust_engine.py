@@ -414,7 +414,7 @@ class GolfPathAndPresetRegressionTests(unittest.TestCase):
         )
         # Loop starts and ends at Broomfield County Commons Park (not Eagle Trace Golf Club)
         self.assertEqual(preset["start"], preset["end"])
-        for lat, lon in [preset["start"], *preset["waypoints"]]:
+        for lat, lon in [preset["start"], *[(wp["lat"], wp["lon"]) for wp in preset["waypoints"]]]:
             self.assertGreaterEqual(lat, 39.928)
             self.assertLessEqual(lat, 39.937)
             self.assertGreaterEqual(lon, -105.053)

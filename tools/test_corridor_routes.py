@@ -555,7 +555,7 @@ function applyRoute(targetMap, route, markerSink) {{
   markerSink.forEach(m => m.remove());
   markerSink.length = 0;
   if (route.start) markerSink.push(new maplibregl.Marker({{ element: makePinEl("pin-s", "S"), anchor: "center" }}).setLngLat(toLngLat(route.start)).addTo(targetMap));
-  (route.waypoints || []).forEach((wp, i) => markerSink.push(new maplibregl.Marker({{ element: makePinEl("pin-w", String(i + 1)), anchor: "center" }}).setLngLat(toLngLat(wp)).addTo(targetMap)));
+  (route.waypoints || []).forEach((wp, i) => markerSink.push(new maplibregl.Marker({{ element: makePinEl("pin-w", String(i + 1)), anchor: "center" }}).setLngLat([wp.lon, wp.lat]).addTo(targetMap)));
   if (route.end) markerSink.push(new maplibregl.Marker({{ element: makePinEl("pin-e", "E"), anchor: "center" }}).setLngLat(toLngLat(route.end)).addTo(targetMap));
   return boundsPts;
 }}

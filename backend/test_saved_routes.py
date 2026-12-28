@@ -23,7 +23,7 @@ class SavedRoutesApiTests(unittest.TestCase):
             "end_lon": -105.234,
             "start_point_name": "Home",
             "end_point_name": "Valmont Bike Park",
-            "waypoints": [[40.020, -105.250]],
+            "waypoints": [{"lat": 40.020, "lon": -105.250, "name": "  Boulder Creek  ", "kind": "stop"}],
             "region": "boulder",
             "total_length_meters": 5200.5,
             "notes": "Quiet creek path",
@@ -32,7 +32,10 @@ class SavedRoutesApiTests(unittest.TestCase):
         self.assertEqual(payload["name"], "Morning Commute")
         self.assertEqual(payload["start_lat"], 40.015)
         self.assertEqual(payload["end_lon"], -105.234)
-        self.assertEqual(payload["waypoints"], [[40.020, -105.250]])
+        self.assertEqual(
+            payload["waypoints"],
+            [{"lat": 40.020, "lon": -105.250, "name": "Boulder Creek", "kind": "stop"}],
+        )
         self.assertEqual(payload["total_length_meters"], 5200.5)
 
     def test_sanitize_saved_route_payload_rejects_invalid_inputs(self):
@@ -60,9 +63,29 @@ class SavedRoutesApiTests(unittest.TestCase):
             "start_lon": -105.2,
             "end_lat": 40.1,
             "end_lon": -105.3,
-            "waypoints": [["not-a-lat", -105.2]],
+            "waypoints": [{"lat": "not-a-lat", "lon": -105.2}],
         }, partial=False)
         self.assertIn("waypoint", err.lower())
+
+        _, err = app_module.sanitize_saved_route_payload({
+            "name": "Legacy Array Rejected",
+            "start_lat": 40.0,
+            "start_lon": -105.2,
+            "end_lat": 40.1,
+            "end_lon": -105.3,
+            "waypoints": [[40.01, -105.21]],
+        }, partial=False)
+        self.assertIn("object", err.lower())
+
+        _, err = app_module.sanitize_saved_route_payload({
+            "name": "Bad Kind",
+            "start_lat": 40.0,
+            "start_lon": -105.2,
+            "end_lat": 40.1,
+            "end_lon": -105.3,
+            "waypoints": [{"lat": 40.01, "lon": -105.21, "kind": "invalid"}],
+        }, partial=False)
+        self.assertIn("kind", err.lower())
 
         _, err = app_module.sanitize_saved_route_payload({
             "name": "Too Many Waypoints",
@@ -70,7 +93,7 @@ class SavedRoutesApiTests(unittest.TestCase):
             "start_lon": -105.2,
             "end_lat": 40.1,
             "end_lon": -105.3,
-            "waypoints": [[40.01, -105.21]] * 26,
+            "waypoints": [{"lat": 40.01, "lon": -105.21, "kind": "via"}] * 26,
         }, partial=False)
         self.assertIn("25", err)
 

@@ -76,20 +76,50 @@ class MultiRegionContractTests(unittest.TestCase):
             (40.015, -105.24),
             (40.016, -105.239),
             "boulder",
-            waypoints=[[39.970, -105.175], [39.94, -105.075]],
+            waypoints=[
+                {"lat": 39.970, "lon": -105.175, "name": "Davidson Mesa", "kind": "stop"},
+                {"lat": 39.94, "lon": -105.075, "name": "", "kind": "via"},
+            ],
         )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()["region"], router.UNIFIED_GRAPH_ID)
+        body = response.get_json()
+        self.assertEqual(body["region"], router.UNIFIED_GRAPH_ID)
+        self.assertEqual(len(body["legs"]), 3)
+        self.assertEqual([leg["leg_index"] for leg in body["legs"]], [0, 1, 2])
+        self.assertEqual(body["legs"][0]["segment_start"], 0)
+        self.assertEqual(body["legs"][-1]["segment_end"], len(body["segments"]))
+        for leg in body["legs"]:
+            for seg in body["segments"][leg["segment_start"]:leg["segment_end"]]:
+                self.assertEqual(seg["leg_index"], leg["leg_index"])
 
     def test_unsupported_waypoint_is_rejected(self):
         response = self.route(
             (40.015, -105.24),
             (40.016, -105.239),
             "boulder",
-            waypoints=[[0, 0]],
+            waypoints=[{"lat": 0, "lon": 0, "name": "", "kind": "stop"}],
         )
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.get_json()["error"]["code"], "unsupported_coordinate")
+
+    def test_invalid_waypoint_schema_and_limit_are_rejected(self):
+        legacy_resp = self.route(
+            (40.015, -105.24),
+            (40.016, -105.239),
+            "boulder",
+            waypoints=[[40.0155, -105.2395]],
+        )
+        self.assertEqual(legacy_resp.status_code, 400)
+        self.assertEqual(legacy_resp.get_json()["error"]["code"], "invalid_waypoints")
+
+        too_many_resp = self.route(
+            (40.015, -105.24),
+            (40.016, -105.239),
+            "boulder",
+            waypoints=[{"lat": 40.0155, "lon": -105.2395, "kind": "via"}] * 26,
+        )
+        self.assertEqual(too_many_resp.status_code, 400)
+        self.assertEqual(too_many_resp.get_json()["error"]["code"], "invalid_waypoints")
 
     def test_invalid_region_name_is_rejected(self):
         response = self.route((40.015, -105.24), (40.016, -105.239), "unknown_city")
