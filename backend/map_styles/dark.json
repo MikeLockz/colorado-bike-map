@@ -18,7 +18,8 @@
       "type": "background",
       "paint": {
         "background-color": "rgb(12,12,12)"
-      }
+      },
+      "layout": {}
     },
     {
       "id": "water",
@@ -51,7 +52,8 @@
       "paint": {
         "fill-antialias": false,
         "fill-color": "rgb(27 ,27 ,29)"
-      }
+      },
+      "layout": {}
     },
     {
       "id": "landcover_ice_shelf",
@@ -85,7 +87,8 @@
       "paint": {
         "fill-color": "rgb(12,12,12)",
         "fill-opacity": 0.7
-      }
+      },
+      "layout": {}
     },
     {
       "id": "landcover_glacier",
@@ -131,7 +134,8 @@
           8,
           0.5
         ]
-      }
+      },
+      "layout": {}
     },
     {
       "id": "landuse_residential",
@@ -165,7 +169,8 @@
       "paint": {
         "fill-color": "hsl(0,2%,5%)",
         "fill-opacity": 0.4
-      }
+      },
+      "layout": {}
     },
     {
       "id": "landcover_wood",
@@ -219,7 +224,8 @@
           0,
           0
         ]
-      }
+      },
+      "layout": {}
     },
     {
       "id": "landuse_park",
@@ -251,7 +257,8 @@
       ],
       "paint": {
         "fill-color": "rgb(32,32,32)"
-      }
+      },
+      "layout": {}
     },
     {
       "id": "waterway",
@@ -272,7 +279,8 @@
       ],
       "paint": {
         "line-color": "rgb(27 ,27 ,29)"
-      }
+      },
+      "layout": {}
     },
     {
       "id": "water_name",
@@ -357,7 +365,8 @@
         "fill-antialias": true,
         "fill-color": "rgb(10,10,10)",
         "fill-outline-color": "rgb(27 ,27 ,29)"
-      }
+      },
+      "layout": {}
     },
     {
       "id": "aeroway-taxiway",
@@ -478,7 +487,8 @@
       "paint": {
         "fill-color": "#000",
         "fill-opacity": 1
-      }
+      },
+      "layout": {}
     },
     {
       "id": "aeroway-runway",
@@ -567,7 +577,8 @@
       "paint": {
         "fill-antialias": true,
         "fill-color": "rgb(12,12,12)"
-      }
+      },
+      "layout": {}
     },
     {
       "id": "road_pier",
@@ -661,20 +672,37 @@
           1.5,
           1.5
         ],
-        "line-opacity": 0.9,
-        "line-width": [
+        "line-opacity": [
           "interpolate",
           [
-            "exponential",
-            1.2
+            "linear"
           ],
           [
             "zoom"
           ],
           13,
-          1,
+          0.85,
+          17,
+          0.7,
+          19,
+          0.32
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          13,
+          1.0,
+          16,
+          2.4,
+          18,
+          3.8,
           20,
-          10
+          5.2
         ]
       }
     },
@@ -724,15 +752,25 @@
           "interpolate",
           [
             "exponential",
-            1.55
+            2
           ],
           [
             "zoom"
           ],
           13,
-          1.8,
+          1.6,
+          15,
+          3.0,
+          16,
+          4.8,
+          17,
+          8.2,
+          18,
+          15.0,
+          19,
+          28.0,
           20,
-          20
+          54.0
         ]
       }
     },
@@ -786,15 +824,99 @@
           "interpolate",
           [
             "exponential",
-            1.3
+            2
           ],
           [
             "zoom"
           ],
           10,
-          3,
+          3.0,
+          14,
+          5.8,
+          15,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            6.0,
+            7.2
+          ],
+          16,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            8.8,
+            10.6
+          ],
+          17,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            14.4,
+            17.4
+          ],
+          18,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            25.0,
+            30.8
+          ],
+          19,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            45.6,
+            56.0
+          ],
           20,
-          23
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            84.5,
+            103.0
+          ]
         ]
       }
     },
@@ -844,15 +966,99 @@
           "interpolate",
           [
             "exponential",
-            1.3
+            2
           ],
           [
             "zoom"
           ],
           10,
-          2,
+          2.0,
+          14,
+          4.2,
+          15,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            4.4,
+            5.4
+          ],
+          16,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            6.8,
+            8.4
+          ],
+          17,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            12.0,
+            14.8
+          ],
+          18,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            22.0,
+            27.5
+          ],
+          19,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            42.0,
+            52.0
+          ],
           20,
-          20
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "oneway"
+              ],
+              1
+            ],
+            80.0,
+            98.0
+          ]
         ]
       }
     },
@@ -958,7 +1164,7 @@
           "interpolate",
           [
             "exponential",
-            1.4
+            2
           ],
           [
             "zoom"
@@ -967,8 +1173,14 @@
           0,
           6,
           3,
+          14,
+          8.2,
+          16,
+          14.0,
+          18,
+          42.0,
           20,
-          40
+          130.0
         ]
       }
     },
@@ -1023,7 +1235,7 @@
           "interpolate",
           [
             "exponential",
-            1.4
+            2
           ],
           [
             "zoom"
@@ -1032,8 +1244,215 @@
           2,
           6,
           1.3,
+          14,
+          6.0,
+          16,
+          11.0,
+          18,
+          34.0,
           20,
-          30
+          120.0
+        ]
+      }
+    },
+    {
+      "id": "road-pavement-curb",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "road_pavement",
+      "minzoom": 15,
+      "filter": [
+        "==",
+        [
+          "get",
+          "pave_kind"
+        ],
+        "corridor"
+      ],
+      "layout": {
+        "line-cap": "round",
+        "line-join": "round"
+      },
+      "paint": {
+        "line-color": "#454e5e",
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          1.4,
+          17,
+          2.2,
+          19,
+          3.2,
+          20,
+          4.0
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15.0,
+          0.0,
+          15.8,
+          0.95
+        ]
+      }
+    },
+    {
+      "id": "road-pavement-corridor",
+      "type": "fill",
+      "source": "bike-routes",
+      "source-layer": "road_pavement",
+      "minzoom": 15,
+      "filter": [
+        "match",
+        [
+          "get",
+          "pave_kind"
+        ],
+        [
+          "corridor",
+          "corridor_unpaved"
+        ],
+        true,
+        false
+      ],
+      "paint": {
+        "fill-antialias": true,
+        "fill-color": [
+          "match",
+          [
+            "get",
+            "pave_kind"
+          ],
+          "corridor_unpaved",
+          "#1a1917",
+          "#1e222a"
+        ],
+        "fill-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15.0,
+          0.0,
+          15.8,
+          1.0
+        ]
+      }
+    },
+    {
+      "id": "road-pavement-median-curb",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "road_pavement",
+      "minzoom": 15,
+      "filter": [
+        "match",
+        [
+          "get",
+          "pave_kind"
+        ],
+        [
+          "median",
+          "median_green"
+        ],
+        true,
+        false
+      ],
+      "layout": {
+        "line-cap": "round",
+        "line-join": "round"
+      },
+      "paint": {
+        "line-color": "#4b5563",
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          1.2,
+          17,
+          1.8,
+          19,
+          2.6,
+          20,
+          3.4
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15.0,
+          0.0,
+          15.8,
+          0.92
+        ]
+      }
+    },
+    {
+      "id": "road-pavement-median",
+      "type": "fill",
+      "source": "bike-routes",
+      "source-layer": "road_pavement",
+      "minzoom": 15,
+      "filter": [
+        "match",
+        [
+          "get",
+          "pave_kind"
+        ],
+        [
+          "median",
+          "median_green"
+        ],
+        true,
+        false
+      ],
+      "paint": {
+        "fill-antialias": true,
+        "fill-color": [
+          "match",
+          [
+            "get",
+            "pave_kind"
+          ],
+          "median",
+          "#2b313c",
+          "#18251d"
+        ],
+        "fill-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15.0,
+          0.0,
+          15.8,
+          1.0
         ]
       }
     },
@@ -1706,7 +2125,8 @@
         "line-width": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -1718,13 +2138,15 @@
           15,
           4.2,
           16,
-          5.4,
+          6.2,
           17,
-          6.8,
+          10.0,
           18,
-          8.6,
+          16.5,
           19,
-          10.8
+          28.0,
+          20,
+          48.0
         ],
         "line-opacity": [
           "interpolate",
@@ -1739,9 +2161,9 @@
           14.4,
           0.65,
           15.2,
-          0.25,
+          0.22,
           18,
-          0.28
+          0.22
         ]
       }
     },
@@ -1790,7 +2212,9 @@
           17,
           14.5,
           19,
-          17.5
+          19.0,
+          20,
+          24.0
         ],
         "text-rotation-alignment": "map",
         "text-pitch-alignment": "map",
@@ -2032,7 +2456,8 @@
         "line-offset": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -2041,239 +2466,502 @@
           0,
           15,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
-            [
-              "right",
-              "both"
-            ],
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              1.7,
-              2.6
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -1.7,
-              -2.6
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                1.8,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  2.0,
+                  2.6
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -1.8,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -2.0,
+                  -2.6
+                ]
+              ],
+              0
+            ]
           ],
           16,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
-            [
-              "right",
-              "both"
-            ],
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              2.2,
-              3.4
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -2.2,
-              -3.4
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                2.4,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  2.8,
+                  3.6
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -2.4,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -2.8,
+                  -3.6
+                ]
+              ],
+              0
+            ]
           ],
           17,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
-            [
-              "right",
-              "both"
-            ],
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              3.0,
-              4.4
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -3.0,
-              -4.4
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                3.6,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  4.8,
+                  6.2
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -3.6,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -4.8,
+                  -6.2
+                ]
+              ],
+              0
+            ]
           ],
           18,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
-            [
-              "right",
-              "both"
-            ],
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              4.2,
-              5.6
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -4.2,
-              -5.6
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                6.4,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  9.2,
+                  11.8
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -6.4,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -9.2,
+                  -11.8
+                ]
+              ],
+              0
+            ]
           ],
           19,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
-            [
-              "right",
-              "both"
-            ],
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              6.0,
-              7.2
+              [
+                "right",
+                "both"
+              ],
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                12.2,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  18.0,
+                  23.0
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -12.2,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -18.0,
+                  -23.0
+                ]
+              ],
+              0
+            ]
+          ],
+          20,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "curb_snapped"
+              ],
+              true
             ],
-            "left",
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              -6.0,
-              -7.2
-            ],
-            0
+              [
+                "right",
+                "both"
+              ],
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                24.0,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  35.5,
+                  45.0
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -24.0,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -35.5,
+                  -45.0
+                ]
+              ],
+              0
+            ]
           ]
         ],
         "line-width": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -2342,7 +3030,7 @@
             ],
             "center",
             4.0,
-            2.1
+            2.2
           ],
           16,
           [
@@ -2357,7 +3045,7 @@
             ],
             "center",
             4.5,
-            2.4
+            2.6
           ],
           17,
           [
@@ -2371,8 +3059,8 @@
               "center"
             ],
             "center",
-            5.0,
-            2.9
+            5.2,
+            3.4
           ],
           18,
           [
@@ -2386,8 +3074,8 @@
               "center"
             ],
             "center",
-            5.6,
-            3.5
+            6.2,
+            4.8
           ],
           19,
           [
@@ -2401,8 +3089,23 @@
               "center"
             ],
             "center",
-            6.2,
-            4.1
+            8.0,
+            7.2
+          ],
+          20,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            11.5,
+            12.6
           ]
         ],
         "line-opacity": [
@@ -2507,6 +3210,14 @@
             "lane_side"
           ],
           "both"
+        ],
+        [
+          "!=",
+          [
+            "get",
+            "curb_snapped"
+          ],
+          true
         ]
       ],
       "layout": {
@@ -2546,7 +3257,8 @@
         "line-offset": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -2565,7 +3277,7 @@
               "major"
             ],
             "minor",
-            -1.7,
+            -1.8,
             -2.6
           ],
           16,
@@ -2580,8 +3292,8 @@
               "major"
             ],
             "minor",
-            -2.2,
-            -3.4
+            -2.4,
+            -3.6
           ],
           17,
           [
@@ -2595,8 +3307,8 @@
               "major"
             ],
             "minor",
-            -3.0,
-            -4.4
+            -3.6,
+            -6.2
           ],
           18,
           [
@@ -2610,8 +3322,8 @@
               "major"
             ],
             "minor",
-            -4.2,
-            -5.6
+            -6.4,
+            -11.8
           ],
           19,
           [
@@ -2625,14 +3337,30 @@
               "major"
             ],
             "minor",
-            -6.0,
-            -7.2
+            -12.2,
+            -23.0
+          ],
+          20,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -24.0,
+            -45.0
           ]
         ],
         "line-width": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -2640,15 +3368,17 @@
           14.5,
           2.0,
           15,
-          2.1,
+          2.2,
           16,
-          2.4,
+          2.6,
           17,
-          2.9,
+          3.4,
           18,
-          3.5,
+          4.8,
           19,
-          4.1
+          7.2,
+          20,
+          12.6
         ],
         "line-opacity": [
           "interpolate",
@@ -2716,7 +3446,8 @@
         "line-offset": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -2725,18 +3456,30 @@
           0,
           15,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
             [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "lane_side"
+                ],
+                "center"
+              ],
               "right",
-              "both"
+              -2.2,
+              "left",
+              2.2,
+              0
             ],
             [
               "match",
@@ -2744,45 +3487,96 @@
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              1.2,
-              1.9
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -1.2,
-              -1.9
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                0.8,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  1.0,
+                  1.5
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -0.8,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -1.0,
+                  -1.5
+                ]
+              ],
+              0
+            ]
           ],
           16,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
             [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "lane_side"
+                ],
+                "center"
+              ],
               "right",
-              "both"
+              -2.6,
+              "left",
+              2.6,
+              0
             ],
             [
               "match",
@@ -2790,45 +3584,96 @@
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              1.7,
-              2.6
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -1.7,
-              -2.6
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                1.1,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  1.5,
+                  2.1
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -1.1,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -1.5,
+                  -2.1
+                ]
+              ],
+              0
+            ]
           ],
           17,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
             [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "lane_side"
+                ],
+                "center"
+              ],
               "right",
-              "both"
+              -3.5,
+              "left",
+              3.5,
+              0
             ],
             [
               "match",
@@ -2836,45 +3681,96 @@
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              2.4,
-              3.5
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -2.4,
-              -3.5
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                1.8,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  2.8,
+                  4.0
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -1.8,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -2.8,
+                  -4.0
+                ]
+              ],
+              0
+            ]
           ],
           18,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
             [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "lane_side"
+                ],
+                "center"
+              ],
               "right",
-              "both"
+              -5.0,
+              "left",
+              5.0,
+              0
             ],
             [
               "match",
@@ -2882,45 +3778,96 @@
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              3.4,
-              4.6
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -3.4,
-              -4.6
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                3.6,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  6.0,
+                  8.4
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -3.6,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -6.0,
+                  -8.4
+                ]
+              ],
+              0
+            ]
           ],
           19,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
             [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "lane_side"
+                ],
+                "center"
+              ],
               "right",
-              "both"
+              -7.6,
+              "left",
+              7.6,
+              0
             ],
             [
               "match",
@@ -2928,30 +3875,166 @@
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              4.8,
-              5.9
+              [
+                "right",
+                "both"
+              ],
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                7.5,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  12.8,
+                  17.5
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -7.5,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -12.8,
+                  -17.5
+                ]
+              ],
+              0
+            ]
+          ],
+          20,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "curb_snapped"
+              ],
+              true
             ],
-            "left",
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              -4.8,
-              -5.9
+              "right",
+              -13.2,
+              "left",
+              13.2,
+              0
             ],
-            0
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "lane_side"
+                ],
+                "center"
+              ],
+              [
+                "right",
+                "both"
+              ],
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                15.5,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  26.0,
+                  35.0
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -15.5,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -26.0,
+                  -35.0
+                ]
+              ],
+              0
+            ]
           ]
         ],
         "line-width": [
@@ -2963,11 +4046,17 @@
             "zoom"
           ],
           15,
-          1.0,
+          1.1,
+          16,
+          1.3,
           17,
-          1.4,
+          1.6,
+          18,
+          2.1,
           19,
-          1.8
+          3.0,
+          20,
+          4.5
         ],
         "line-dasharray": [
           1.5,
@@ -3011,6 +4100,14 @@
             "lane_side"
           ],
           "both"
+        ],
+        [
+          "!=",
+          [
+            "get",
+            "curb_snapped"
+          ],
+          true
         ]
       ],
       "layout": {
@@ -3035,7 +4132,8 @@
         "line-offset": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -3054,8 +4152,8 @@
               "major"
             ],
             "minor",
-            -1.2,
-            -1.9
+            -0.8,
+            -1.5
           ],
           16,
           [
@@ -3069,8 +4167,8 @@
               "major"
             ],
             "minor",
-            -1.7,
-            -2.6
+            -1.1,
+            -2.1
           ],
           17,
           [
@@ -3084,8 +4182,8 @@
               "major"
             ],
             "minor",
-            -2.4,
-            -3.5
+            -1.8,
+            -4.0
           ],
           18,
           [
@@ -3099,8 +4197,8 @@
               "major"
             ],
             "minor",
-            -3.4,
-            -4.6
+            -3.6,
+            -8.4
           ],
           19,
           [
@@ -3114,8 +4212,23 @@
               "major"
             ],
             "minor",
-            -4.8,
-            -5.9
+            -7.5,
+            -17.5
+          ],
+          20,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -15.5,
+            -35.0
           ]
         ],
         "line-width": [
@@ -3127,11 +4240,17 @@
             "zoom"
           ],
           15,
-          1.0,
+          1.1,
+          16,
+          1.3,
           17,
-          1.4,
+          1.6,
+          18,
+          2.1,
           19,
-          1.8
+          3.0,
+          20,
+          4.5
         ],
         "line-dasharray": [
           1.5,
@@ -3188,7 +4307,8 @@
         "line-offset": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -3197,239 +4317,502 @@
           0,
           15,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
-            [
-              "right",
-              "both"
-            ],
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              2.3,
-              3.3
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -2.3,
-              -3.3
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                1.8,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  2.0,
+                  2.6
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -1.8,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -2.0,
+                  -2.6
+                ]
+              ],
+              0
+            ]
           ],
           16,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
-            [
-              "right",
-              "both"
-            ],
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              3.0,
-              4.3
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -3.0,
-              -4.3
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                2.4,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  2.8,
+                  3.6
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -2.4,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -2.8,
+                  -3.6
+                ]
+              ],
+              0
+            ]
           ],
           17,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
-            [
-              "right",
-              "both"
-            ],
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              4.0,
-              5.5
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -4.0,
-              -5.5
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                3.6,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  4.8,
+                  6.2
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -3.6,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -4.8,
+                  -6.2
+                ]
+              ],
+              0
+            ]
           ],
           18,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
-            [
-              "right",
-              "both"
-            ],
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              5.4,
-              7.0
-            ],
-            "left",
-            [
-              "match",
               [
-                "coalesce",
-                [
-                  "get",
-                  "road_class"
-                ],
-                "major"
+                "right",
+                "both"
               ],
-              "minor",
-              -5.4,
-              -7.0
-            ],
-            0
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                6.4,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  9.2,
+                  11.8
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -6.4,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -9.2,
+                  -11.8
+                ]
+              ],
+              0
+            ]
           ],
           19,
           [
-            "match",
+            "case",
             [
-              "coalesce",
+              "==",
               [
                 "get",
-                "lane_side"
+                "curb_snapped"
               ],
-              "center"
+              true
             ],
-            [
-              "right",
-              "both"
-            ],
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              7.3,
-              8.8
+              [
+                "right",
+                "both"
+              ],
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                12.2,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  18.0,
+                  23.0
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -12.2,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -18.0,
+                  -23.0
+                ]
+              ],
+              0
+            ]
+          ],
+          20,
+          [
+            "case",
+            [
+              "==",
+              [
+                "get",
+                "curb_snapped"
+              ],
+              true
             ],
-            "left",
+            0,
             [
               "match",
               [
                 "coalesce",
                 [
                   "get",
-                  "road_class"
+                  "lane_side"
                 ],
-                "major"
+                "center"
               ],
-              "minor",
-              -7.3,
-              -8.8
-            ],
-            0
+              [
+                "right",
+                "both"
+              ],
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                24.0,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  35.5,
+                  45.0
+                ]
+              ],
+              "left",
+              [
+                "match",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "road_class"
+                  ],
+                  "major"
+                ],
+                "minor",
+                -24.0,
+                [
+                  "case",
+                  [
+                    "==",
+                    [
+                      "get",
+                      "is_oneway"
+                    ],
+                    true
+                  ],
+                  -35.5,
+                  -45.0
+                ]
+              ],
+              0
+            ]
           ]
         ],
         "line-width": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -3468,7 +4851,7 @@
             ],
             "center",
             4.9,
-            2.9
+            3.0
           ],
           17,
           [
@@ -3482,8 +4865,8 @@
               "center"
             ],
             "center",
-            5.3,
-            3.4
+            5.5,
+            3.8
           ],
           18,
           [
@@ -3497,8 +4880,8 @@
               "center"
             ],
             "center",
-            5.8,
-            4.0
+            6.6,
+            5.2
           ],
           19,
           [
@@ -3512,8 +4895,23 @@
               "center"
             ],
             "center",
-            6.4,
-            4.7
+            8.4,
+            7.8
+          ],
+          20,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            12.0,
+            13.6
           ]
         ],
         "line-opacity": [
@@ -3554,6 +4952,14 @@
             "lane_side"
           ],
           "both"
+        ],
+        [
+          "!=",
+          [
+            "get",
+            "curb_snapped"
+          ],
+          true
         ]
       ],
       "layout": {
@@ -3578,7 +4984,8 @@
         "line-offset": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -3597,8 +5004,8 @@
               "major"
             ],
             "minor",
-            -2.3,
-            -3.3
+            -1.8,
+            -2.6
           ],
           16,
           [
@@ -3612,8 +5019,8 @@
               "major"
             ],
             "minor",
-            -3.0,
-            -4.3
+            -2.4,
+            -3.6
           ],
           17,
           [
@@ -3627,8 +5034,8 @@
               "major"
             ],
             "minor",
-            -4.0,
-            -5.5
+            -3.6,
+            -6.2
           ],
           18,
           [
@@ -3642,8 +5049,8 @@
               "major"
             ],
             "minor",
-            -5.4,
-            -7.0
+            -6.4,
+            -11.8
           ],
           19,
           [
@@ -3657,14 +5064,30 @@
               "major"
             ],
             "minor",
-            -7.3,
-            -8.8
+            -12.2,
+            -23.0
+          ],
+          20,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -24.0,
+            -45.0
           ]
         ],
         "line-width": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -3674,13 +5097,15 @@
           15,
           2.5,
           16,
-          2.9,
+          3.0,
           17,
-          3.4,
+          3.8,
           18,
-          4.0,
+          5.2,
           19,
-          4.7
+          7.8,
+          20,
+          13.6
         ],
         "line-opacity": [
           "interpolate",
@@ -3822,7 +5247,8 @@
         "line-width": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -3871,6 +5297,51 @@
             3,
             3.8,
             3.0
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "bike_tier"
+              ],
+              4
+            ],
+            3,
+            5.4,
+            4.4
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "bike_tier"
+              ],
+              4
+            ],
+            3,
+            8.6,
+            7.2
+          ],
+          20,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "bike_tier"
+              ],
+              4
+            ],
+            3,
+            14.5,
+            12.2
           ]
         ],
         "line-opacity": [
@@ -4009,7 +5480,8 @@
         "line-width": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -4073,6 +5545,51 @@
             2,
             4.9,
             3.7
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "bike_tier"
+              ],
+              4
+            ],
+            2,
+            6.8,
+            5.4
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "bike_tier"
+              ],
+              4
+            ],
+            2,
+            10.6,
+            8.6
+          ],
+          20,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "bike_tier"
+              ],
+              4
+            ],
+            2,
+            18.0,
+            15.0
           ]
         ],
         "line-opacity": [
@@ -4238,7 +5755,8 @@
         "line-width": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -4310,6 +5828,57 @@
             3,
             3.9,
             2.8
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "bike_tier"
+              ],
+              4
+            ],
+            2,
+            7.4,
+            3,
+            5.6,
+            4.4
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "bike_tier"
+              ],
+              4
+            ],
+            2,
+            11.6,
+            3,
+            9.0,
+            7.4
+          ],
+          20,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "bike_tier"
+              ],
+              4
+            ],
+            2,
+            19.6,
+            3,
+            15.6,
+            13.2
           ]
         ],
         "line-opacity": [
@@ -4445,7 +6014,8 @@
         "line-width": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -4457,7 +6027,13 @@
           14,
           10.2,
           17,
-          13.4
+          13.4,
+          18,
+          17.5,
+          19,
+          24.5,
+          20,
+          38.0
         ],
         "line-opacity": 0.28,
         "line-blur": 1.2
@@ -4504,7 +6080,8 @@
         "line-width": [
           "interpolate",
           [
-            "linear"
+            "exponential",
+            2
           ],
           [
             "zoom"
@@ -4516,7 +6093,13 @@
           14,
           4.8,
           17,
-          6.6
+          6.6,
+          18,
+          9.2,
+          19,
+          14.0,
+          20,
+          23.0
         ],
         "line-opacity": 0.98
       }

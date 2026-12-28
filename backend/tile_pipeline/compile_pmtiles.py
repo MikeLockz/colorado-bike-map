@@ -12,6 +12,12 @@ import subprocess
 import tempfile
 
 from .common import DEFAULT_LAYER_NAME, DEFAULT_MAX_ZOOM, DEFAULT_MIN_ZOOM
+from .pavement import (
+    DEFAULT_PAVEMENT_PATH,
+    PAVEMENT_LAYER_NAME,
+    load_pavement_features,
+    prepare_curb_snapped_bike_features,
+)
 
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUTPUT_PATH = os.path.join(BACKEND_DIR, "bike-routes.pmtiles")
@@ -21,6 +27,8 @@ DEFAULT_CONFIG: dict = {
     "layer_name": DEFAULT_LAYER_NAME,
     "min_zoom": DEFAULT_MIN_ZOOM,
     "max_zoom": DEFAULT_MAX_ZOOM,
+    "pavement_path": DEFAULT_PAVEMENT_PATH,
+    "enable_pavement": True,
 }
 
 
@@ -31,8 +39,10 @@ def compile_geojson_file_to_pmtiles(
     layer_name: str = DEFAULT_LAYER_NAME,
     min_zoom: int = DEFAULT_MIN_ZOOM,
     max_zoom: int = DEFAULT_MAX_ZOOM,
+    pavement_geojson_path: str | None = None,
+    pavement_layer_name: str = PAVEMENT_LAYER_NAME,
 ) -> tuple[str, int]:
-    """Compile a GeoJSON file on disk into PMTiles v3 via ``tippecanoe``."""
+    """Compile GeoJSON file(s) on disk into PMTiles v3 via ``tippecanoe``."""
     tippecanoe_bin = shutil.which("tippecanoe")
     if not tippecanoe_bin:
         raise RuntimeError(
@@ -54,14 +64,24 @@ def compile_geojson_file_to_pmtiles(
             tmp_path,
             f"-Z{int(min_zoom)}",
             f"-z{int(max_zoom)}",
-            f"--layer={layer_name}",
             "--name=Colorado Bike Map Official Bike Routes",
-            "--description=Official Front Range bike paths, protected lanes, bike lanes, and designated bike routes",
+            "--description=Official Front Range bike paths, protected lanes, bike lanes, designated bike routes, and surveyed road pavement",
             "--order-descending-by=bike_tier",
             "--coalesce-densest-as-needed",
             "--extend-zooms-if-still-dropping",
-            geojson_path,
         ]
+        if pavement_geojson_path:
+            cmd.extend([
+                "--detect-shared-borders",
+                "--simplification=1",
+                f"--named-layer={layer_name}:{geojson_path}",
+                f"--named-layer={pavement_layer_name}:{pavement_geojson_path}",
+            ])
+        else:
+            cmd.extend([
+                f"--layer={layer_name}",
+                geojson_path,
+            ])
         subprocess.run(cmd, check=True)
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, abs_out)
@@ -71,7 +91,8 @@ def compile_geojson_file_to_pmtiles(
         raise
 
     size_bytes = os.path.getsize(abs_out)
-    print(f"Built {abs_out} ({size_bytes / 1024.0:.1f} KiB, z{min_zoom}-z{max_zoom}, layer={layer_name})")
+    extra = f"+{pavement_layer_name}" if pavement_geojson_path else ""
+    print(f"Built {abs_out} ({size_bytes / 1024.0:.1f} KiB, z{min_zoom}-z{max_zoom}, layer={layer_name}{extra})")
     return abs_out, size_bytes
 
 
@@ -86,6 +107,8 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
     layer_name = str(cfg["layer_name"])
     min_zoom = int(cfg["min_zoom"])
     max_zoom = int(cfg["max_zoom"])
+    enable_pavement = bool(cfg.get("enable_pavement", True))
+    pavement_path = cfg.get("pavement_path") if enable_pavement else None
 
     valid_features = []
     for feat in features:
@@ -98,24 +121,43 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
     if not valid_features:
         raise RuntimeError("No visible bike route features available to compile into PMTiles.")
 
+    pavement_features = load_pavement_features(pavement_path) if pavement_path else []
+    curb_stats: dict = {}
+    if pavement_features:
+        valid_features, curb_stats = prepare_curb_snapped_bike_features(valid_features, pavement_features)
+
     compile_fc = {"type": "FeatureCollection", "features": valid_features}
 
     with tempfile.TemporaryDirectory(prefix="bike-routes-tiles-") as tmpdir:
         tmp_geojson = os.path.join(tmpdir, "bike_routes.geojson")
         with open(tmp_geojson, "w", encoding="utf-8") as handle:
             json.dump(compile_fc, handle, separators=(",", ":"))
+
+        tmp_pavement_geojson = None
+        if pavement_features:
+            tmp_pavement_geojson = os.path.join(tmpdir, "road_pavement.geojson")
+            with open(tmp_pavement_geojson, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {"type": "FeatureCollection", "features": pavement_features},
+                    handle,
+                    separators=(",", ":"),
+                )
+
         out_path, size_bytes = compile_geojson_file_to_pmtiles(
             tmp_geojson,
             output_path=output_path,
             layer_name=layer_name,
             min_zoom=min_zoom,
             max_zoom=max_zoom,
+            pavement_geojson_path=tmp_pavement_geojson,
         )
 
     stats = {
         "input_features": len(features),
-        "output_features": len(features),
+        "output_features": len(valid_features),
+        "pavement_polygons": len(pavement_features),
         "output_path": out_path,
         "pmtiles_bytes": size_bytes,
+        **curb_stats,
     }
     return geojson, stats
