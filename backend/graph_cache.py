@@ -326,7 +326,7 @@ def save_graph_bundle(
         fd, temp_path = tempfile.mkstemp(dir=cache_dir, suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f_raw:
-                with gzip.GzipFile(fileobj=f_raw, mode="wb") as f_gz:
+                with gzip.GzipFile(fileobj=f_raw, mode="wb", compresslevel=1) as f_gz:
                     pickle.dump(bundle, f_gz, protocol=pickle.HIGHEST_PROTOCOL)
                 f_raw.flush()
                 os.fsync(f_raw.fileno())

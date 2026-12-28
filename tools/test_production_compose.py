@@ -24,6 +24,17 @@ def main():
     run(['sudo','install','-d','-m','700','/etc/lockdev-apps/colorado-bike-map'])
     run(['sudo','install','-d','-m','755',str(destination)])
     run(['sudo','install','-d','-o','10001','-g','10001','-m','750',str(destination/'graphs')])
+    seed_dir_raw = os.environ.get('COLORADO_BIKE_MAP_GRAPH_CACHE_SEED', '').strip()
+    seed_dir = Path(seed_dir_raw) if seed_dir_raw else None
+    if seed_dir and seed_dir.is_dir():
+        seeded = 0
+        for pattern in ('*.graph-cache.pkl', '*.graph-cache.bin'):
+            for item in sorted(seed_dir.glob(pattern)):
+                if item.is_file() and not item.is_symlink():
+                    run(['sudo','install','-o','10001','-g','10001','-m','640',str(item),str(destination/'graphs'/item.name)])
+                    seeded += 1
+        if seeded:
+            print(f'Seeded {seeded} CI graph cache file(s) from {seed_dir}')
     with tempfile.TemporaryDirectory(prefix='colorado-bike-map-compose-check-') as temporary:
         root=Path(temporary)
         (root/'oidc.json').write_text(json.dumps({'client_id':'colorado-bike-map-lockdev','client_secret':'disposable-not-a-real-provider-credential-00000000'}))
@@ -94,6 +105,31 @@ def main():
             assert backend_status('/internal/analytics-summary')==401, 'Analytics summary allowed without auth'
             assert backend_status('/internal/analytics-summary', {'Authorization':'Bearer wrong-token-000000000000'})==401, 'Analytics summary allowed wrong token'
             assert backend_status('/internal/analytics-summary', {'Authorization':'Bearer '+disposable_analytics_token})==200, 'Analytics summary rejected valid token'
+            if seed_dir is not None:
+                seed_dir.mkdir(parents=True, exist_ok=True)
+                export_script = (
+                    "import os, shutil, sys; from pathlib import Path; "
+                    "src, dst, uid, gid = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]); "
+                    "names = []; "
+                    "\nfor pat in ('*.graph-cache.pkl', '*.graph-cache.bin'):\n"
+                    "    for item in sorted(src.glob(pat)):\n"
+                    "        if item.is_file() and not item.is_symlink():\n"
+                    "            target = dst / item.name\n"
+                    "            shutil.copyfile(item, target)\n"
+                    "            os.chown(target, uid, gid)\n"
+                    "            os.chmod(target, 0o644)\n"
+                    "            names.append(item.name)\n"
+                    "print(len(names))"
+                )
+                exported = int(
+                    subprocess.check_output(
+                        ['sudo', 'python3', '-c', export_script, str(destination / 'graphs'), str(seed_dir), str(os.getuid()), str(os.getgid())],
+                        text=True,
+                        timeout=60,
+                    ).strip()
+                )
+                assert exported > 0, f'Expected verified graph cache files in {destination / "graphs"}, exported 0'
+                print(f'Exported {exported} verified graph cache file(s) to {seed_dir}')
         finally:
             # Avoid PocketBase logs: first-run administrative URLs contain tokens.
             run(compose+['ps','--all'])

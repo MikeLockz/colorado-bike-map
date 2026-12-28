@@ -23,6 +23,8 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 5s
+      start_interval: 1s
   colorado-bike-map-backend:
     image: ${COLORADO_BIKE_MAP_BACKEND_IMAGE:?exact approved digest required}
     restart: unless-stopped
@@ -50,7 +52,8 @@ services:
       interval: 15s
       timeout: 5s
       retries: 40
-      start_period: 30s
+      start_period: 120s
+      start_interval: 2s
   colorado-bike-map-frontend:
     image: ${COLORADO_BIKE_MAP_FRONTEND_IMAGE:?exact approved digest required}
     restart: unless-stopped
@@ -70,6 +73,8 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 5s
+      start_interval: 1s
 networks:
   private: {}
   ingress:
