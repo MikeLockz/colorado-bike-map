@@ -3182,40 +3182,60 @@ def diff_findings(
     previous_findings: list[dict],
     match_radius_m: float = 35.0,
 ) -> dict:
-    """Match findings 1-to-1 spatially by (detector, subtype, root_cause, zoom) to expose churn."""
+    """Compute order-independent maximum-cardinality 1-to-1 spatial matching per bucket."""
     prev_buckets: dict[tuple, list[tuple[int, dict]]] = defaultdict(list)
     for idx, f in enumerate(previous_findings):
         key = (f.get("detector"), f.get("subtype"), f.get("root_cause"), f.get("zoom"))
         prev_buckets[key].append((idx, f))
 
-    prev_grids: dict[tuple, SpatialPointGrid] = {}
-    for key, items in prev_buckets.items():
-        grid = SpatialPointGrid(cell_deg=0.0005)
-        for idx, f in items:
-            grid.add(float(f.get("lon", 0.0)), float(f.get("lat", 0.0)), idx)
-        prev_grids[key] = grid
+    cur_buckets: dict[tuple, list[tuple[int, dict]]] = defaultdict(list)
+    for idx, f in enumerate(current_findings):
+        key = (f.get("detector"), f.get("subtype"), f.get("root_cause"), f.get("zoom"))
+        cur_buckets[key].append((idx, f))
 
     matched_prev: set[int] = set()
-    persisted_count = 0
-    introduced: list[dict] = []
+    matched_cur: set[int] = set()
 
-    for f in current_findings:
-        key = (f.get("detector"), f.get("subtype"), f.get("root_cause"), f.get("zoom"))
-        grid = prev_grids.get(key)
-        best_idx = None
-        if grid is not None:
-            hits = grid.query_radius(float(f.get("lon", 0.0)), float(f.get("lat", 0.0)), match_radius_m)
-            hits.sort(key=lambda h: h[0])
-            for _d, _lon, _lat, pidx in hits:
-                if pidx not in matched_prev:
-                    best_idx = pidx
-                    break
-        if best_idx is not None:
-            matched_prev.add(best_idx)
-            persisted_count += 1
-        else:
-            introduced.append(f)
+    # Exact maximum-cardinality bipartite matching (Kuhn's augmenting path algorithm,
+    # preferring closest neighbors first) within each (detector, subtype, root_cause, zoom) bucket.
+    for key, cur_items in cur_buckets.items():
+        prev_items = prev_buckets.get(key)
+        if not prev_items:
+            continue
+        grid = SpatialPointGrid(cell_deg=0.0005)
+        for pidx, pf in prev_items:
+            grid.add(float(pf.get("lon", 0.0)), float(pf.get("lat", 0.0)), pidx)
 
+        adj: dict[int, list[int]] = {}
+        for cidx, cf in cur_items:
+            hits = grid.query_radius(float(cf.get("lon", 0.0)), float(cf.get("lat", 0.0)), match_radius_m)
+            if hits:
+                hits.sort(key=lambda h: h[0])
+                adj[cidx] = [pidx for _d, _lon, _lat, pidx in hits]
+
+        # Order current items with fewest candidates first (constrained items match cleanly),
+        # then augment via DFS to guarantee global maximum-cardinality 1-to-1 assignment.
+        match_r: dict[int, int] = {}  # pidx -> cidx
+
+        def _try_augment(cidx: int, seen_p: set[int]) -> bool:
+            for pidx in adj.get(cidx, ()):
+                if pidx in seen_p:
+                    continue
+                seen_p.add(pidx)
+                if pidx not in match_r or _try_augment(match_r[pidx], seen_p):
+                    match_r[pidx] = cidx
+                    return True
+            return False
+
+        for cidx in sorted(adj.keys(), key=lambda c: (len(adj[c]), c)):
+            _try_augment(cidx, set())
+
+        for pidx, cidx in match_r.items():
+            matched_prev.add(pidx)
+            matched_cur.add(cidx)
+
+    persisted_count = len(matched_cur)
+    introduced = [f for idx, f in enumerate(current_findings) if idx not in matched_cur]
     resolved = [f for idx, f in enumerate(previous_findings) if idx not in matched_prev]
 
     def _summarize(items: list[dict]) -> dict:
@@ -3401,6 +3421,11 @@ def compare_against_baseline(
     coverage_deltas: dict[str, dict] = {}
     cur_cov = cur_sc.get("visibility_coverage") or {}
     base_cov = base_sc.get("visibility_coverage") or {}
+    if cur_cov and not base_cov:
+        warnings.append(
+            "Baseline lacks visibility_coverage metrics; overview coverage floor guardrail was skipped "
+            "(regenerate baseline with current audit_network_qc.py to enforce it)."
+        )
     if cur_cov and base_cov:
         for field, label, max_drop in (
             ("visible_km_by_zoom", "visible_km", max_coverage_drop_pct),
@@ -4562,6 +4587,8 @@ def print_console_summary(report: dict) -> None:
             for k, v in sorted(cov_d.items()):
                 sign = "+" if v["delta_km"] >= 0 else ""
                 print(f"    {k:28s}: {v['baseline_km']:7.2f} -> {v['current_km']:7.2f} km ({sign}{v['delta_km']:.2f} km)")
+        for w in cmp_res.get("warnings") or []:
+            print(f"  WARNING: {w}")
 
     fdiff = report.get("findings_diff")
     if fdiff is not None:

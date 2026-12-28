@@ -679,6 +679,31 @@ class NetworkQCAuditTests(unittest.TestCase):
         self.assertEqual(fdiff["introduced_summary"]["total"], 1)
         self.assertEqual(fdiff["top_introduced_generalization_bugs"][0]["corridor_name"], "C")
 
+        # Ambiguous neighbor order-independence: prev at 0 m and 30 m; cur at 14 m and -30 m (radius=35 m)
+        # Greedy nearest-neighbor would pair 14m->0m and leave -30m unmatched; bipartite matching pairs both!
+        p0_lon, p0_lat = _pt(0, 0)
+        p30_lon, p30_lat = _pt(30, 0)
+        c14_lon, c14_lat = _pt(14, 0)
+        cm30_lon, cm30_lat = _pt(-30, 0)
+        prev_amb = [
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=p0_lat, lon=p0_lon, corridor_name="P0", message="p0"),
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=p30_lat, lon=p30_lon, corridor_name="P30", message="p30"),
+        ]
+        cur_amb = [
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=c14_lat, lon=c14_lon, corridor_name="C14", message="c14"),
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=cm30_lat, lon=cm30_lon, corridor_name="CM30", message="cm30"),
+        ]
+        fdiff_amb = qc.diff_findings(cur_amb, prev_amb, match_radius_m=35.0)
+        self.assertEqual(fdiff_amb["persisted_count"], 2)
+        self.assertEqual(fdiff_amb["resolved_summary"]["total"], 0)
+        self.assertEqual(fdiff_amb["introduced_summary"]["total"], 0)
+
+        # Legacy baseline lacking visibility_coverage emits an explicit warning
+        legacy_base = json.loads(json.dumps(base_rep))
+        legacy_base["scorecard"].pop("visibility_coverage", None)
+        legacy_cmp = qc.compare_against_baseline(cov_rep, legacy_base)
+        self.assertTrue(any("visibility_coverage" in w for w in legacy_cmp["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

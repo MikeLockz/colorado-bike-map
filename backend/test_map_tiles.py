@@ -1431,6 +1431,45 @@ class MultiscaleCorridorGeneralizationTests(unittest.TestCase):
         move_keys = [k for k in stats2 if k.startswith("opt_") and k != "opt_rounds"]
         self.assertEqual(move_keys, [])
 
+    def test_optimizer_respects_orig_base_z_floor_and_preserves_short_route_touching_z15_only(self):
+        from minzoom_optimizer import optimize_minzoom_assignments
+
+        # 1. Featured route separated by an orig_z=15 segment must NOT pull the z15-only segment down to z12.
+        f_a = self._feat([[-105.0850, 39.95000], [-105.0810, 39.95000]], cat="paths", sub="paved", tier=1, name="Trail A", featured="boulder_creek", base_z=8)
+        z15_link = self._feat([[-105.0810, 39.95000], [-105.0806, 39.95000]], cat="paths", sub="paved", tier=5, name="Local z15 Link", featured="boulder_creek", base_z=15)
+        f_b = self._feat([[-105.0806, 39.95000], [-105.0760, 39.95000]], cat="paths", sub="paved", tier=1, name="Trail B", featured="boulder_creek", base_z=8)
+
+        # 2. Naturally short 150 m overview route (orig_z=12) attached ONLY to a long 500 m z15-only street
+        # must NOT be mistaken for a generalization-stranded island and must remain visible at z12.
+        short_ov = self._feat([[-105.0950, 39.96000], [-105.0933, 39.96000]], cat="paths", sub="paved", tier=3, name="Short Overview", base_z=12)
+        long_z15 = self._feat([[-105.0933, 39.96000], [-105.0875, 39.96000]], cat="designated", sub="", tier=5, name="Long Local Street", base_z=15)
+
+        emitted = [(i, 0, feat) for i, feat in enumerate([f_a, z15_link, f_b, short_ov, long_z15])]
+        orig_base = [8, 15, 8, 12, 15]
+        optimize_minzoom_assignments(emitted, orig_base, floor_z=8, ceil_z=15)
+
+        self.assertEqual(z15_link["tippecanoe"]["minzoom"], 15)
+        self.assertEqual(short_ov["tippecanoe"]["minzoom"], 12)
+
+    def test_optimizer_refreshes_components_between_two_candidate_bridges(self):
+        from minzoom_optimizer import optimize_minzoom_assignments
+
+        # Two visible components (west & east) with TWO distinct deferred bridges between them
+        # (a shorter 30 m north bridge and a longer 55 m south detour bridge separated by 60 m).
+        # Once the shorter bridge connects west & east, component maps must refresh immediately
+        # so the second redundant bridge is NOT promoted as a duplicate component bridge.
+        west = self._feat([[-105.0850, 39.95000], [-105.0810, 39.95000], [-105.0810, 39.95060]], cat="paths", sub="paved", tier=2, name="West Spine", base_z=12)
+        east = self._feat([[-105.0806, 39.95000], [-105.0806, 39.95060], [-105.0760, 39.95060]], cat="paths", sub="paved", tier=2, name="East Spine", base_z=12)
+        bridge_short = self._feat([[-105.0810, 39.95060], [-105.0806, 39.95060]], cat="paths", sub="paved", tier=2, name="Short Bridge", base_z=15)
+        bridge_long = self._feat([[-105.0810, 39.95000], [-105.0808, 39.94985], [-105.0806, 39.95000]], cat="paths", sub="paved", tier=2, name="Long Detour Bridge", base_z=15)
+
+        emitted = [(i, 0, feat) for i, feat in enumerate([west, east, bridge_short, bridge_long])]
+        orig_base = [12, 12, 12, 12]
+        optimize_minzoom_assignments(emitted, orig_base, floor_z=8, ceil_z=15)
+
+        self.assertEqual(bridge_short["tippecanoe"]["minzoom"], 12)
+        self.assertEqual(bridge_long["tippecanoe"]["minzoom"], 15)
+
 
 class ForbiddenHighwayFilterTests(unittest.TestCase):
     def _write_json(self, directory, filename, payload):

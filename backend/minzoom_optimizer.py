@@ -38,7 +38,7 @@ W_DASHED_GAP = 22.0      # Collinear dashed gap (8-100 m) bridged at z15
 W_TJ_UNDERSHOOT = 18.0   # T-junction undershoot (5-15 m) with deferred touch
 W_ISLAND = 26.0          # Generalization-stranded floating island (< 395 m at z<=13)
 W_WHISKER = 15.0         # Truncated dead-end whisker (< 35 m)
-W_FLICKER = 75.0         # Barber-pole style alternation (> W_PARALLEL & W_COMP_SPLIT + W_TJ_UNDERSHOOT)
+W_FLICKER = 105.0        # Barber-pole style alternation (> compound non-featured moves, < W_FEAT_SPLIT)
 W_SEAM_GAP = 20.0        # Jurisdiction seam gap at z13
 W_COVERAGE_PER_M = 0.012 # Mild penalty per deferred meter (protects coverage floor)
 W_FEAT_COV_PER_M = 0.08  # Strong fidelity weight for featured-route meters
@@ -504,6 +504,13 @@ def optimize_minzoom_assignments(
                 return True
         return False
 
+    def _has_gen_deferred_cont_at_end(i: int, ef: int, z: int) -> bool:
+        """True if endpoint touches a neighbor that was eligible at zoom z (orig_z <= z) but deferred."""
+        for nb, _d, _tj in end_touch6.get((i, ef), ()):
+            if mz[nb] > z and orig_z[nb] <= z:
+                return True
+        return False
+
     def _endpoint_is_tj_undershoot(i: int, ef: int, z: int) -> bool:
         if not _is_dangling_end(i, ef, z):
             return False
@@ -773,7 +780,7 @@ def optimize_minzoom_assignments(
                 if (p_orig >= 420.0 and p_orig > tot_ln * 1.25) or (
                     p_z15 >= 420.0
                     and p_z15 > tot_ln * 1.25
-                    and any(_has_deferred_cont_at_end(m, 0, z) or _has_deferred_cont_at_end(m, 1, z) for m in members)
+                    and any(_has_gen_deferred_cont_at_end(m, 0, z) or _has_gen_deferred_cont_at_end(m, 1, z) for m in members)
                 ):
                     islands += 1
 
@@ -940,16 +947,97 @@ def optimize_minzoom_assignments(
         # Refresh exact per-zoom connected components at the start of each round
         comp_maps_by_z: dict[int, dict[int, int]] = {}
         comp_members_by_z: dict[int, dict[int, list[int]]] = {}
+        next_cid_by_z: dict[int, int] = {}
+        dirty_zooms: set[int] = set()
         for z in target_zooms:
             vis_z = [i for i in active_ids if mz[i] <= z]
             cm, cmem = _build_components_from_adj(vis_z, touch10_list)
             comp_maps_by_z[z] = cm
             comp_members_by_z[z] = cmem
+            next_cid_by_z[z] = (max(cmem.keys()) + 1) if cmem else 0
+
+        def _ensure_fresh_comps(zooms_to_check: list[int] | tuple[int, ...] = target_zooms) -> None:
+            for cz in zooms_to_check:
+                if cz in dirty_zooms:
+                    vis_cz = [i for i in active_ids if mz[i] <= cz]
+                    cm_cz, cmem_cz = _build_components_from_adj(vis_cz, touch10_list)
+                    comp_maps_by_z[cz] = cm_cz
+                    comp_members_by_z[cz] = cmem_cz
+                    next_cid_by_z[cz] = (max(cmem_cz.keys()) + 1) if cmem_cz else 0
+                    dirty_zooms.discard(cz)
+
+        def _patch_comps_after_commit(proposal: dict[int, int], old_vals: dict[int, int]) -> None:
+            """Keep comp_maps_by_z / comp_members_by_z synchronized after every accepted move."""
+            for cz in target_zooms:
+                promoted_cz = [k for k, nz in proposal.items() if old_vals[k] > cz >= nz]
+                deferred_cz = [k for k, nz in proposal.items() if old_vals[k] <= cz < nz]
+                if not promoted_cz and not deferred_cz:
+                    continue
+                if cz in dirty_zooms:
+                    continue
+                cm_cz = comp_maps_by_z[cz]
+                cmem_cz = comp_members_by_z[cz]
+                if promoted_cz and not deferred_cz:
+                    # Pure promotion: merge touched components incrementally
+                    for p in promoted_cz:
+                        touched_cids = {cm_cz[nb] for nb in touch10_list.get(p, ()) if nb in cm_cz}
+                        if not touched_cids:
+                            ncid = next_cid_by_z[cz]
+                            next_cid_by_z[cz] = ncid + 1
+                            cm_cz[p] = ncid
+                            cmem_cz[ncid] = [p]
+                        else:
+                            # Merge smaller components into the largest touched component
+                            base_c = max(touched_cids, key=lambda c: len(cmem_cz.get(c, ())))
+                            cm_cz[p] = base_c
+                            cmem_cz[base_c].append(p)
+                            for oc in touched_cids:
+                                if oc != base_c and oc in cmem_cz:
+                                    for m in cmem_cz[oc]:
+                                        cm_cz[m] = base_c
+                                    cmem_cz[base_c].extend(cmem_cz.pop(oc))
+                else:
+                    # Deferral or atomic swap: re-partition affected components locally when bounded
+                    touched_cids = set()
+                    for k in promoted_cz + deferred_cz:
+                        if k in cm_cz:
+                            touched_cids.add(cm_cz[k])
+                        for nb in touch10_list.get(k, ()):
+                            if nb in cm_cz:
+                                touched_cids.add(cm_cz[nb])
+                    tot_sz = sum(len(cmem_cz.get(c, ())) for c in touched_cids)
+                    if tot_sz > 250:
+                        dirty_zooms.add(cz)
+                    else:
+                        local_nodes = []
+                        for c in touched_cids:
+                            for m in cmem_cz.pop(c, ()):
+                                cm_cz.pop(m, None)
+                                if mz[m] <= cz:
+                                    local_nodes.append(m)
+                        for p in promoted_cz:
+                            if p not in cm_cz and mz[p] <= cz:
+                                local_nodes.append(p)
+                        if local_nodes:
+                            _, sub_cmem = _build_components_from_adj(list(set(local_nodes)), touch10_list)
+                            for ms in sub_cmem.values():
+                                ncid = next_cid_by_z[cz]
+                                next_cid_by_z[cz] = ncid + 1
+                                cmem_cz[ncid] = ms
+                                for m in ms:
+                                    cm_cz[m] = ncid
+
+        def _eval_fresh(proposal: dict[int, int]) -> float:
+            _ensure_fresh_comps()
+            return _evaluate_move_delta(proposal, comp_maps_by_z, comp_members_by_z)
 
         def _commit(proposal: dict[int, int], stat_key: str) -> None:
             nonlocal round_moves
+            old_vals = {k: mz[k] for k in proposal}
             for k, nz in proposal.items():
-                mz[k] = nz
+                # Defense-in-depth: never lower minzoom below orig_z[k]
+                mz[k] = max(orig_z[k], nz)
+            _patch_comps_after_commit({k: mz[k] for k in proposal}, old_vals)
             stats[stat_key] += 1
             round_moves += 1
 
@@ -976,13 +1064,13 @@ def optimize_minzoom_assignments(
                 if not broken_scids:
                     continue
 
-                # Candidate deferred segments: all deferred runs of this slug, PLUS tiny <= 60 m
-                # non-featured segments touching a visible segment of this slug
-                def_slug_set = {i for i in all_slug_ids if mz[i] > z}
+                # Candidate deferred segments: ONLY segments originally eligible at zoom z
+                # (orig_z <= z) so z15-only local streets never leak onto overview maps.
+                def_slug_set = {i for i in all_slug_ids if mz[i] > z and orig_z[i] <= z}
                 def_pool = set(def_slug_set)
                 for vi in vis_slug:
                     for nb in touch10_list.get(vi, ()):
-                        if mz[nb] > z and not feat_slugs[nb] and lens[nb] <= 60.0:
+                        if mz[nb] > z and orig_z[nb] <= z and not feat_slugs[nb] and lens[nb] <= 60.0:
                             def_pool.add(nb)
                 if not def_pool:
                     continue
@@ -1045,7 +1133,7 @@ def optimize_minzoom_assignments(
                     if best_cand is None:
                         break
                     _tot_ln, path, (r1, r2) = best_cand
-                    proposal = {p: min(mz[p], z) for p in path}
+                    proposal = {p: max(orig_z[p], min(mz[p], z)) for p in path}
 
                     # If promoting this featured bridge at z<=13 conflicts with ANY parallel siblings
                     # (non-featured or redundant same-slug stubs), evaluate jointly deferring those
@@ -1063,19 +1151,19 @@ def optimize_minzoom_assignments(
                                     elif feat_slugs[nb] == slug:
                                         par_blockers_all.add(nb)
                         best_prop = proposal
-                        best_de = _evaluate_move_delta(proposal, comp_maps_by_z, comp_members_by_z)
+                        best_de = _eval_fresh(proposal)
                         for bset in (par_blockers_nonfeat, par_blockers_all):
                             if bset and len(bset) <= 6:
                                 joint_prop = dict(proposal)
                                 for b in bset:
                                     joint_prop[b] = max(mz[b], _clamp(14))
-                                de_joint = _evaluate_move_delta(joint_prop, comp_maps_by_z, comp_members_by_z)
+                                de_joint = _eval_fresh(joint_prop)
                                 if de_joint < best_de:
                                     best_prop = joint_prop
                                     best_de = de_joint
                     else:
                         best_prop = proposal
-                        best_de = _evaluate_move_delta(proposal, comp_maps_by_z, comp_members_by_z)
+                        best_de = _eval_fresh(proposal)
 
                     # Hard guards: featured bridge must strictly reduce featured splits and never
                     # create a NEW >= 40 m parallel double at z<=13
@@ -1107,10 +1195,9 @@ def optimize_minzoom_assignments(
         # MOVE FAMILY B: General Bridge & T-Junction Undershoot Repair
         # ==============================================================
         for z in target_zooms:
-            vis_z = [i for i in active_ids if mz[i] <= z]
-            cm, cmem = _build_components_from_adj(vis_z, touch10_list)
-            comp_maps_by_z[z] = cm
-            comp_members_by_z[z] = cmem
+            _ensure_fresh_comps()
+            cm = comp_maps_by_z[z]
+            cmem = comp_members_by_z[z]
 
             # Collect deferred candidates eligible for bridging at zoom z
             # (strictly orig_z[i] <= z so z15-only local streets never leak into z12-z14)
@@ -1122,14 +1209,18 @@ def optimize_minzoom_assignments(
             def_cands.sort(key=lambda i: (0 if feat_slugs[i] else 1, lens[i], i))
 
             # B1: 1-hop component bridges & T-junction undershoot reconnects
-            single_end_stubs: list[tuple[int, int, set[int]]] = []
+            single_end_stubs: list[tuple[int, int, list[int]]] = []
             for d_idx in def_cands:
                 if mz[d_idx] <= z:
                     continue
-                c0 = {cm[nb] for nb, d, _tj, _tx, _ty in end_touch10.get((d_idx, 0), ()) if mz[nb] <= z and d <= 8.0 and nb in cm}
-                c1 = {cm[nb] for nb, d, _tj, _tx, _ty in end_touch10.get((d_idx, 1), ()) if mz[nb] <= z and d <= 8.0 and nb in cm}
+                _ensure_fresh_comps((z,))
+                cm = comp_maps_by_z[z]
+                vis_nbs0 = [nb for nb, d, _tj, _tx, _ty in end_touch10.get((d_idx, 0), ()) if mz[nb] <= z and d <= 8.0 and nb in cm]
+                vis_nbs1 = [nb for nb, d, _tj, _tx, _ty in end_touch10.get((d_idx, 1), ()) if mz[nb] <= z and d <= 8.0 and nb in cm]
+                c0 = {cm[nb] for nb in vis_nbs0}
+                c1 = {cm[nb] for nb in vis_nbs1}
                 if bool(c0) != bool(c1) and lens[d_idx] <= 90.0:
-                    single_end_stubs.append((d_idx, 1 if c0 else 0, c0 if c0 else c1))
+                    single_end_stubs.append((d_idx, 1 if c0 else 0, vis_nbs0 if c0 else vis_nbs1))
                     continue
                 if not c0 or not c1:
                     continue
@@ -1168,26 +1259,16 @@ def optimize_minzoom_assignments(
                 if z <= 13 and _parallel_overlap_against_vis(d_idx, z) >= 38.0:
                     continue
 
-                proposal = {d_idx: min(mz[d_idx], z)}
-                de = _evaluate_move_delta(proposal, comp_maps_by_z, comp_members_by_z)
+                proposal = {d_idx: max(orig_z[d_idx], min(mz[d_idx], z))}
+                de = _eval_fresh(proposal)
                 if de < -0.5:
                     _commit(proposal, f"opt_bridge_1hop_z{z}" if bridges_comp else f"opt_tj_reconnect_z{z}")
-                    # Update live component map quickly
-                    all_c = list(c0 | c1)
-                    base_c = all_c[0]
-                    cm[d_idx] = base_c
-                    cmem[base_c].append(d_idx)
-                    for oc in all_c[1:]:
-                        if oc != base_c and oc in cmem:
-                            for m in cmem[oc]:
-                                cm[m] = base_c
-                            cmem[base_c].extend(cmem.pop(oc))
 
             # B2: 2-hop deferred bridges (<= 150 m combined) connecting distinct components
             if single_end_stubs:
-                stub_map = {d_idx: (free_ef, cids) for d_idx, free_ef, cids in single_end_stubs if mz[d_idx] > z}
+                stub_map = {d_idx: (free_ef, vis_nbs) for d_idx, free_ef, vis_nbs in single_end_stubs if mz[d_idx] > z}
                 used_b2: set[int] = set()
-                for ea, (free_a, cids_a) in stub_map.items():
+                for ea, (free_a, vis_nbs_a) in stub_map.items():
                     if ea in used_b2 or mz[ea] <= z:
                         continue
                     for nb, d_ab, _tj in end_touch6.get((ea, free_a), ()):
@@ -1195,19 +1276,22 @@ def optimize_minzoom_assignments(
                             continue
                         if lens[ea] + lens[nb] > 150.0:
                             continue
-                        _free_b, cids_b = stub_map[nb]
-                        # Refresh current component ids
-                        ra = {cm[m] for c in cids_a for m in cmem.get(c, ())[:1] if m in cm} or cids_a
-                        rb = {cm[m] for c in cids_b for m in cmem.get(c, ())[:1] if m in cm} or cids_b
+                        _free_b, vis_nbs_b = stub_map[nb]
+                        # Read LIVE component IDs via attached visible neighbor nodes
+                        _ensure_fresh_comps((z,))
+                        cm = comp_maps_by_z[z]
+                        ra = {cm[m] for m in vis_nbs_a if m in cm}
+                        rb = {cm[m] for m in vis_nbs_b if m in cm}
                         if not ra or not rb or not ra.isdisjoint(rb):
                             continue
                         # Check barber-pole flicker jointly with both ea and nb visible
+                        before_fw = _local_flicker_window_count({ea, nb}, z)
                         old_ea, old_nb = mz[ea], mz[nb]
-                        mz[ea] = min(old_ea, z)
-                        mz[nb] = min(old_nb, z)
-                        makes_flicker = _is_flicker_segment(ea, z) or _is_flicker_segment(nb, z)
+                        mz[ea] = max(orig_z[ea], min(old_ea, z))
+                        mz[nb] = max(orig_z[nb], min(old_nb, z))
+                        after_fw = _local_flicker_window_count({ea, nb}, z)
                         mz[ea], mz[nb] = old_ea, old_nb
-                        if makes_flicker:
+                        if after_fw > before_fw:
                             continue
                         if z <= 13:
                             if (
@@ -1216,8 +1300,11 @@ def optimize_minzoom_assignments(
                                 >= 38.0
                             ):
                                 continue
-                        proposal = {ea: min(mz[ea], z), nb: min(mz[nb], z)}
-                        de = _evaluate_move_delta(proposal, comp_maps_by_z, comp_members_by_z)
+                        proposal = {
+                            ea: max(orig_z[ea], min(mz[ea], z)),
+                            nb: max(orig_z[nb], min(mz[nb], z)),
+                        }
+                        de = _eval_fresh(proposal)
                         if de < -0.5:
                             _commit(proposal, f"opt_bridge_2hop_z{z}")
                             used_b2.add(ea)
@@ -1269,8 +1356,8 @@ def optimize_minzoom_assignments(
                             # Ensure promoting d_cand (ignoring victim_i) won't create a parallel double at z<=13
                             if z <= 13 and _parallel_overlap_against_vis(d_cand, z, ignore={victim_i}) >= 38.0:
                                 continue
-                            prop = {d_cand: min(mz[d_cand], z), victim_i: max(mz[victim_i], _clamp(15))}
-                            de = _evaluate_move_delta(prop, comp_maps_by_z, comp_members_by_z)
+                            prop = {d_cand: max(orig_z[d_cand], min(mz[d_cand], z)), victim_i: max(mz[victim_i], _clamp(15))}
+                            de = _eval_fresh(prop)
                             if de < -1.0 and (best_swap is None or de < best_swap[0]):
                                 best_swap = (de, prop)
                     if best_swap is not None:
@@ -1286,13 +1373,14 @@ def optimize_minzoom_assignments(
         for z in (12, 13):
             if z not in target_zooms:
                 continue
-            vis_z = [i for i in active_ids if mz[i] <= z]
-            cm, cmem = _build_components_from_adj(vis_z, touch10_list)
-            comp_maps_by_z[z] = cm
-            comp_members_by_z[z] = cmem
+            _ensure_fresh_comps()
+            cmem = comp_members_by_z[z]
             spine_inv, spine_grid = _build_large_spine_grid(z, cmem)
 
             for cid, members in list(cmem.items()):
+                members = [m for m in members if mz[m] <= z]
+                if not members:
+                    continue
                 tot_ln = sum(lens[m] for m in members)
                 if tot_ln >= 390.0:
                     continue
@@ -1301,15 +1389,15 @@ def optimize_minzoom_assignments(
                 # Protect >= 120 m unique branches anchored within 32 m of a >= 400 m spine
                 if tot_ln >= 120.0 and any(_near_large_spine(m, spine_inv, spine_grid, snap_m=32.0) for m in members):
                     continue
-                # Must be genuinely fragmented by generalization
+                # Must be genuinely fragmented by generalization (deferred neighbor must have orig_z <= z)
                 p_orig = max(orig_comp_len_by_z[z].get(orig_comp_by_z[z].get(m, -1), 0.0) for m in members)
                 p_z15 = max(z15_comp_len.get(z15_comp[m], 0.0) for m in members)
-                touches_def = any(
-                    _has_deferred_cont_at_end(m, 0, z) or _has_deferred_cont_at_end(m, 1, z)
+                touches_gen_def = any(
+                    _has_gen_deferred_cont_at_end(m, 0, z) or _has_gen_deferred_cont_at_end(m, 1, z)
                     for m in members
                 )
                 gen_frag = (p_orig >= 420.0 and p_orig > tot_ln * 1.25) or (
-                    p_z15 >= 420.0 and p_z15 > tot_ln * 1.25 and touches_def
+                    p_z15 >= 420.0 and p_z15 > tot_ln * 1.25 and touches_gen_def
                 )
                 if not gen_frag:
                     continue
@@ -1320,7 +1408,7 @@ def optimize_minzoom_assignments(
                 if defer_target <= z:
                     continue
                 prop = {m: max(mz[m], defer_target) for m in members}
-                de = _evaluate_move_delta(prop, comp_maps_by_z, comp_members_by_z)
+                de = _eval_fresh(prop)
                 if de < -0.5:
                     _commit(prop, f"opt_island_deferred_z{z}")
 
@@ -1332,10 +1420,8 @@ def optimize_minzoom_assignments(
         for z in (12, 13):
             if z not in target_zooms:
                 continue
+            _ensure_fresh_comps()
             vis_z = [i for i in active_ids if mz[i] <= z]
-            cm, cmem = _build_components_from_adj(vis_z, touch10_list)
-            comp_maps_by_z[z] = cm
-            comp_members_by_z[z] = cmem
 
             par_pairs_z: list[tuple[float, int, int]] = []
             seen_pp: set[tuple[int, int]] = set()
@@ -1373,7 +1459,7 @@ def optimize_minzoom_assignments(
                         if after_fs > before_fs:
                             continue
                     prop = {victim: defer_z}
-                    de = _evaluate_move_delta(prop, comp_maps_by_z, comp_members_by_z)
+                    de = _eval_fresh(prop)
                     if de < best_de:
                         best_de = de
                         best_prop = prop
@@ -1384,17 +1470,15 @@ def optimize_minzoom_assignments(
         # MOVE FAMILY F: Whisker & Barber-Pole Flicker Cleanup (z12..z14)
         # ==============================================================
         for z in target_zooms:
+            _ensure_fresh_comps()
             vis_z = [i for i in active_ids if mz[i] <= z]
-            cm, cmem = _build_components_from_adj(vis_z, touch10_list)
-            comp_maps_by_z[z] = cm
-            comp_members_by_z[z] = cmem
 
             # F1: Truncated < 35 m dead-end whiskers
             for i in vis_z:
                 if mz[i] > z or not _is_whisker(i, z):
                     continue
                 prop = {i: max(mz[i], _clamp(15))}
-                de = _evaluate_move_delta(prop, comp_maps_by_z, comp_members_by_z)
+                de = _eval_fresh(prop)
                 if de < -0.5:
                     _commit(prop, f"opt_whisker_deferred_z{z}")
 
@@ -1408,18 +1492,27 @@ def optimize_minzoom_assignments(
                 for i in win_segs:
                     if mz[i] > z or feat_slugs[i] or style_keys[i] == dom_style:
                         continue
+                    swapped_fl = False
                     for alt, ov_m, _perp in parallel_adj.get(i, ()):
                         if mz[alt] <= z or orig_z[alt] > z or style_keys[alt] != dom_style:
                             continue
-                        if ov_m < 0.45 * min(lens[i], lens[alt]):
+                        if ov_m < 0.35 * min(lens[i], lens[alt]):
                             continue
                         if z <= 13 and _parallel_overlap_against_vis(alt, z, ignore={i}) >= 38.0:
                             continue
-                        prop = {alt: min(mz[alt], z), i: max(mz[i], _clamp(15))}
-                        de = _evaluate_move_delta(prop, comp_maps_by_z, comp_members_by_z)
+                        prop = {alt: max(orig_z[alt], min(mz[alt], z)), i: max(mz[i], _clamp(15))}
+                        de = _eval_fresh(prop)
                         if de < -0.5:
                             _commit(prop, f"opt_flicker_swap_z{z}")
+                            swapped_fl = True
                             break
+                    if not swapped_fl and lens[i] < 140.0:
+                        # Also test deferring a short redundant non-featured flicker middle ONLY if
+                        # deferring eliminates the flicker without introducing splits/undershoots.
+                        prop = {i: max(mz[i], _clamp(15))}
+                        de = _eval_fresh(prop)
+                        if de < -25.0:
+                            _commit(prop, f"opt_flicker_defer_z{z}")
 
         stats["opt_rounds"] = round_idx
         if round_moves == 0:
