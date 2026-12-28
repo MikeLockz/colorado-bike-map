@@ -2436,11 +2436,34 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 side_runs.append((eid_cur, s_vals, i, j))
                 i = j
 
+            def _expand_existing_partial_span(eid_target: int, edge_target: _OsmEdge, s_lo: float, s_hi: float, src_props: dict) -> bool:
+                existing_sps = spans_by_edge.get(eid_target)
+                if not existing_sps:
+                    return False
+                sp_cat = str(src_props.get("route_category") or "")
+                same_cat = [
+                    es for es in existing_sps
+                    if str((es.get("props") or {}).get("route_category") or "") == sp_cat
+                ]
+                if not same_cat or any(es.get("full_edge") for es in same_cat):
+                    return False
+                cur_min = min(float(es["s0"]) for es in same_cat)
+                cur_max = max(float(es["s1"]) for es in same_cat)
+                new_s0 = min(cur_min, s_lo)
+                new_s1 = max(cur_max, s_hi)
+                if (new_s1 - new_s0) <= (cur_max - cur_min) + 5.0:
+                    return False
+                base_sp = max(same_cat, key=lambda es: float(es["s1"]) - float(es["s0"]))
+                base_sp["s0"] = 0.0 if new_s0 <= 4.0 else new_s0
+                base_sp["s1"] = edge_target.length_m if (edge_target.length_m - new_s1) <= 4.0 else new_s1
+                base_sp["full_edge"] = (
+                    base_sp["s0"] <= 1e-3 and (edge_target.length_m - base_sp["s1"]) <= 1e-3
+                )
+                spans_by_edge[eid_target] = [es for es in existing_sps if es not in same_cat] + [base_sp]
+                return True
+
             side_added = False
             for r_i, (eid_cur, s_vals, i0, i1) in enumerate(side_runs):
-                if eid_cur in spans_by_edge:
-                    side_added = True
-                    continue
                 edge = osm.edges[eid_cur]
                 for v_pt in (sub_pts_d[i0], sub_pts_d[i1]):
                     d_v, s_v, _cl, _ct = project_point_onto_polyline(edge.coords, edge.cum_lens, v_pt[0], v_pt[1])
@@ -2453,6 +2476,10 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 elif s_max - s_min < 2.0:
                     s_min = max(0.0, s_min - 1.5)
                     s_max = min(edge.length_m, s_max + 1.5)
+                if eid_cur in spans_by_edge:
+                    _expand_existing_partial_span(eid_cur, edge, s_min, s_max, fb_props)
+                    side_added = True
+                    continue
                 divided_edge_claims[eid_cur].append((s_min, s_max, dict(fb_props), fb_len))
                 side_added = True
 
@@ -2529,21 +2556,47 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 while j < n_o and opp_hits[j] is not None and opp_hits[j][0] == oeid:
                     s_vals.append(opp_hits[j][1])
                     j += 1
+                oedge = osm.edges[oeid]
+                for v_pt in (sub_pts_o[i], sub_pts_o[j]):
+                    d_v, s_v, _cl, _ct = project_point_onto_polyline(oedge.coords, oedge.cum_lens, v_pt[0], v_pt[1])
+                    if d_v <= 26.0:
+                        s_vals.append(s_v)
+                s_min = max(0.0, min(s_vals))
+                s_max = min(oedge.length_m, max(s_vals))
+                if oedge.length_m <= 20.0:
+                    s_min, s_max = 0.0, oedge.length_m
+                elif s_max - s_min < 2.0:
+                    s_min = max(0.0, s_min - 1.5)
+                    s_max = min(oedge.length_m, s_max + 1.5)
                 if oeid not in spans_by_edge:
-                    oedge = osm.edges[oeid]
-                    for v_pt in (sub_pts_o[i], sub_pts_o[j]):
-                        d_v, s_v, _cl, _ct = project_point_onto_polyline(oedge.coords, oedge.cum_lens, v_pt[0], v_pt[1])
-                        if d_v <= 26.0:
-                            s_vals.append(s_v)
-                    s_min = max(0.0, min(s_vals))
-                    s_max = min(oedge.length_m, max(s_vals))
-                    if oedge.length_m <= 20.0:
-                        s_min, s_max = 0.0, oedge.length_m
-                    elif s_max - s_min < 2.0:
-                        s_min = max(0.0, s_min - 1.5)
-                        s_max = min(oedge.length_m, s_max + 1.5)
                     divided_edge_claims[oeid].append((s_min, s_max, dict(sp_props), edge.length_m))
                     stats["divided_opposing_mirrors_added"] += 1
+                else:
+                    # If the opposing carriageway only caught a partial stub (e.g. near a median
+                    # nose where the two carriageways converge), expand that same-category span so
+                    # the opposing bike lane stays continuous instead of truncating into a stub.
+                    existing_sps = spans_by_edge[oeid]
+                    sp_cat = str(sp_props.get("route_category") or "")
+                    same_cat = [
+                        es for es in existing_sps
+                        if str((es.get("props") or {}).get("route_category") or "") == sp_cat
+                    ]
+                    if same_cat and not any(es.get("full_edge") for es in same_cat):
+                        cur_min = min(float(es["s0"]) for es in same_cat)
+                        cur_max = max(float(es["s1"]) for es in same_cat)
+                        new_s0 = min(cur_min, s_min)
+                        new_s1 = max(cur_max, s_max)
+                        if (new_s1 - new_s0) > (cur_max - cur_min) + 5.0:
+                            base_sp = max(same_cat, key=lambda es: float(es["s1"]) - float(es["s0"]))
+                            base_sp["s0"] = 0.0 if new_s0 <= 4.0 else new_s0
+                            base_sp["s1"] = oedge.length_m if (oedge.length_m - new_s1) <= 4.0 else new_s1
+                            base_sp["full_edge"] = (
+                                base_sp["s0"] <= 1e-3 and (oedge.length_m - base_sp["s1"]) <= 1e-3
+                            )
+                            spans_by_edge[oeid] = [
+                                es for es in existing_sps if es not in same_cat
+                            ] + [base_sp]
+                            stats["divided_opposing_mirrors_added"] += 1
                 i = j
 
     divided_detail_features: list[dict] = []

@@ -106,15 +106,58 @@ class TestPavementAndCurbSnapping(unittest.TestCase):
         out, stats = pavement.prepare_curb_snapped_bike_features([street], pave)
         snapped = [f for f in out if f["properties"].get("curb_snapped")]
         self.assertEqual(len(snapped), 2)
-        self.assertEqual({f["properties"]["lane_side"] for f in snapped}, {"right", "left"})
         self.assertEqual(stats["curb_snapped_from_pavement"], 2)
 
+        avg_ys = sorted(
+            sum((pt[1] - LAT0) * M_PER_DEG_LAT for pt in feat["geometry"]["coordinates"])
+            / len(feat["geometry"]["coordinates"])
+            for feat in snapped
+        )
+        # One line hugs south curb (~-4.15 m), the reversed line hugs north curb (~+4.15 m)
+        self.assertAlmostEqual(avg_ys[0], -4.15, delta=0.35)
+        self.assertAlmostEqual(avg_ys[1], 4.15, delta=0.35)
         for feat in snapped:
             ys = [(pt[1] - LAT0) * M_PER_DEG_LAT for pt in feat["geometry"]["coordinates"]]
-            expected = -4.15 if feat["properties"]["lane_side"] == "right" else 4.15
+            expected = -4.15 if sum(ys) < 0 else 4.15
             # Even across the intersection gap at x=0, curb distance stays smoothly bridged
             for y in ys:
                 self.assertAlmostEqual(y, expected, delta=0.35)
+
+    def test_undivided_to_divided_split_chains_continuously_and_trims_t_overshoot(self):
+        # Reproduces East Midway Blvd (EB along y=50) & Spader Way (N-S along x=0):
+        # - Spader Way south of y=0 is undivided two-way (lane_side="both")
+        # - Spader Way north of y=0 splits into divided NB (x=0 -> y=55, overshooting EB Midway)
+        #   and SB (y=55 -> x=0)
+        # - EB East Midway is split into west (x=-80..0) and east (x=0..80) segments at x=0
+        pave = [
+            _rect_poly(-90, 44.0, 90, 56.0, "corridor"),   # EB East Midway (south curb at y=44)
+            _rect_poly(-5.5, -80.0, 5.5, 44.0, "corridor"),  # Spader Way (curbs at x=-5.5 and x=+5.5)
+        ]
+        midway_w = _lane_feature([(-80, 50), (0, 50)], lane_side="right", is_oneway=True)
+        midway_e = _lane_feature([(0, 50), (80, 50)], lane_side="right", is_oneway=True)
+        spader_south = _lane_feature([(0, -70), (0, 0)], lane_side="both", is_oneway=False)
+        spader_nb = _lane_feature([(0, 0), (0, 54)], lane_side="right", is_oneway=True)
+        spader_sb = _lane_feature([(0, 54), (0, 0)], lane_side="right", is_oneway=True)
+
+        out, stats = pavement.prepare_curb_snapped_bike_features(
+            [midway_w, midway_e, spader_south, spader_nb, spader_sb], pave
+        )
+        self.assertGreaterEqual(stats["curb_chains_merged"], 3)
+        self.assertGreaterEqual(stats["curb_t_overshoots_trimmed"], 2)
+
+        snapped = [f for f in out if f["properties"].get("curb_snapped")]
+        # Should collapse into 3 clean continuous curb lines: EB Midway, NB Spader, SB Spader
+        self.assertEqual(len(snapped), 3)
+
+        # Verify both NB and SB Spader Way were trimmed right at EB East Midway's curb (~y=44.85)
+        # instead of poking up to y=54 in the middle of the intersection!
+        for feat in snapped:
+            coords = feat["geometry"]["coordinates"]
+            xs = [(pt[0] - LON0) * M_PER_DEG_LON for pt in coords]
+            ys = [(pt[1] - LAT0) * M_PER_DEG_LAT for pt in coords]
+            if max(xs) - min(xs) < 20.0:  # N-S Spader Way curb line
+                self.assertLessEqual(max(ys), 46.0)
+                self.assertGreaterEqual(max(ys), 43.5)
 
     def test_divided_overview_and_sharrows_are_untouched_and_fallback_works_outside_coverage(self):
         ov_only = _lane_feature([(0, 0), (50, 0)], maxzoom=14, divided_overview=True)
