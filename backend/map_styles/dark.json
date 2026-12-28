@@ -1491,12 +1491,27 @@
       "source-layer": "bike_routes",
       "minzoom": 12,
       "filter": [
-        "==",
+        "all",
         [
-          "get",
-          "route_category"
+          "==",
+          [
+            "get",
+            "route_category"
+          ],
+          "designated"
         ],
-        "designated"
+        [
+          "!=",
+          [
+            "coalesce",
+            [
+              "get",
+              "onroad_subtype"
+            ],
+            ""
+          ],
+          "sharrow"
+        ]
       ],
       "layout": {
         "line-cap": "round",
@@ -1580,8 +1595,8 @@
               4
             ],
             3,
-            3.8,
-            2.9
+            3.6,
+            2.8
           ]
         ],
         "line-opacity": [
@@ -1641,6 +1656,165 @@
         "line-dasharray": [
           2.4,
           2.0
+        ]
+      }
+    },
+    {
+      "id": "bike-routes-sharrows-band",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "bike_routes",
+      "minzoom": 12,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "route_category"
+          ],
+          "designated"
+        ],
+        [
+          "==",
+          [
+            "get",
+            "onroad_subtype"
+          ],
+          "sharrow"
+        ]
+      ],
+      "layout": {
+        "line-cap": "round",
+        "line-join": "round",
+        "line-sort-key": [
+          "-",
+          10,
+          [
+            "coalesce",
+            [
+              "get",
+              "bike_tier"
+            ],
+            4
+          ]
+        ],
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": "#a78bfa",
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          12,
+          1.3,
+          14,
+          2.2,
+          15,
+          4.2,
+          16,
+          5.4,
+          17,
+          6.8,
+          18,
+          8.6,
+          19,
+          10.8
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          12,
+          0.55,
+          14.4,
+          0.65,
+          15.2,
+          0.25,
+          18,
+          0.28
+        ]
+      }
+    },
+    {
+      "id": "bike-routes-sharrows",
+      "type": "symbol",
+      "source": "bike-routes",
+      "source-layer": "bike_routes",
+      "minzoom": 15,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "route_category"
+          ],
+          "designated"
+        ],
+        [
+          "==",
+          [
+            "get",
+            "onroad_subtype"
+          ],
+          "sharrow"
+        ]
+      ],
+      "layout": {
+        "symbol-placement": "line",
+        "symbol-spacing": 56,
+        "text-field": "\u00bb",
+        "text-font": [
+          "Noto Sans Bold"
+        ],
+        "text-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          11.5,
+          17,
+          14.5,
+          19,
+          17.5
+        ],
+        "text-rotation-alignment": "map",
+        "text-pitch-alignment": "map",
+        "text-keep-upright": false,
+        "text-allow-overlap": true,
+        "text-ignore-placement": true,
+        "visibility": "visible"
+      },
+      "paint": {
+        "text-color": "#d8b4fe",
+        "text-halo-color": "rgba(15, 23, 42, 0.88)",
+        "text-halo-width": 1.0,
+        "text-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          0.72,
+          15.5,
+          0.96
         ]
       }
     },
@@ -1774,35 +1948,35 @@
             0.72,
             0.0
           ],
-          15,
+          14.7,
           [
             "match",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "lane_side"
               ],
-              4
+              "center"
             ],
-            2,
-            0.8,
-            0.58
+            "center",
+            0.72,
+            0.0
           ],
-          17,
+          15.5,
           [
             "match",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "lane_side"
               ],
-              4
+              "center"
             ],
-            2,
-            0.84,
-            0.76
+            "center",
+            0.76,
+            0.0
           ]
         ]
       }
@@ -1854,6 +2028,247 @@
           2,
           "#38bdf8",
           "#60a5fa"
+        ],
+        "line-offset": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          14.5,
+          0,
+          15,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              1.7,
+              2.6
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -1.7,
+              -2.6
+            ],
+            0
+          ],
+          16,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              2.2,
+              3.4
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -2.2,
+              -3.4
+            ],
+            0
+          ],
+          17,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              3.0,
+              4.4
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -3.0,
+              -4.4
+            ],
+            0
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              4.2,
+              5.6
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -4.2,
+              -5.6
+            ],
+            0
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              6.0,
+              7.2
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -6.0,
+              -7.2
+            ],
+            0
+          ]
         ],
         "line-width": [
           "interpolate",
@@ -1914,6 +2329,36 @@
             3.3,
             2.4
           ],
+          15,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            4.0,
+            2.1
+          ],
+          16,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            4.5,
+            2.4
+          ],
           17,
           [
             "match",
@@ -1921,15 +2366,43 @@
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "lane_side"
               ],
-              4
+              "center"
             ],
-            1,
-            5.8,
-            2,
-            4.8,
-            3.8
+            "center",
+            5.0,
+            2.9
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            5.6,
+            3.5
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            6.2,
+            4.1
           ]
         ],
         "line-opacity": [
@@ -2012,6 +2485,674 @@
       }
     },
     {
+      "id": "bike-routes-lanes-opposite",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "bike_routes",
+      "minzoom": 14,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "route_category"
+          ],
+          "lanes"
+        ],
+        [
+          "==",
+          [
+            "get",
+            "lane_side"
+          ],
+          "both"
+        ]
+      ],
+      "layout": {
+        "line-cap": "round",
+        "line-join": "round",
+        "line-sort-key": [
+          "-",
+          10,
+          [
+            "coalesce",
+            [
+              "get",
+              "bike_tier"
+            ],
+            4
+          ]
+        ],
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "match",
+          [
+            "coalesce",
+            [
+              "get",
+              "bike_tier"
+            ],
+            4
+          ],
+          1,
+          "#22d3ee",
+          2,
+          "#38bdf8",
+          "#60a5fa"
+        ],
+        "line-offset": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          14.5,
+          0,
+          15,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -1.7,
+            -2.6
+          ],
+          16,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -2.2,
+            -3.4
+          ],
+          17,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -3.0,
+            -4.4
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -4.2,
+            -5.6
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -6.0,
+            -7.2
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          14.5,
+          2.0,
+          15,
+          2.1,
+          16,
+          2.4,
+          17,
+          2.9,
+          18,
+          3.5,
+          19,
+          4.1
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          14.5,
+          0.0,
+          15.1,
+          0.92
+        ]
+      }
+    },
+    {
+      "id": "bike-routes-protected-barrier",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "bike_routes",
+      "minzoom": 15,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "route_category"
+          ],
+          "protected"
+        ],
+        [
+          "!=",
+          [
+            "coalesce",
+            [
+              "get",
+              "lane_side"
+            ],
+            "center"
+          ],
+          "center"
+        ]
+      ],
+      "layout": {
+        "line-cap": "butt",
+        "line-join": "round",
+        "line-sort-key": [
+          "-",
+          10,
+          [
+            "coalesce",
+            [
+              "get",
+              "bike_tier"
+            ],
+            4
+          ]
+        ],
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": "#f8fafc",
+        "line-offset": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          14.5,
+          0,
+          15,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              1.2,
+              1.9
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -1.2,
+              -1.9
+            ],
+            0
+          ],
+          16,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              1.7,
+              2.6
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -1.7,
+              -2.6
+            ],
+            0
+          ],
+          17,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              2.4,
+              3.5
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -2.4,
+              -3.5
+            ],
+            0
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              3.4,
+              4.6
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -3.4,
+              -4.6
+            ],
+            0
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              4.8,
+              5.9
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -4.8,
+              -5.9
+            ],
+            0
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          1.0,
+          17,
+          1.4,
+          19,
+          1.8
+        ],
+        "line-dasharray": [
+          1.5,
+          1.7
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          0.65,
+          15.6,
+          0.85
+        ]
+      }
+    },
+    {
+      "id": "bike-routes-protected-barrier-opposite",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "bike_routes",
+      "minzoom": 15,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "route_category"
+          ],
+          "protected"
+        ],
+        [
+          "==",
+          [
+            "get",
+            "lane_side"
+          ],
+          "both"
+        ]
+      ],
+      "layout": {
+        "line-cap": "butt",
+        "line-join": "round",
+        "line-sort-key": [
+          "-",
+          10,
+          [
+            "coalesce",
+            [
+              "get",
+              "bike_tier"
+            ],
+            4
+          ]
+        ],
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": "#f8fafc",
+        "line-offset": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          14.5,
+          0,
+          15,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -1.2,
+            -1.9
+          ],
+          16,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -1.7,
+            -2.6
+          ],
+          17,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -2.4,
+            -3.5
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -3.4,
+            -4.6
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -4.8,
+            -5.9
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          1.0,
+          17,
+          1.4,
+          19,
+          1.8
+        ],
+        "line-dasharray": [
+          1.5,
+          1.7
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          0.65,
+          15.6,
+          0.85
+        ]
+      }
+    },
+    {
       "id": "bike-routes-protected",
       "type": "line",
       "source": "bike-routes",
@@ -2044,6 +3185,247 @@
       },
       "paint": {
         "line-color": "#38bdf8",
+        "line-offset": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          14.5,
+          0,
+          15,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              2.3,
+              3.3
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -2.3,
+              -3.3
+            ],
+            0
+          ],
+          16,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              3.0,
+              4.3
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -3.0,
+              -4.3
+            ],
+            0
+          ],
+          17,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              4.0,
+              5.5
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -4.0,
+              -5.5
+            ],
+            0
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              5.4,
+              7.0
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -5.4,
+              -7.0
+            ],
+            0
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            [
+              "right",
+              "both"
+            ],
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              7.3,
+              8.8
+            ],
+            "left",
+            [
+              "match",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "road_class"
+                ],
+                "major"
+              ],
+              "minor",
+              -7.3,
+              -8.8
+            ],
+            0
+          ]
+        ],
         "line-width": [
           "interpolate",
           [
@@ -2058,8 +3440,81 @@
           2.6,
           14,
           3.7,
+          15,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            4.4,
+            2.5
+          ],
+          16,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            4.9,
+            2.9
+          ],
           17,
-          5.3
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            5.3,
+            3.4
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            5.8,
+            4.0
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "lane_side"
+              ],
+              "center"
+            ],
+            "center",
+            6.4,
+            4.7
+          ]
         ],
         "line-opacity": [
           "interpolate",
@@ -2072,6 +3527,172 @@
           10,
           0.88,
           11.5,
+          0.95
+        ]
+      }
+    },
+    {
+      "id": "bike-routes-protected-opposite",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "bike_routes",
+      "minzoom": 14,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "route_category"
+          ],
+          "protected"
+        ],
+        [
+          "==",
+          [
+            "get",
+            "lane_side"
+          ],
+          "both"
+        ]
+      ],
+      "layout": {
+        "line-cap": "round",
+        "line-join": "round",
+        "line-sort-key": [
+          "-",
+          10,
+          [
+            "coalesce",
+            [
+              "get",
+              "bike_tier"
+            ],
+            4
+          ]
+        ],
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": "#38bdf8",
+        "line-offset": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          14.5,
+          0,
+          15,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -2.3,
+            -3.3
+          ],
+          16,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -3.0,
+            -4.3
+          ],
+          17,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -4.0,
+            -5.5
+          ],
+          18,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -5.4,
+            -7.0
+          ],
+          19,
+          [
+            "match",
+            [
+              "coalesce",
+              [
+                "get",
+                "road_class"
+              ],
+              "major"
+            ],
+            "minor",
+            -7.3,
+            -8.8
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          14.5,
+          2.4,
+          15,
+          2.5,
+          16,
+          2.9,
+          17,
+          3.4,
+          18,
+          4.0,
+          19,
+          4.7
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          14.5,
+          0.0,
+          15.1,
           0.95
         ]
       }

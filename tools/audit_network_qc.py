@@ -454,6 +454,16 @@ def feature_minzoom(feat: dict) -> int:
     return int(DEFAULT_TIER_MIN_ZOOM.get(tier, 13))
 
 
+def feature_maxzoom(feat: dict) -> int:
+    tip = feat.get("tippecanoe") or {}
+    if tip.get("maxzoom") is not None:
+        try:
+            return int(tip["maxzoom"])
+        except (TypeError, ValueError):
+            pass
+    return 99
+
+
 def prepare_display_features(geojson: dict) -> list[dict]:
     """Extract normalized records for all LineString features in a FeatureCollection."""
     records = []
@@ -468,6 +478,7 @@ def prepare_display_features(geojson: dict) -> list[dict]:
             continue
         props = feat.get("properties") or {}
         mz = feature_minzoom(feat)
+        mz_max = feature_maxzoom(feat)
         try:
             tier = int(props.get("bike_tier") or 4)
         except (TypeError, ValueError):
@@ -505,6 +516,7 @@ def prepare_display_features(geojson: dict) -> list[dict]:
                     "t_start": t_start,
                     "t_end": t_end,
                     "minzoom": mz,
+                    "maxzoom": mz_max,
                     "bike_tier": tier,
                     "route_category": cat,
                     "path_subtype": sub,
@@ -685,7 +697,7 @@ def build_connected_components(
 
 def build_zoom_context(records: list[dict], z: int, include_connectors: bool = False) -> dict:
     """Build reusable visibility, segment grid, endpoint grid, and degree-1 endpoint list at zoom z."""
-    vis_all = [r["idx"] for r in records if r["minzoom"] <= z]
+    vis_all = [r["idx"] for r in records if r["minzoom"] <= z <= r.get("maxzoom", 99)]
     vis_non_conn = [i for i in vis_all if not records[i]["is_connector"]]
     active = vis_all if include_connectors else vis_non_conn
 
@@ -1893,6 +1905,9 @@ def detect_jurisdiction_seam_anomalies(
                             )
 
         # 8b. Seam overlaps: parallel segments from DIFFERENT source_regions within 0-15 m for >= 40 m
+        #     within the same facility domain (on-street vs on-street or off-street vs off-street;
+        #     an on-street bike lane 8-12 m beside a detached off-street path is distinct infrastructure).
+        onstreet_cats = {"lanes", "protected", "designated"}
         seg_grid = ctx["seg_grid"]
         overlap_acc: dict[tuple[int, int], list[float]] = {}
         for r_a in active:
@@ -1900,6 +1915,7 @@ def detect_jurisdiction_seam_anomalies(
             if rec_a["length_m"] < 35.0:
                 continue
             sr_a = rec_a["source_region"]
+            a_onstreet = rec_a["route_category"] in onstreet_cats
             for mlon, mlat, tx, ty, slen in sample_polyline(rec_a["coords"], step_m=15.0):
                 hits = seg_grid.query_parallel_abreast(
                     mlon, mlat, tx, ty, min_perp_m=0.0, max_perp_m=15.0, min_alignment=0.85, max_along_m=4.0
@@ -1910,6 +1926,8 @@ def detect_jurisdiction_seam_anomalies(
                         continue
                     sr_b = records[r_b]["source_region"]
                     if not sr_b or sr_b == sr_a or sr_b == "official_loop":
+                        continue
+                    if (records[r_b]["route_category"] in onstreet_cats) != a_onstreet:
                         continue
                     if r_b not in seen_b or perp < seen_b[r_b]:
                         seen_b[r_b] = perp
@@ -2346,7 +2364,7 @@ def detect_pmtiles_sanity(
         if rec["is_connector"]:
             continue
         for z in probe_zooms:
-            if rec["minzoom"] > z:
+            if rec["minzoom"] > z or z > rec.get("maxzoom", 99):
                 continue
             if z in (12, 13) and (rec["featured_route"] or rec["bike_tier"] <= 2):
                 tx, ty = lonlat_to_tile_xy(rec["mid_lon"], rec["mid_lat"], z)
@@ -2360,7 +2378,7 @@ def detect_pmtiles_sanity(
     tile_feature_density: dict[int, Counter] = defaultdict(Counter)
     for rec in records:
         for z in probe_zooms:
-            if rec["minzoom"] <= z:
+            if rec["minzoom"] <= z <= rec.get("maxzoom", 99):
                 tx, ty = lonlat_to_tile_xy(rec["mid_lon"], rec["mid_lat"], z)
                 tile_feature_density[z][(tx, ty)] += 1
     for z in probe_zooms:
@@ -3169,7 +3187,7 @@ def compute_visibility_coverage(records: list[dict], zooms: list[int]) -> dict:
         feat_m = 0.0
         t12_m = 0.0
         for rec in records:
-            if rec["is_connector"] or rec["minzoom"] > z:
+            if rec["is_connector"] or rec["minzoom"] > z or z > rec.get("maxzoom", 99):
                 continue
             ln = rec["length_m"]
             vis_m += ln

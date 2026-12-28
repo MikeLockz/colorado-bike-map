@@ -280,9 +280,15 @@ class MapTilesEndpointTests(unittest.TestCase):
             "bike-routes-featured-labels": 10,
             "bike-routes-paths": 10,
             "bike-routes-protected": 10,
+            "bike-routes-protected-opposite": 14,
+            "bike-routes-protected-barrier": 15,
+            "bike-routes-protected-barrier-opposite": 15,
             "bike-routes-lanes": 10,
+            "bike-routes-lanes-opposite": 14,
             "bike-routes-sidepaths": 10,
             "bike-routes-designated": 12,
+            "bike-routes-sharrows-band": 12,
+            "bike-routes-sharrows": 15,
             "bike-routes-soft-trails": 12,
             "bike-routes-labels": 12,
             "bike-routes-lanes-casing": 13,
@@ -291,16 +297,19 @@ class MapTilesEndpointTests(unittest.TestCase):
         expected_fixed_colors_by_theme = {
             "dark": {
                 "bike-routes-protected": "#38bdf8",
+                "bike-routes-protected-opposite": "#38bdf8",
                 "bike-routes-connectors": "#94a3b8",
             },
             "daylight": {
                 "bike-routes-protected": "#0284c7",
+                "bike-routes-protected-opposite": "#0284c7",
                 "bike-routes-connectors": "#475569",
             },
         }
         tier_driven_layers = {
             "bike-routes-paths",
             "bike-routes-lanes",
+            "bike-routes-lanes-opposite",
             "bike-routes-sidepaths",
             "bike-routes-soft-trails",
             "bike-routes-designated",
@@ -372,8 +381,12 @@ class MapTilesEndpointTests(unittest.TestCase):
                 if l.get("source-layer") == "place"
                 and l.get("type") == "symbol"
             ]
-            bike_line_indices = [i for i in bike_indices if layers[i].get("type") == "line"]
-            bike_label_indices = [i for i in bike_indices if layers[i].get("type") == "symbol"]
+            bike_line_indices = [
+                i for i in bike_indices if layers[i].get("type") == "line" or layers[i].get("id") == "bike-routes-sharrows"
+            ]
+            bike_label_indices = [
+                i for i in bike_indices if layers[i].get("type") == "symbol" and layers[i].get("id") != "bike-routes-sharrows"
+            ]
 
             self.assertGreater(min(bike_line_indices), road_idx)
             self.assertLess(max(bike_line_indices), min(street_label_indices))
@@ -383,6 +396,15 @@ class MapTilesEndpointTests(unittest.TestCase):
                 layer_ids.index("bike-routes-featured-labels"),
                 layer_ids.index("bike-routes-labels"),
             )
+
+            # Verify edge-offset expressions for dedicated/protected lanes and chevron sharrows
+            lanes_layer = layers[layer_ids.index("bike-routes-lanes")]
+            self.assertEqual(lanes_layer["paint"]["line-offset"][0], "interpolate")
+            prot_layer = layers[layer_ids.index("bike-routes-protected")]
+            self.assertEqual(prot_layer["paint"]["line-offset"][0], "interpolate")
+            sharrow_layer = layers[layer_ids.index("bike-routes-sharrows")]
+            self.assertEqual(sharrow_layer["layout"]["text-field"], "»")
+            self.assertEqual(sharrow_layer["layout"]["symbol-placement"], "line")
 
             # Verify basemap path labels are suppressed and road/trail labels share unified halos
             if theme == "dark":
