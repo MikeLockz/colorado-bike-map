@@ -59,6 +59,10 @@ DRCOG_BIKE_COUNTS_CACHE = "drcog_bike_counts.json"
 DRCOG_ACTIVE_CORRIDORS_URL = "https://gis.drcog.org/server/rest/services/RDC/ACTIVE_TRANSPORTATION_CORRIDORS/MapServer/0/query"
 DRCOG_ACTIVE_CORRIDORS_CACHE = "drcog_active_corridors.json"
 
+# DRCOG 2024 Regional Planimetrics Edge-of-Pavement Polygons (High-zoom road curbs & medians)
+DRCOG_PAVEMENT_POLYGONS_URL = "https://gis.drcog.org/server/rest/services/RDC/PLANIMETRICS_2024_EDGE_PAVEMENT_POLYGON_TOTAL/MapServer/0/query"
+DRCOG_PAVEMENT_CACHE = "drcog_pavement_polygons.json"
+
 # COTREX Trails (Colorado Parks & Wildlife — Regional tier: priority 30)
 COTREX_TRAILS_URL = "https://services5.arcgis.com/ttNGmDvKQA7oeDQ3/arcgis/rest/services/COTREXTrails/FeatureServer/0/query"
 COTREX_OFFSTREET_CACHE = "cotrex_bike_offstreet_data.json"
@@ -226,6 +230,7 @@ def fetch_arcgis_geojson_pages(
     order_by="OBJECTID",
     bbox=None,
     page_size=ARCGIS_PAGE_SIZE,
+    geometry_precision=None,
 ):
     features = []
     offset = 0
@@ -238,6 +243,8 @@ def fetch_arcgis_geojson_pages(
         "orderByFields": order_by,
         "resultRecordCount": page_size,
     }
+    if geometry_precision is not None:
+        base_params["geometryPrecision"] = int(geometry_precision)
     if bbox is not None:
         base_params.update({
             "geometry": ",".join(str(v) for v in bbox),
@@ -1257,6 +1264,83 @@ def sync_drcog(backend_dir, replaced_regions):
     print(f"Saved {DRCOG_ACTIVE_CORRIDORS_CACHE} ({len(corridors_data['features'])} features)")
 
 
+def _round_polygon_coords(coords, decimals=6):
+    if not isinstance(coords, list):
+        return coords
+    if coords and isinstance(coords[0], (int, float)):
+        return [round(float(coords[0]), decimals), round(float(coords[1]), decimals)]
+    return [_round_polygon_coords(item, decimals) for item in coords]
+
+
+def classify_drcog_pavement_kind(raw_type, raw_surface):
+    t = str(raw_type or "").strip().lower()
+    s = str(raw_surface or "").strip().lower()
+    if t == "median":
+        if s == "paved":
+            return "median"
+        return "median_green"
+    if t == "corridor":
+        if s == "unpaved":
+            return "corridor_unpaved"
+        return "corridor"
+    return None
+
+
+def fetch_drcog_pavement_polygons(bbox=REGIONAL_QUERY_BBOX, page_size=250):
+    """Fetch DRCOG 2024 Regional Planimetrics Edge-of-Pavement polygons for the Front Range."""
+    raw_features = fetch_arcgis_geojson_pages(
+        DRCOG_PAVEMENT_POLYGONS_URL,
+        out_fields="OBJECTID,Type,Surface",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=page_size,
+        geometry_precision=6,
+    )
+    normalized = []
+    for feat in raw_features:
+        if not isinstance(feat, dict):
+            continue
+        geom = feat.get("geometry")
+        if not isinstance(geom, dict) or geom.get("type") not in ("Polygon", "MultiPolygon"):
+            continue
+        coords = geom.get("coordinates")
+        if not coords:
+            continue
+        props = feat.get("properties") or {}
+        pave_kind = classify_drcog_pavement_kind(props.get("Type"), props.get("Surface"))
+        if not pave_kind:
+            continue
+        normalized.append({
+            "type": "Feature",
+            "properties": {
+                "pave_kind": pave_kind,
+            },
+            "geometry": {
+                "type": geom["type"],
+                "coordinates": _round_polygon_coords(coords, decimals=6),
+            },
+        })
+    return {
+        "type": "FeatureCollection",
+        "metadata": {
+            "source": "DRCOG 2024 Regional Planimetrics Edge of Pavement Polygons",
+            "url": DRCOG_PAVEMENT_POLYGONS_URL,
+            "bbox": list(bbox) if bbox is not None else None,
+            "feature_count": len(normalized),
+        },
+        "features": normalized,
+    }
+
+
+def sync_drcog_pavement(backend_dir):
+    pavement_data = fetch_drcog_pavement_polygons()
+    out_path = os.path.join(backend_dir, DRCOG_PAVEMENT_CACHE)
+    atomic_json_write(out_path, pavement_data)
+    size_mb = os.path.getsize(out_path) / (1024.0 * 1024.0)
+    print(f"Saved {DRCOG_PAVEMENT_CACHE} ({len(pavement_data['features'])} polygons, {size_mb:.1f} MiB)")
+    return out_path
+
+
 def sync_cotrex(backend_dir, replaced_regions):
     cotrex_data = fetch_cotrex_data()
     atomic_json_write(os.path.join(backend_dir, COTREX_OFFSTREET_CACHE), cotrex_data)
@@ -1271,6 +1355,7 @@ def main():
     parser.add_argument("--boulder-county", action="store_true", help="refresh Boulder County BLTS, BikeLinks, and Trails caches")
     parser.add_argument("--drcog", action="store_true", help="refresh DRCOG Regional Bicycle Facility Inventory, Counts, and Active Corridors caches")
     parser.add_argument("--drcog-calibration", action="store_true", help="refresh only DRCOG Bike Counts and Active Transportation Corridors caches")
+    parser.add_argument("--pavement", action="store_true", help="refresh DRCOG 2024 Edge-of-Pavement polygon cache for high-zoom road rendering")
     parser.add_argument("--cotrex", action="store_true", help="refresh CPW COTREX Trails cache")
     parser.add_argument("--elevation", action="store_true", help="refresh USGS 3DEP 1/3 arc-second compact elevation grid")
     parser.add_argument("--build-tiles", action="store_true", help="rebuild bike-routes.pmtiles vector tiles")
@@ -1283,6 +1368,7 @@ def main():
     want_boulder_county = getattr(args, "boulder_county", False) is True
     want_drcog = getattr(args, "drcog", False) is True
     want_drcog_cal = getattr(args, "drcog_calibration", False) is True
+    want_pavement = getattr(args, "pavement", False) is True
     want_cotrex = getattr(args, "cotrex", False) is True
     want_elevation = getattr(args, "elevation", False) is True
     any_data_flag = any([
@@ -1291,6 +1377,7 @@ def main():
         want_boulder_county,
         want_drcog,
         want_drcog_cal,
+        want_pavement,
         want_cotrex,
         want_elevation,
     ])
@@ -1318,6 +1405,8 @@ def main():
             print(f"Saved {DRCOG_ACTIVE_CORRIDORS_CACHE} ({len(corridors_data['features'])} features)")
         if want_cotrex:
             sync_cotrex(backend_dir, replaced_regions)
+        if want_pavement:
+            sync_drcog_pavement(backend_dir)
         if want_elevation:
             from sync_elevation_data import sync_elevation_data
 

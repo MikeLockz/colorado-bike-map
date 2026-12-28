@@ -397,6 +397,25 @@ class MapTilesEndpointTests(unittest.TestCase):
                 layer_ids.index("bike-routes-labels"),
             )
 
+            # Verify surveyed road-pavement layers sit above major roads and below bike routes,
+            # with curb casing beneath opaque fill so internal DRCOG survey seams stay hidden.
+            pavement_ids = (
+                "road-pavement-curb",
+                "road-pavement-corridor",
+                "road-pavement-median-curb",
+                "road-pavement-median",
+            )
+            for pid in pavement_ids:
+                self.assertIn(pid, layer_ids, f"{theme}:{pid}")
+                player = layers[layer_ids.index(pid)]
+                self.assertEqual(player["source"], "bike-routes")
+                self.assertEqual(player["source-layer"], "road_pavement")
+                self.assertEqual(player.get("minzoom"), 15)
+            self.assertLess(layer_ids.index("road-pavement-curb"), layer_ids.index("road-pavement-corridor"))
+            self.assertLess(layer_ids.index("road-pavement-median-curb"), layer_ids.index("road-pavement-median"))
+            self.assertGreater(layer_ids.index("road-pavement-curb"), layer_ids.index("highway_major_inner"))
+            self.assertLess(layer_ids.index("road-pavement-median"), min(bike_line_indices))
+
             # Verify edge-offset expressions for dedicated/protected lanes and chevron sharrows
             lanes_layer = layers[layer_ids.index("bike-routes-lanes")]
             self.assertEqual(lanes_layer["paint"]["line-offset"][0], "interpolate")

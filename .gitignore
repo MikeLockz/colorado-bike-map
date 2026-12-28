@@ -58,6 +58,7 @@ backend/bike_routing_core*.dylib
 backend/*_data.json
 backend/drcog_bike_counts.json
 backend/drcog_active_corridors.json
+backend/drcog_pavement_polygons.json
 backend/front_range_elevation_grid.bin
 backend/bike-routes.pmtiles
 *.tif
