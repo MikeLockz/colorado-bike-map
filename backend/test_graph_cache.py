@@ -439,5 +439,36 @@ class GraphCacheTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertTrue(reason.startswith("source_hash_failed"))
 
+    def test_legacy_gzip_cache_backward_compatible(self):
+        """14. Uncompressed caches save without gzip overhead while legacy gzipped caches still load cleanly."""
+        region_config = {
+            "name": "Test Region",
+            "bbox": (39.9, -105.2, 40.2, -104.9),
+            "capabilities": {"playgrounds": True},
+            "osm_cache_file": None,
+            "stress_cache_file": None,
+            "offstreet_cache_file": None,
+        }
+        G = nx.DiGraph()
+        G.add_node(1, lat=40.0, lon=-105.0)
+        ok, reason = graph_cache.save_graph_bundle(
+            "test_region", G, {1: {"lat": 40.0, "lon": -105.0}}, set(), set(), {}, region_config, graph_cache.DEFAULT_WEIGHTS
+        )
+        self.assertTrue(ok, reason)
+        cache_path = graph_cache.get_cache_path("test_region")
+        with open(cache_path, "rb") as f:
+            raw_bytes = f.read()
+        self.assertNotEqual(raw_bytes[:2], b"\x1f\x8b", "New caches should be stored uncompressed")
+
+        # Re-wrap the exact pickle payload in gzip to simulate a legacy cache file.
+        with gzip.open(cache_path, "wb") as f_gz:
+            f_gz.write(raw_bytes)
+        with open(cache_path, "rb") as f:
+            self.assertEqual(f.read(2), b"\x1f\x8b")
+
+        bundle, hit_reason = graph_cache.load_graph_bundle("test_region", region_config, graph_cache.DEFAULT_WEIGHTS)
+        self.assertEqual(hit_reason, "hit")
+        self.assertIn(1, bundle["G"].nodes)
+
 if __name__ == "__main__":
     unittest.main()

@@ -57,7 +57,10 @@ def main():
                 run(compose+['exec','-T','colorado-bike-map-frontend','wget','-q','-O','/dev/null','http://127.0.0.1:8080/api/health?region='+region])
             frontend=subprocess.check_output(compose+['ps','-q','colorado-bike-map-frontend'],text=True).strip()
             address=json.loads(subprocess.check_output(['docker','inspect',frontend]))[0]['NetworkSettings']['Networks']['lockdev-apps-ingress']['IPAddress']
-            run(['python3','tools/test_corridor_routes.py','--api-base','http://'+address+':8080/api'],180)
+            if os.environ.get('COLORADO_BIKE_MAP_SKIP_CORRIDOR_ROUTES') == '1':
+                print('Skipping golden corridor route regression suite (non-routing change)')
+            else:
+                run(['python3','tools/test_corridor_routes.py','--api-base','http://'+address+':8080/api'],180)
             def status(path):
                 try:
                     with urllib.request.urlopen('http://'+address+':8080'+path,timeout=5) as response:

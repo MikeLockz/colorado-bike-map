@@ -322,12 +322,14 @@ def save_graph_bundle(
             "metadata": metadata
         }
 
-        # Write to temporary file first to ensure atomicity
+        # Write to temporary file first to ensure atomicity.
+        # Store uncompressed pickle for maximum local/CI serialization and load speed
+        # (CI caches compress the directory automatically with zstd; load_graph_bundle
+        # still detects gzip magic bytes for legacy caches).
         fd, temp_path = tempfile.mkstemp(dir=cache_dir, suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f_raw:
-                with gzip.GzipFile(fileobj=f_raw, mode="wb", compresslevel=1) as f_gz:
-                    pickle.dump(bundle, f_gz, protocol=pickle.HIGHEST_PROTOCOL)
+                pickle.dump(bundle, f_raw, protocol=pickle.HIGHEST_PROTOCOL)
                 f_raw.flush()
                 os.fsync(f_raw.fileno())
             if expected_source_hashes is not None and get_source_hashes(region_config) != expected_source_hashes:
@@ -355,8 +357,14 @@ def load_graph_bundle(region_id, region_config, weights):
         return None, "cache_missing"
 
     try:
-        with gzip.open(cache_path, "rb") as f:
-            bundle = pickle.load(f)
+        with open(cache_path, "rb") as f_raw:
+            magic = f_raw.read(2)
+            f_raw.seek(0)
+            if magic == b"\x1f\x8b":
+                with gzip.GzipFile(fileobj=f_raw, mode="rb") as f_gz:
+                    bundle = pickle.load(f_gz)
+            else:
+                bundle = pickle.load(f_raw)
     except Exception as e:
         print(f"[Cache] Failed to load/unpickle cache bundle for {region_id}: {e}")
         try:

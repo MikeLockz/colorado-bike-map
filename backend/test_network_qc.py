@@ -638,6 +638,72 @@ class NetworkQCAuditTests(unittest.TestCase):
         self.assertIn("http://localhost:8081", html_xss)
         self.assertIn("escapeHtml(localUrl)", html_xss)
 
+    def test_coverage_floor_and_spatial_churn_diff_guardrails(self):
+        # Baseline has 1000 m visible at z12 (including a 500 m featured trail)
+        base_fc = _fc(
+            _feat([_pt(0, 0), _pt(500, 0)], minzoom=12, bike_tier=1, featured_route="boulder_creek", label_name="Boulder Creek Path"),
+            _feat([_pt(0, 200), _pt(500, 200)], minzoom=12, bike_tier=2, label_name="Arterial Lane", route_category="lanes", path_subtype=""),
+        )
+        # Over-hidden candidate defers the 500 m arterial to z15 (50% visible_km drop at z12!)
+        over_hidden_fc = _fc(
+            _feat([_pt(0, 0), _pt(500, 0)], minzoom=12, bike_tier=1, featured_route="boulder_creek", label_name="Boulder Creek Path"),
+            _feat([_pt(0, 200), _pt(500, 200)], minzoom=15, bike_tier=2, label_name="Arterial Lane", route_category="lanes", path_subtype=""),
+        )
+        base_rep = qc.run_network_qc_audit(base_fc, zooms=[12, 15])
+        cov_rep = qc.run_network_qc_audit(
+            over_hidden_fc,
+            zooms=[12, 15],
+            baseline_report=base_rep,
+            max_coverage_drop_pct=2.0,
+        )
+        self.assertFalse(cov_rep["baseline_comparison"]["passed"])
+        reg_metrics = {r["metric"] for r in cov_rep["baseline_comparison"]["regressions"]}
+        self.assertIn("coverage.z12.visible_km", reg_metrics)
+        self.assertIn("coverage.z12.tier12_km", reg_metrics)
+
+        # Spatial churn diff matches persisted defects within 35 m and separates resolved vs introduced
+        p_lat, p_lon = _pt(0, 0)[1], _pt(0, 0)[0]
+        r_lat, r_lon = _pt(300, 0)[1], _pt(300, 0)[0]
+        n_lat, n_lon = _pt(600, 0)[1], _pt(600, 0)[0]
+        prev_f = [
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=p_lat, lon=p_lon, corridor_name="A", message="persisted"),
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=r_lat, lon=r_lon, corridor_name="B", message="resolved"),
+        ]
+        cur_f = [
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=p_lat, lon=p_lon, corridor_name="A", message="persisted"),
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=n_lat, lon=n_lon, corridor_name="C", message="introduced"),
+        ]
+        fdiff = qc.diff_findings(cur_f, prev_f, match_radius_m=35.0)
+        self.assertEqual(fdiff["persisted_count"], 1)
+        self.assertEqual(fdiff["resolved_summary"]["total"], 1)
+        self.assertEqual(fdiff["introduced_summary"]["total"], 1)
+        self.assertEqual(fdiff["top_introduced_generalization_bugs"][0]["corridor_name"], "C")
+
+        # Ambiguous neighbor order-independence: prev at 0 m and 30 m; cur at 14 m and -30 m (radius=35 m)
+        # Greedy nearest-neighbor would pair 14m->0m and leave -30m unmatched; bipartite matching pairs both!
+        p0_lon, p0_lat = _pt(0, 0)
+        p30_lon, p30_lat = _pt(30, 0)
+        c14_lon, c14_lat = _pt(14, 0)
+        cm30_lon, cm30_lat = _pt(-30, 0)
+        prev_amb = [
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=p0_lat, lon=p0_lon, corridor_name="P0", message="p0"),
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=p30_lat, lon=p30_lon, corridor_name="P30", message="p30"),
+        ]
+        cur_amb = [
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=c14_lat, lon=c14_lon, corridor_name="C14", message="c14"),
+            qc.make_finding(detector="zoom_component_splits", subtype="pop_in_cliff", phase="display", root_cause=qc.ROOT_CAUSE_GEN, severity="high", zoom=12, lat=cm30_lat, lon=cm30_lon, corridor_name="CM30", message="cm30"),
+        ]
+        fdiff_amb = qc.diff_findings(cur_amb, prev_amb, match_radius_m=35.0)
+        self.assertEqual(fdiff_amb["persisted_count"], 2)
+        self.assertEqual(fdiff_amb["resolved_summary"]["total"], 0)
+        self.assertEqual(fdiff_amb["introduced_summary"]["total"], 0)
+
+        # Legacy baseline lacking visibility_coverage emits an explicit warning
+        legacy_base = json.loads(json.dumps(base_rep))
+        legacy_base["scorecard"].pop("visibility_coverage", None)
+        legacy_cmp = qc.compare_against_baseline(cov_rep, legacy_base)
+        self.assertTrue(any("visibility_coverage" in w for w in legacy_cmp["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()
