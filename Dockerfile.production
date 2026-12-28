@@ -10,6 +10,10 @@ RUN python3 ./data_bundle.py fetch --manifest ./data_bundle.json --dest /data
 FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS rust-engine
 WORKDIR /build
 COPY rust/bike_routing_core/Cargo.toml rust/bike_routing_core/Cargo.lock ./
+# Pre-compile dependency crates into a cached layer so Rust source edits only recompile bike_routing_core.
+RUN mkdir -p src && printf 'pub fn _deps_stub() {}\n' > src/lib.rs \
+    && cargo build --release --locked --features python \
+    && rm -rf src target/release/libbike_routing_core.* target/release/deps/libbike_routing_core* target/release/.fingerprint/bike_routing_core-*
 COPY rust/bike_routing_core/src ./src
 RUN cargo build --release --locked --features python
 
@@ -18,8 +22,10 @@ WORKDIR /app
 COPY requirements.production.txt ./requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 COPY --from=rust-engine /build/target/release/libbike_routing_core.so /usr/local/lib/python3.11/site-packages/bike_routing_core.so
-COPY backend/ ./backend/
+# Copy the large (~123 MiB) pinned OSM/GIS/PMTiles data layer before Python app code
+# so routine backend/*.py edits reuse the data layer on GHCR push and VM 110 pull.
 COPY --from=data-bundle /data/ ./backend/
+COPY backend/ ./backend/
 RUN mkdir -p /app/.cache/graphs && chown -R 10001:10001 /app/.cache
 USER 10001:10001
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 GRAPH_CACHE_DIR=/app/.cache/graphs
