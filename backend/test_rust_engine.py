@@ -393,6 +393,21 @@ class GolfPathAndPresetRegressionTests(unittest.TestCase):
         )
         self.assertEqual(infra, "residential")
 
+        for allowed_tags, expected_infra in [
+            ({"highway": "residential", "golf_cart": "designated"}, "residential"),
+            ({"highway": "cycleway", "note": "No golf carts"}, "separated_path"),
+            (
+                {"highway": "path", "surface": "paved", "note": "No golf carts allowed"},
+                "separated_path",
+            ),
+            (
+                {"highway": "path", "surface": "paved", "note": "Watch for golf cart crossing"},
+                "separated_path",
+            ),
+        ]:
+            got_infra, _ = router.get_way_class_and_multiplier(allowed_tags, weights)
+            self.assertEqual(got_infra, expected_infra, f"Expected {expected_infra} for {allowed_tags}")
+
     def test_broomfield_commons_tour_preset_is_loop_in_commons_park(self):
         preset = next(
             p for p in router.ROUTE_PRESETS if p["name"] == "Broomfield Commons Tour"

@@ -179,16 +179,25 @@ pub fn is_golf_path_way(tags: &HashMap<String, String>) -> bool {
     if matches!(golf.as_str(), "cartpath" | "path") {
         return true;
     }
-    let golf_cart = tag(tags, "golf_cart").trim().to_ascii_lowercase();
     let highway = tag(tags, "highway").trim().to_ascii_lowercase();
-    if matches!(golf_cart.as_str(), "designated" | "only")
-        || (golf_cart == "yes" && matches!(highway.as_str(), "path" | "footway" | "track" | "service"))
-    {
+    if !matches!(highway.as_str(), "path" | "footway" | "track" | "service") {
+        return false;
+    }
+    let golf_cart = tag(tags, "golf_cart").trim().to_ascii_lowercase();
+    if matches!(golf_cart.as_str(), "designated" | "only" | "yes") {
         return true;
     }
     for key in ["note", "description"] {
         let text = tag(tags, key).trim().to_ascii_lowercase();
-        if text.contains("golf cart") || text.contains("cartpath") || text.contains("cart path") {
+        if text.contains("no golf")
+            || text.contains("prohibited")
+            || text.contains("not allowed")
+            || text.contains("crossing")
+        {
+            continue;
+        }
+        if text.contains("golf cart path") || text.contains("cartpath") || text.contains("cart path")
+        {
             return true;
         }
     }
@@ -483,5 +492,24 @@ mod tests {
             &busy_flags,
         );
         assert_eq!(street_infra, InfraType::Residential);
+
+        let residential_golf_cart = tags_from(&[
+            ("highway", "residential"),
+            ("golf_cart", "designated"),
+        ]);
+        assert!(!is_golf_path_way(&residential_golf_cart));
+
+        let cycleway_prohibition = tags_from(&[
+            ("highway", "cycleway"),
+            ("note", "No golf carts"),
+        ]);
+        assert!(!is_golf_path_way(&cycleway_prohibition));
+
+        let trail_prohibition = tags_from(&[
+            ("highway", "path"),
+            ("surface", "paved"),
+            ("note", "No golf carts allowed on cart path crossing"),
+        ]);
+        assert!(!is_golf_path_way(&trail_prohibition));
     }
 }

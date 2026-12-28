@@ -55,6 +55,7 @@ class MapViewModel {
     var endLocation: CLLocationCoordinate2D?
     var currentLocation: CLLocationCoordinate2D?
     var waypoints: [CLLocationCoordinate2D] = []
+    private var routeRequestSeq: Int = 0
     var routeResponse: RouteResponse?
     var isLoadingRoute: Bool = false
     var routingError: String?
@@ -669,6 +670,7 @@ class MapViewModel {
     }
 
     func clearStartLocation() {
+        routeRequestSeq += 1
         startGeocodeTask?.cancel()
         startLocation = nil
         selectedStartName = nil
@@ -680,9 +682,11 @@ class MapViewModel {
         clearSharedRouteViewState()
         routeResponse = nil
         routingError = nil
+        isLoadingRoute = false
     }
 
     func clearEndLocation() {
+        routeRequestSeq += 1
         endGeocodeTask?.cancel()
         endLocation = nil
         selectedDestinationName = nil
@@ -695,6 +699,7 @@ class MapViewModel {
         clearSharedRouteViewState()
         routeResponse = nil
         routingError = nil
+        isLoadingRoute = false
     }
 
     func setStartLocation(
@@ -1803,6 +1808,8 @@ class MapViewModel {
 
     func fetchRoute() async {
         guard let start = startLocation, let end = endLocation else { return }
+        routeRequestSeq += 1
+        let requestSeq = routeRequestSeq
         
         await MainActor.run {
             self.isLoadingRoute = true
@@ -1833,6 +1840,7 @@ class MapViewModel {
                     metadata: ["preset_name": selectedPresetName ?? ""]
                 ))
                 let response = try await apiService.fetchOfficialLoopRoute(routeType: routeType)
+                guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
                 await apiService.sendRouteAnalyticsEvent(RouteAnalyticsEventRequest(
                     eventType: "route_rendered",
                     routeType: routeType,
@@ -1854,11 +1862,13 @@ class MapViewModel {
                     metadata: ["render_source": "official_geojson"]
                 ))
                 await MainActor.run {
+                    guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
                     self.routeResponse = response
                     self.isLoadingRoute = false
                 }
             } catch {
                 await MainActor.run {
+                    guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
                     self.routingError = error.localizedDescription
                     self.isLoadingRoute = false
                 }
@@ -1884,6 +1894,7 @@ class MapViewModel {
         
         do {
             let response = try await apiService.fetchRoute(request: request)
+            guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
             await apiService.sendRouteAnalyticsEvent(RouteAnalyticsEventRequest(
                 eventType: "route_rendered",
                 routeType: "dynamic",
@@ -1905,11 +1916,13 @@ class MapViewModel {
                 metadata: ["selected_preset_name": selectedPresetName ?? ""]
             ))
             await MainActor.run {
+                guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
                 self.routeResponse = response
                 self.isLoadingRoute = false
             }
         } catch {
             await MainActor.run {
+                guard requestSeq == self.routeRequestSeq, self.startLocation != nil, self.endLocation != nil else { return }
                 self.routingError = error.localizedDescription
                 self.isLoadingRoute = false
             }

@@ -1295,16 +1295,18 @@ def _is_golf_path_way(tags):
     golf = str(tags.get("golf", "")).strip().lower()
     if golf in {"cartpath", "path"}:
         return True
-    golf_cart = str(tags.get("golf_cart", "")).strip().lower()
     highway = str(tags.get("highway", "")).strip().lower()
-    if golf_cart in {"designated", "only"} or (
-        golf_cart == "yes" and highway in {"path", "footway", "track", "service"}
-    ):
+    if highway not in {"path", "footway", "track", "service"}:
+        return False
+    golf_cart = str(tags.get("golf_cart", "")).strip().lower()
+    if golf_cart in {"designated", "only", "yes"}:
         return True
     note = str(tags.get("note", "")).strip().lower()
     description = str(tags.get("description", "")).strip().lower()
     for text in (note, description):
-        if "golf cart" in text or "cartpath" in text or "cart path" in text:
+        if any(neg in text for neg in ("no golf", "prohibited", "not allowed", "crossing")):
+            continue
+        if "golf cart path" in text or "cartpath" in text or "cart path" in text:
             return True
     return False
 

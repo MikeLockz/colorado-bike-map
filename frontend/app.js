@@ -1665,6 +1665,8 @@ function initEventListeners() {
     const clearStartBtn = document.getElementById("btn-clear-start");
     if (clearStartBtn) {
         clearStartBtn.addEventListener("click", () => {
+            clearTimeout(debounceTimeout);
+            ++calculateRouteRequestSeq;
             if (startMarker) { removeMapMarker(startMarker); startMarker = null; }
             if (startInput) startInput.value = "";
             updateClearButton("start", false);
@@ -1686,6 +1688,8 @@ function initEventListeners() {
     const clearEndBtn = document.getElementById("btn-clear-end");
     if (clearEndBtn) {
         clearEndBtn.addEventListener("click", () => {
+            clearTimeout(debounceTimeout);
+            ++calculateRouteRequestSeq;
             if (endMarker) { removeMapMarker(endMarker); endMarker = null; }
             if (endInput) endInput.value = "";
             updateClearButton("end", false);
@@ -3355,7 +3359,7 @@ async function calculateRoute() {
         });
 
         const data = await response.json();
-        if (requestSeq !== calculateRouteRequestSeq) return;
+        if (requestSeq !== calculateRouteRequestSeq || !startMarker || !endMarker) return;
 
         if (data.error) {
             const message = typeof data.error === "string" ? data.error : data.error.message;
