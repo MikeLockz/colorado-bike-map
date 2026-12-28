@@ -31,76 +31,63 @@ migrate((app) => {
     return { changed, value: out };
   };
 
-  // 1. Add waypoints json field to navigation_routes
-  try {
-    const navRoutes = app.findCollectionByNameOrId("navigation_routes");
-    if (!navRoutes.fields.getByName("waypoints")) {
-      navRoutes.fields.add(new Field({
-        name: "waypoints",
-        type: "json",
-      }));
-      app.save(navRoutes);
-    }
-  } catch (e) {}
+  // 1. Add waypoints json field to navigation_routes (fail loudly on error)
+  const navRoutes = app.findCollectionByNameOrId("navigation_routes");
+  if (!navRoutes.fields.getByName("waypoints")) {
+    navRoutes.fields.add(new Field({
+      name: "waypoints",
+      type: "json",
+    }));
+    app.save(navRoutes);
+  }
 
   // 2. Migrate saved_routes & shared_routes waypoints to canonical {lat, lon, name, kind}
   const routeCollections = ["saved_routes", "shared_routes"];
   for (let c = 0; c < routeCollections.length; c++) {
-    try {
-      const records = app.findAllRecords(routeCollections[c]);
-      for (let i = 0; i < records.length; i++) {
-        const record = records[i];
-        const rawStr = record.getString("waypoints");
-        if (!rawStr) continue;
-        let parsed;
-        try {
-          parsed = JSON.parse(rawStr);
-        } catch (parseErr) {
-          continue;
-        }
-        const { changed, value } = toCanonicalWaypoints(parsed, "stop");
-        if (changed) {
-          record.set("waypoints", value);
-          app.save(record);
-        }
+    const records = app.findAllRecords(routeCollections[c]);
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      const rawStr = record.getString("waypoints");
+      if (!rawStr) continue;
+      const parsed = JSON.parse(rawStr);
+      const { changed, value } = toCanonicalWaypoints(parsed, "stop");
+      if (changed) {
+        record.set("waypoints", value);
+        app.save(record);
       }
-    } catch (e) {}
+    }
   }
 
   // 3. Migrate global_configs presets waypoints to canonical objects
-  try {
-    const presetRecord = app.findFirstRecordByData("global_configs", "key", "presets");
-    if (presetRecord) {
-      const rawStr = presetRecord.getString("value");
-      if (rawStr) {
-        const presets = JSON.parse(rawStr);
-        if (Array.isArray(presets)) {
-          let anyChanged = false;
-          for (let i = 0; i < presets.length; i++) {
-            const preset = presets[i];
-            if (preset && Array.isArray(preset.waypoints)) {
-              const { changed, value } = toCanonicalWaypoints(preset.waypoints, "via");
-              if (changed) {
-                preset.waypoints = value;
-                anyChanged = true;
-              }
+  const presetRecords = app.findRecordsByFilter("global_configs", "key = 'presets'", "", 1, 0);
+  if (presetRecords.length > 0) {
+    const presetRecord = presetRecords[0];
+    const rawStr = presetRecord.getString("value");
+    if (rawStr) {
+      const presets = JSON.parse(rawStr);
+      if (Array.isArray(presets)) {
+        let anyChanged = false;
+        for (let i = 0; i < presets.length; i++) {
+          const preset = presets[i];
+          if (preset && Array.isArray(preset.waypoints)) {
+            const { changed, value } = toCanonicalWaypoints(preset.waypoints, "via");
+            if (changed) {
+              preset.waypoints = value;
+              anyChanged = true;
             }
           }
-          if (anyChanged) {
-            presetRecord.set("value", presets);
-            app.save(presetRecord);
-          }
+        }
+        if (anyChanged) {
+          presetRecord.set("value", presets);
+          app.save(presetRecord);
         }
       }
     }
-  } catch (e) {}
+  }
 }, (app) => {
-  try {
-    const navRoutes = app.findCollectionByNameOrId("navigation_routes");
-    const field = navRoutes.fields.getByName("waypoints");
-    if (field) {
-      navRoutes.fields.removeByName("waypoints");
-      app.save(navRoutes);
-    }
-  } catch (e) {}
+  const navRoutes = app.findCollectionByNameOrId("navigation_routes");
+  if (navRoutes.fields.getByName("waypoints")) {
+    navRoutes.fields.removeByName("waypoints");
+    app.save(navRoutes);
+  }
 });
