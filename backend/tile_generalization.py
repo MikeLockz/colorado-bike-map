@@ -26,6 +26,7 @@ each other because `_OrientedSpatialGrid` projects onto exact oriented micro-seg
 with zero longitudinal slack at `perp == 0`.
 """
 
+import heapq
 import math
 from collections import Counter, defaultdict
 
@@ -1448,7 +1449,7 @@ def apply_multiscale_corridor_generalization(
                 coords = it["coords"]
                 st = _endpoint_unit_tangent(coords, at_end=False)
                 et = _endpoint_unit_tangent(coords, at_end=True)
-                style = (it["cat"], it["sub"])
+                style = (it["cat"], it["sub"], it["tier"])
                 p_ep_grid[(int(math.floor(float(coords[0][0]) * p_ep_inv)), int(math.floor(float(coords[0][1]) * p_ep_inv)))].append(
                     (float(coords[0][0]), float(coords[0][1]), -st[0], -st[1], style, i)
                 )
@@ -1781,13 +1782,37 @@ def apply_multiscale_corridor_generalization(
                 return c
 
             slug_grid = _OrientedSpatialGrid(cell_deg=0.0006)
-            slug_pts = []
-            for vi in vis_slug:
+            slug_pt_inv = 1.0 / 0.0003
+            slug_pt_grid = defaultdict(list)  # (cx, cy) -> [(lon, lat, vi, is_ep)]
+
+            def _index_slug_vis(vi):
                 vc = emitted[vi][2]["geometry"]["coordinates"]
                 slug_grid.add_line(vc, step_m=12.0)
-                slug_pts.append((vc[0], vc[-1], vi))
+                sub_v, _, _, _ = _subdivide_line(vc, sample_step_m=12.0)
+                for k_v, pt in enumerate(sub_v):
+                    is_ep = k_v == 0 or k_v == len(sub_v) - 1
+                    lon_v, lat_v = float(pt[0]), float(pt[1])
+                    slug_pt_grid[(int(math.floor(lon_v * slug_pt_inv)), int(math.floor(lat_v * slug_pt_inv)))].append(
+                        (lon_v, lat_v, vi, is_ep)
+                    )
 
-            # BFS shortest-path bridge search through deferred segments of this featured slug
+            for vi in vis_slug:
+                _index_slug_vis(vi)
+
+            def _slug_touched_comps(pt):
+                lon_p, lat_p = float(pt[0]), float(pt[1])
+                sx_p = 111320.0 * math.cos(math.radians(lat_p))
+                cx_p, cy_p = int(math.floor(lon_p * slug_pt_inv)), int(math.floor(lat_p * slug_pt_inv))
+                out_cs = set()
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for px, py, vi, is_ep in slug_pt_grid.get((cx_p + dcx, cy_p + dcy), ()):
+                            lim2 = 225.0 if is_ep else 100.0  # 15 m endpoint snap, 10 m T-junction interior snap
+                            if ((px - lon_p) * sx_p) ** 2 + ((py - lat_p) * 110540.0) ** 2 <= lim2:
+                                out_cs.add(_sfind(s_i2c[vi]))
+                return out_cs
+
+            # Dijkstra shortest-path bridge search through deferred segments of this featured slug
             # (up to 4 hops, <= 240 m total) so multi-segment deferred gaps on US 36 Bikeway,
             # Broomfield Trail, Boulder Creek, SE Community Loop, etc. reconnect cleanly.
             def_ep_inv = 1.0 / 0.0003
@@ -1814,19 +1839,12 @@ def apply_multiscale_corridor_generalization(
             def_touch_comps = {}
             for e_idx in def_list:
                 ec = emitted[e_idx][2]["geometry"]["coordinates"]
-                touched = set()
-                for p_s, p_e, vi in slug_pts:
-                    if (
-                        _point_dist_m(ec[0], p_s) <= 15.0
-                        or _point_dist_m(ec[0], p_e) <= 15.0
-                        or _point_dist_m(ec[-1], p_s) <= 15.0
-                        or _point_dist_m(ec[-1], p_e) <= 15.0
-                    ):
-                        touched.add(_sfind(s_i2c[vi]))
+                touched = _slug_touched_comps(ec[0]) | _slug_touched_comps(ec[-1])
                 if touched:
                     def_touch_comps[e_idx] = touched
 
             # Iteratively find shortest 1..4-hop deferred bridges joining two distinct slug components
+            rejected_paths = set()
             for _iter in range(len(def_list)):
                 best_path = None  # (total_len, [e_idx, ...], c1, c2)
                 for start_e, start_cs in def_touch_comps.items():
@@ -1835,60 +1853,62 @@ def apply_multiscale_corridor_generalization(
                     s_roots = {_sfind(c) for c in start_cs}
                     # 1-hop direct bridge
                     if len(s_roots) >= 2:
-                        ln = emitted_lens[start_e]
-                        if ln <= 240.0 and (best_path is None or ln < best_path[0]):
-                            r_list = sorted(s_roots)
-                            best_path = (ln, [start_e], r_list[0], r_list[1])
+                        if (start_e,) not in rejected_paths:
+                            ln = emitted_lens[start_e]
+                            if ln <= 240.0 and (best_path is None or ln < best_path[0]):
+                                r_list = sorted(s_roots)
+                                best_path = (ln, [start_e], r_list[0], r_list[1])
                         continue
                     if not s_roots:
                         continue
                     src_c = next(iter(s_roots))
-                    # Multi-hop BFS up to 4 hops, <= 240 m
-                    q = [(emitted_lens[start_e], [start_e])]
-                    seen_e = {start_e}
-                    while q:
-                        cur_len, path = q.pop(0)
+                    # Dijkstra shortest-path search up to 4 hops, <= 240 m
+                    pq = [(emitted_lens[start_e], 1, [start_e])]
+                    best_dist = {start_e: emitted_lens[start_e]}
+                    while pq:
+                        cur_len, hops, path = heapq.heappop(pq)
                         if best_path is not None and cur_len >= best_path[0]:
-                            continue
-                        if len(path) >= 4:
-                            continue
+                            break
                         last_e = path[-1]
+                        if cur_len > best_dist.get(last_e, float("inf")) + 1e-6:
+                            continue
+                        if hops >= 4:
+                            continue
                         for nb in def_adj.get(last_e, ()):
-                            if nb in seen_e or nb in feat_promoted:
+                            if nb in feat_promoted or nb in path:
                                 continue
                             new_len = cur_len + emitted_lens[nb]
                             if new_len > 240.0:
                                 continue
-                            seen_e.add(nb)
                             new_path = path + [nb]
                             nb_roots = {_sfind(c) for c in def_touch_comps.get(nb, ())}
                             other_roots = nb_roots - {src_c}
                             if other_roots:
-                                if best_path is None or new_len < best_path[0]:
-                                    best_path = (new_len, new_path, src_c, next(iter(other_roots)))
-                            else:
-                                q.append((new_len, new_path))
+                                if tuple(sorted(new_path)) not in rejected_paths:
+                                    if best_path is None or new_len < best_path[0]:
+                                        best_path = (new_len, new_path, src_c, next(iter(other_roots)))
+                            elif new_len < best_dist.get(nb, float("inf")):
+                                best_dist[nb] = new_len
+                                heapq.heappush(pq, (new_len, hops + 1, new_path))
 
                 if best_path is None:
                     break
                 _, path_idxs, c1, c2 = best_path
-                # Parallel guard at z<=13
+                # Parallel guard at z<=13 (record rejected path locally without blocking other repairs)
                 if target_z <= 13:
                     tot_ov = sum(
                         _parallel_overlap_m(emitted[pi][2]["geometry"]["coordinates"], slug_grid, min_perp_m=5.0, max_perp_m=40.0)
                         for pi in path_idxs
                     )
                     if tot_ov >= 38.0:
-                        # Mark first segment skipped to avoid infinite loop
-                        for pi in path_idxs:
-                            feat_promoted.add(pi)
+                        rejected_paths.add(tuple(sorted(path_idxs)))
                         continue
                 for e_idx in path_idxs:
                     _promote_run(e_idx, f"featured_bridge_restored_z{target_z}")
                     feat_promoted.add(e_idx)
-                    ec = emitted[e_idx][2]["geometry"]["coordinates"]
-                    slug_grid.add_line(ec, step_m=12.0)
                     s_i2c[e_idx] = _sfind(c1)
+                    _index_slug_vis(e_idx)
+                    ec = emitted[e_idx][2]["geometry"]["coordinates"]
                     g_cs = {_cfind(idx_to_cid[o]) for o, _, _ in _touching_vis(ec[0], snap_m=14.0) if o in idx_to_cid}
                     g_ce = {_cfind(idx_to_cid[o]) for o, _, _ in _touching_vis(ec[-1], snap_m=14.0) if o in idx_to_cid}
                     all_gc = list(g_cs | g_ce)
@@ -1900,15 +1920,30 @@ def apply_multiscale_corridor_generalization(
                 if r1 != r2:
                     s_parent[r2] = r1
 
-        # Prioritize featured routes first, then shorter bridge segments
-        deferred_cands = [i for i in deferred_cands if i not in feat_promoted]
-        deferred_cands.sort(
-            key=lambda i: (
-                0 if (emitted[i][2].get("properties") or {}).get("featured_route") else 1,
-                emitted_lens[i],
-                i,
+        # Prioritize featured routes first, then style-matching bridges (avoiding unnecessary
+        # barber-pole category flickers when multiple bridge candidates exist), then shorter spans.
+        def _bridge_sort_key(i):
+            f_i = emitted[i][2]
+            p_i = f_i.get("properties") or {}
+            c_i = f_i["geometry"]["coordinates"]
+            style_i = (str(p_i.get("route_category") or ""), str(p_i.get("path_subtype") or ""))
+            hs = _touching_vis(c_i[0], snap_m=7.5)
+            he = _touching_vis(c_i[-1], snap_m=7.5)
+            match_s = any(
+                (str((emitted[o][2].get("properties") or {}).get("route_category") or ""),
+                 str((emitted[o][2].get("properties") or {}).get("path_subtype") or "")) == style_i
+                for o, _, _ in hs
             )
-        )
+            match_e = any(
+                (str((emitted[o][2].get("properties") or {}).get("route_category") or ""),
+                 str((emitted[o][2].get("properties") or {}).get("path_subtype") or "")) == style_i
+                for o, _, _ in he
+            )
+            style_pen = 0 if (match_s and match_e) else (1 if (match_s or match_e) else 2)
+            return (0 if p_i.get("featured_route") else 1, style_pen, emitted_lens[i], i)
+
+        deferred_cands = [i for i in deferred_cands if i not in feat_promoted]
+        deferred_cands.sort(key=_bridge_sort_key)
 
         # Rule A: 1-hop component bridges (and T-junction undershoot reconnects)
         promoted_set = set(feat_promoted)
@@ -1950,6 +1985,24 @@ def apply_multiscale_corridor_generalization(
             if not bridges_comp and not bridges_tj:
                 remaining_cands.append(e_idx)
                 continue
+
+            # Avoid injecting a new A -> B -> A barber-pole style flicker on non-featured bridges
+            # when both sides share the same style A and the bridge has a mismatched style B.
+            if bridges_comp and not is_feat:
+                style_e = (str(props.get("route_category") or ""), str(props.get("path_subtype") or ""))
+                styles_s = {
+                    (str((emitted[o][2].get("properties") or {}).get("route_category") or ""),
+                     str((emitted[o][2].get("properties") or {}).get("path_subtype") or ""))
+                    for o, _, _ in hits_s
+                }
+                styles_e = {
+                    (str((emitted[o][2].get("properties") or {}).get("route_category") or ""),
+                     str((emitted[o][2].get("properties") or {}).get("path_subtype") or ""))
+                    for o, _, _ in hits_e
+                }
+                if style_e not in styles_s and style_e not in styles_e and not styles_s.isdisjoint(styles_e):
+                    remaining_cands.append(e_idx)
+                    continue
 
             # Guard against creating a new >= 40 m overview parallel double at z<=13 (for ALL routes)
             if target_z <= 13:
@@ -2027,9 +2080,11 @@ def apply_multiscale_corridor_generalization(
                             break
 
     # Pass 2a-gen: Defer generalization-stranded floating short islands (< 390 m at z12-z13)
-    # ONLY when the component has no featured route AND its full z15 connected component is
-    # >= 420 m (guaranteeing standalone short test lines and true raw GIS islands are untouched).
-    # Defer to z15 (where full street-level geometry reconnects them) rather than z14.
+    # ONLY when the component has no featured route AND was genuinely fragmented by generalization
+    # (either its pre-generalization orig_base_z <= island_z component was >= 420 m, OR one of its
+    # endpoints directly touches a generalization-deferred neighbor with orig_base_z <= island_z
+    # inside a >= 420 m z15 component). Naturally short overview routes touching only z15-only local
+    # streets, standalone test lines, and raw GIS islands are strictly preserved.
     all_non_conn = [
         i for i in range(n_emitted)
         if str((emitted[i][2].get("properties") or {}).get("route_category") or "") != "connectors"
@@ -2042,6 +2097,39 @@ def apply_multiscale_corridor_generalization(
     for island_z in (12, 13):
         if island_z >= ceil_z or island_z < floor_z:
             continue
+        orig_z_eligible = [i for i in all_non_conn if emitted_orig_base_z[i] <= island_z]
+        orig_c_map, orig_c_members, _ = _build_comp_map(orig_z_eligible, ep_snap_m=6.0, tj_snap_m=5.0)
+        orig_c_len = {
+            cid: sum(emitted_lens[m] for m in members)
+            for cid, members in orig_c_members.items()
+        }
+        # Index endpoints of runs deferred away from island_z by generalization
+        def_ep_inv = 1.0 / 0.0003
+        def_ep_grid = defaultdict(list)
+        for i in orig_z_eligible:
+            cur_mz = int((emitted[i][2].get("tippecanoe") or {}).get("minzoom") or 15)
+            if cur_mz > island_z:
+                c_i = emitted[i][2]["geometry"]["coordinates"]
+                for pt in (c_i[0], c_i[-1]):
+                    def_ep_grid[(int(math.floor(float(pt[0]) * def_ep_inv)), int(math.floor(float(pt[1]) * def_ep_inv)))].append(
+                        (float(pt[0]), float(pt[1]))
+                    )
+
+        def _touches_deferred_at_z(coords, snap_m=12.0):
+            if not def_ep_grid:
+                return False
+            r2 = snap_m * snap_m
+            for pt in (coords[0], coords[-1]):
+                lon, lat = float(pt[0]), float(pt[1])
+                sx = 111320.0 * math.cos(math.radians(lat))
+                cx, cy = int(math.floor(lon * def_ep_inv)), int(math.floor(lat * def_ep_inv))
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for px, py in def_ep_grid.get((cx + dcx, cy + dcy), ()):
+                            if ((px - lon) * sx) ** 2 + ((py - lat) * 110540.0) ** 2 <= r2:
+                                return True
+            return False
+
         vis_z = [
             i for i in all_non_conn
             if int((emitted[i][2].get("tippecanoe") or {}).get("minzoom") or 15) <= island_z
@@ -2086,9 +2174,17 @@ def apply_multiscale_corridor_generalization(
             # Preserve unique branches (>= 120 m) anchored within 32 m of a surviving >= 400 m corridor
             if tot_len >= 120.0 and any(_near_large_spine(emitted[m][2]["geometry"]["coordinates"], snap_m=32.0) for m in members):
                 continue
-            # Only defer shards that were fragmented from a larger >= 420 m z15 component
+            parent_orig_max = max(orig_c_len.get(orig_c_map.get(m, -1), 0.0) for m in members)
             parent_z15_max = max(z15_c_len.get(z15_c_map.get(m, -1), 0.0) for m in members)
-            if parent_z15_max >= 420.0 and parent_z15_max > tot_len * 1.25:
+            gen_fragmented = (
+                (parent_orig_max >= 420.0 and parent_orig_max > tot_len * 1.25)
+                or (
+                    parent_z15_max >= 420.0
+                    and parent_z15_max > tot_len * 1.25
+                    and any(_touches_deferred_at_z(emitted[m][2]["geometry"]["coordinates"]) for m in members)
+                )
+            )
+            if gen_fragmented:
                 for m in members:
                     emitted[m][2]["tippecanoe"]["minzoom"] = max(
                         int(emitted[m][2]["tippecanoe"]["minzoom"]), defer_target
@@ -2145,7 +2241,7 @@ def apply_multiscale_corridor_generalization(
                     mx, my, 5.0, cos_l, tx, ty, min_alignment=0.85, max_along_m=2.0, require_tag=req_tag
                 ):
                     ov += slen
-            if ov >= 42.0 and ov >= 0.55 * ln:
+            if ov >= 42.0 and ov >= 0.40 * ln:
                 f_out["tippecanoe"]["minzoom"] = max(int(f_out["tippecanoe"]["minzoom"]), par_defer_z)
                 stats["parallel_guard_deferred_z14"] += 1
             else:
@@ -2153,15 +2249,15 @@ def apply_multiscale_corridor_generalization(
 
     # Pass 2b-whisker: Defer short (< 35 m) non-featured dead-end whiskers whose free end was
     # truncated by a z > target_z deferral (leaving an ugly dangling stub sticking off a corridor).
+    # Reads live minzoom from `emitted` so adjacent whiskers cascade cleanly in a single pass.
     all_def_pt_inv = 1.0 / 0.00025
-    all_ep_by_z = defaultdict(list)
+    all_ep_grid = defaultdict(list)
     for i in all_non_conn:
-        mz_i = int((emitted[i][2].get("tippecanoe") or {}).get("minzoom") or 15)
         coords_i = emitted[i][2]["geometry"]["coordinates"]
         for pt in (coords_i[0], coords_i[-1]):
             lon, lat = float(pt[0]), float(pt[1])
-            all_ep_by_z[(int(math.floor(lon * all_def_pt_inv)), int(math.floor(lat * all_def_pt_inv)))].append(
-                (lon, lat, i, mz_i)
+            all_ep_grid[(int(math.floor(lon * all_def_pt_inv)), int(math.floor(lat * all_def_pt_inv)))].append(
+                (lon, lat, i)
             )
     whisker_target = clamp_z(15)
     for wz in (12, 13, 14):
@@ -2185,9 +2281,10 @@ def apply_multiscale_corridor_generalization(
                 cx, cy = int(math.floor(lon * all_def_pt_inv)), int(math.floor(lat * all_def_pt_inv))
                 for dcx in (-1, 0, 1):
                     for dcy in (-1, 0, 1):
-                        for px, py, o_idx, o_mz in all_ep_by_z.get((cx + dcx, cy + dcy), ()):
+                        for px, py, o_idx in all_ep_grid.get((cx + dcx, cy + dcy), ()):
                             if o_idx == i:
                                 continue
+                            o_mz = int((emitted[o_idx][2].get("tippecanoe") or {}).get("minzoom") or 15)
                             d2 = ((px - lon) * sx) ** 2 + ((py - lat) * 110540.0) ** 2
                             if o_mz <= wz and d2 <= 144.0:  # <= 12 m
                                 end_vis[ei] = True

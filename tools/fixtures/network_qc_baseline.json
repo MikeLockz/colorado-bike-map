@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-28 17:35:02 UTC",
-  "elapsed_seconds": 33.92,
-  "findings_count": 10187,
+  "generated_at": "2026-12-28 17:48:36 UTC",
+  "elapsed_seconds": 34.5,
+  "findings_count": 10337,
   "scorecard": {
     "feature_count": 23127,
     "zooms": [
@@ -11,30 +11,30 @@
       15
     ],
     "totals": {
-      "all": 10187,
-      "generalization_bug": 4325,
-      "raw_gis_gap": 5862,
+      "all": 10337,
+      "generalization_bug": 4421,
+      "raw_gis_gap": 5916,
       "tile_compile_drop": 0,
       "routing_graph_bug": 0
     },
     "by_zoom": {
       "12": {
-        "generalization_bug": 1195,
-        "raw_gis_gap": 504,
+        "generalization_bug": 1292,
+        "raw_gis_gap": 517,
         "tile_compile_drop": 0,
-        "total": 1699
+        "total": 1809
       },
       "13": {
-        "generalization_bug": 1593,
-        "raw_gis_gap": 995,
+        "generalization_bug": 1613,
+        "raw_gis_gap": 1018,
         "tile_compile_drop": 0,
-        "total": 2588
+        "total": 2631
       },
       "14": {
-        "generalization_bug": 1537,
-        "raw_gis_gap": 719,
+        "generalization_bug": 1516,
+        "raw_gis_gap": 737,
         "tile_compile_drop": 0,
-        "total": 2256
+        "total": 2253
       },
       "15": {
         "generalization_bug": 0,
@@ -45,30 +45,30 @@
     },
     "by_detector": {
       "zoom_component_splits": {
-        "total": 1528,
-        "generalization_bug": 1528,
+        "total": 1569,
+        "generalization_bug": 1569,
         "raw_gis_gap": 0,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "floating_islands_and_slivers": {
-        "total": 1225,
-        "generalization_bug": 510,
-        "raw_gis_gap": 715,
+        "total": 1297,
+        "generalization_bug": 581,
+        "raw_gis_gap": 716,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "collinear_corridor_gaps": {
-        "total": 1150,
-        "generalization_bug": 505,
-        "raw_gis_gap": 645,
+        "total": 1171,
+        "generalization_bug": 513,
+        "raw_gis_gap": 658,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "cross_street_side_flips": {
-        "total": 943,
-        "generalization_bug": 709,
-        "raw_gis_gap": 234,
+        "total": 947,
+        "generalization_bug": 703,
+        "raw_gis_gap": 244,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
@@ -80,16 +80,16 @@
         "routing_graph_bug": 0
       },
       "category_color_flicker": {
-        "total": 194,
+        "total": 193,
         "generalization_bug": 67,
-        "raw_gis_gap": 127,
+        "raw_gis_gap": 126,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "dangling_spurs_and_undershoots": {
-        "total": 2944,
-        "generalization_bug": 864,
-        "raw_gis_gap": 2080,
+        "total": 2960,
+        "generalization_bug": 849,
+        "raw_gis_gap": 2111,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
@@ -101,8 +101,8 @@
         "routing_graph_bug": 0
       },
       "featured_continuity_and_labels": {
-        "total": 124,
-        "generalization_bug": 60,
+        "total": 121,
+        "generalization_bug": 57,
         "raw_gis_gap": 64,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
@@ -117,27 +117,27 @@
     },
     "by_detector_zoom": {
       "zoom_component_splits": {
-        "12": 429,
-        "13": 507,
-        "14": 592,
+        "12": 465,
+        "13": 516,
+        "14": 588,
         "15": 0
       },
       "floating_islands_and_slivers": {
-        "12": 399,
-        "13": 691,
+        "12": 461,
+        "13": 701,
         "14": 0,
         "15": 134
       },
       "collinear_corridor_gaps": {
-        "12": 186,
-        "13": 275,
-        "14": 410,
+        "12": 194,
+        "13": 282,
+        "14": 416,
         "15": 279
       },
       "cross_street_side_flips": {
-        "12": 212,
-        "13": 287,
-        "14": 324,
+        "12": 218,
+        "13": 290,
+        "14": 319,
         "15": 120
       },
       "parallel_overview_lines": {
@@ -147,15 +147,15 @@
         "15": 0
       },
       "category_color_flicker": {
-        "12": 38,
+        "12": 37,
         "13": 42,
         "14": 46,
         "15": 68
       },
       "dangling_spurs_and_undershoots": {
         "12": 392,
-        "13": 689,
-        "14": 879,
+        "13": 704,
+        "14": 880,
         "15": 984
       },
       "jurisdiction_seam_anomalies": {
@@ -165,9 +165,9 @@
         "15": 1997
       },
       "featured_continuity_and_labels": {
-        "12": 28,
-        "13": 30,
-        "14": 5,
+        "12": 27,
+        "13": 29,
+        "14": 4,
         "15": 61
       },
       "pmtiles_sanity": {
@@ -179,48 +179,48 @@
     },
     "floating_islands_breakdown": {
       "12": {
-        "paths:paved": 252,
-        "lanes": 79,
-        "paths:sidepath": 38,
-        "paths:soft": 18,
+        "paths:paved": 307,
+        "lanes": 82,
+        "paths:sidepath": 40,
+        "paths:soft": 20,
         "designated": 8,
         "protected": 1
       },
       "13": {
-        "paths:paved": 476,
-        "paths:soft": 99,
-        "lanes": 71,
-        "paths:sidepath": 29,
+        "paths:paved": 484,
+        "paths:soft": 101,
+        "lanes": 72,
+        "paths:sidepath": 28,
         "designated": 12,
         "protected": 1
       }
     },
     "by_region": {
-      "corridor": 5471,
-      "broomfield": 2526,
-      "boulder": 2190
+      "corridor": 5562,
+      "broomfield": 2555,
+      "boulder": 2220
     },
     "by_subregion": {
-      "westminster": 1040,
-      "broomfield": 2526,
-      "superior": 757,
-      "louisville_lafayette": 1080,
-      "front_range": 1745,
-      "boulder": 2190,
-      "erie": 849
+      "westminster": 1056,
+      "broomfield": 2555,
+      "superior": 775,
+      "louisville_lafayette": 1112,
+      "front_range": 1771,
+      "boulder": 2220,
+      "erie": 848
     },
     "pmtiles_summary": {
       "path": "/Users/mbp/Development/colorado-bike-map/backend/bike-routes.pmtiles",
       "available": true,
       "checked_tiles": 164,
       "non_empty_tiles": 164,
-      "max_tile_gzip_bytes": 36836,
+      "max_tile_gzip_bytes": 36821,
       "max_tile_zxy": "12/850/1550",
       "approaching_limit": 0,
       "missing_backbone_drops": 0,
       "min_zoom": 8,
       "max_zoom": 15,
-      "file_size_bytes": 2437396,
+      "file_size_bytes": 2443934,
       "vector_layers": [
         "bike_routes"
       ]
@@ -235,50 +235,50 @@
       {
         "metric": "totals.generalization_bug",
         "baseline": 7713,
-        "current": 4325,
-        "delta": -3388
+        "current": 4421,
+        "delta": -3292
       },
       {
         "metric": "totals.raw_gis_gap",
         "baseline": 6000,
-        "current": 5862,
-        "delta": -138
+        "current": 5916,
+        "delta": -84
       },
       {
         "metric": "zoom.z12.generalization_bug",
         "baseline": 2280,
-        "current": 1195,
-        "delta": -1085
+        "current": 1292,
+        "delta": -988
       },
       {
         "metric": "zoom.z12.raw_gis_gap",
         "baseline": 530,
-        "current": 504,
-        "delta": -26
+        "current": 517,
+        "delta": -13
       },
       {
         "metric": "zoom.z13.generalization_bug",
         "baseline": 3196,
-        "current": 1593,
-        "delta": -1603
+        "current": 1613,
+        "delta": -1583
       },
       {
         "metric": "zoom.z13.raw_gis_gap",
         "baseline": 1050,
-        "current": 995,
-        "delta": -55
+        "current": 1018,
+        "delta": -32
       },
       {
         "metric": "zoom.z14.generalization_bug",
         "baseline": 2237,
-        "current": 1537,
-        "delta": -700
+        "current": 1516,
+        "delta": -721
       },
       {
         "metric": "zoom.z14.raw_gis_gap",
         "baseline": 770,
-        "current": 719,
-        "delta": -51
+        "current": 737,
+        "delta": -33
       },
       {
         "metric": "zoom.z15.raw_gis_gap",
@@ -289,50 +289,50 @@
       {
         "metric": "detector.zoom_component_splits.total",
         "baseline": 2605,
-        "current": 1528,
-        "delta": -1077
+        "current": 1569,
+        "delta": -1036
       },
       {
         "metric": "detector.zoom_component_splits.generalization_bug",
         "baseline": 2605,
-        "current": 1528,
-        "delta": -1077
+        "current": 1569,
+        "delta": -1036
       },
       {
         "metric": "detector.floating_islands_and_slivers.total",
         "baseline": 2379,
-        "current": 1225,
-        "delta": -1154
+        "current": 1297,
+        "delta": -1082
       },
       {
         "metric": "detector.floating_islands_and_slivers.generalization_bug",
         "baseline": 1640,
-        "current": 510,
-        "delta": -1130
+        "current": 581,
+        "delta": -1059
       },
       {
         "metric": "detector.collinear_corridor_gaps.total",
         "baseline": 1373,
-        "current": 1150,
-        "delta": -223
+        "current": 1171,
+        "delta": -202
       },
       {
         "metric": "detector.collinear_corridor_gaps.generalization_bug",
         "baseline": 698,
-        "current": 505,
-        "delta": -193
+        "current": 513,
+        "delta": -185
       },
       {
         "metric": "detector.cross_street_side_flips.total",
         "baseline": 1439,
-        "current": 943,
-        "delta": -496
+        "current": 947,
+        "delta": -492
       },
       {
         "metric": "detector.cross_street_side_flips.generalization_bug",
         "baseline": 1183,
-        "current": 709,
-        "delta": -474
+        "current": 703,
+        "delta": -480
       },
       {
         "metric": "detector.parallel_overview_lines.total",
@@ -349,8 +349,8 @@
       {
         "metric": "detector.category_color_flicker.total",
         "baseline": 195,
-        "current": 194,
-        "delta": -1
+        "current": 193,
+        "delta": -2
       },
       {
         "metric": "detector.category_color_flicker.generalization_bug",
@@ -361,14 +361,14 @@
       {
         "metric": "detector.dangling_spurs_and_undershoots.total",
         "baseline": 3434,
-        "current": 2944,
-        "delta": -490
+        "current": 2960,
+        "delta": -474
       },
       {
         "metric": "detector.dangling_spurs_and_undershoots.generalization_bug",
         "baseline": 1304,
-        "current": 864,
-        "delta": -440
+        "current": 849,
+        "delta": -455
       },
       {
         "metric": "detector.jurisdiction_seam_anomalies.total",
@@ -385,14 +385,14 @@
       {
         "metric": "detector.featured_continuity_and_labels.total",
         "baseline": 176,
-        "current": 124,
-        "delta": -52
+        "current": 121,
+        "delta": -55
       },
       {
         "metric": "detector.featured_continuity_and_labels.generalization_bug",
         "baseline": 112,
-        "current": 60,
-        "delta": -52
+        "current": 57,
+        "delta": -55
       }
     ],
     "unchanged_count": 8,
