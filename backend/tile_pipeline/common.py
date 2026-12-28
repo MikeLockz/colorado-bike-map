@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 
@@ -437,13 +438,18 @@ def copy_feature(feat: dict) -> dict:
         else:
             geom_copy = dict(geom)
 
+    raw_props = feat.get("properties") or {}
+    props_copy = {
+        k: (copy.deepcopy(v) if isinstance(v, (dict, list)) else v)
+        for k, v in raw_props.items()
+    }
     out: dict = {
         "type": feat.get("type", "Feature"),
-        "properties": dict(feat.get("properties") or {}),
+        "properties": props_copy,
         "geometry": geom_copy,
     }
     if "tippecanoe" in feat and isinstance(feat["tippecanoe"], dict):
-        out["tippecanoe"] = dict(feat["tippecanoe"])
+        out["tippecanoe"] = copy.deepcopy(feat["tippecanoe"])
     if "id" in feat:
         out["id"] = feat["id"]
     return out
@@ -456,7 +462,7 @@ def copy_geojson(geojson: dict) -> dict:
         "features": [copy_feature(f) for f in (geojson.get("features") or ())],
     }
     if isinstance(geojson.get("metadata"), dict):
-        out["metadata"] = dict(geojson["metadata"])
+        out["metadata"] = copy.deepcopy(geojson["metadata"])
     return out
 
 

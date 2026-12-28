@@ -167,11 +167,18 @@ def build_bike_routes_tiles(
         dump_stages_dir=dump_stages_dir,
     )
     _print_pipeline_summary(summary)
-    compiled = any(
-        rec.get("stage") == "compile_pmtiles" and rec.get("status") == "completed"
-        for rec in (summary.get("stages") or [])
+    compile_rec = next(
+        (
+            rec
+            for rec in (summary.get("stages") or [])
+            if rec.get("stage") == "compile_pmtiles" and rec.get("status") == "completed"
+        ),
+        None,
     )
-    return os.path.abspath(output_path) if compiled else None
+    if compile_rec is None:
+        return None
+    reported_out = (compile_rec.get("stats") or {}).get("output_path") or output_path
+    return os.path.abspath(str(reported_out))
 
 
 def _parse_only_stages(raw):

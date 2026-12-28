@@ -65,6 +65,21 @@ def unfold_hairpins_and_dedupe_vertices(
         return [], 0
 
     hairpins_removed = 0
+    # Check pure 3-point out-and-back retracement [A, B, A] of any length BEFORE the loop so
+    # short <= max_hairpin_leg_m retracements keep one clean leg [A, B] instead of emptying.
+    if len(pts) == 3:
+        sx = scale_x(pts[0][1])
+        ax, ay = pts[0]
+        bx, by = pts[1]
+        cx, cy = pts[2]
+        v1x, v1y = (bx - ax) * sx, (by - ay) * 110540.0
+        v2x, v2y = (cx - bx) * sx, (cy - by) * 110540.0
+        l1 = math.hypot(v1x, v1y)
+        l2 = math.hypot(v2x, v2y)
+        ac = math.hypot((cx - ax) * sx, (cy - ay) * 110540.0)
+        if l1 >= 1.0 and l2 >= 1.0 and (v1x * v2x + v1y * v2y) / (l1 * l2) <= -0.995 and ac < 1.5:
+            return [pts[0], pts[1]], 1
+
     if len(pts) >= 3:
         sx = scale_x(pts[0][1])
         i = 1
@@ -92,21 +107,6 @@ def unfold_hairpins_and_dedupe_vertices(
                         i = max(1, i - 1)
                         continue
             i += 1
-
-    # Pure 3-point out-and-back retracement [A, B, A] of any length
-    if len(pts) == 3:
-        sx = scale_x(pts[0][1])
-        ax, ay = pts[0]
-        bx, by = pts[1]
-        cx, cy = pts[2]
-        v1x, v1y = (bx - ax) * sx, (by - ay) * 110540.0
-        v2x, v2y = (cx - bx) * sx, (cy - by) * 110540.0
-        l1 = math.hypot(v1x, v1y)
-        l2 = math.hypot(v2x, v2y)
-        ac = math.hypot((cx - ax) * sx, (cy - ay) * 110540.0)
-        if l1 >= 1.0 and l2 >= 1.0 and (v1x * v2x + v1y * v2y) / (l1 * l2) <= -0.995 and ac < 1.5:
-            pts = [pts[0], pts[1]]
-            hairpins_removed += 1
 
     return (pts if len(pts) >= 2 else []), hairpins_removed
 
@@ -238,9 +238,10 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             stats["dropped_degenerate"] += 1
             continue
 
-        # Exact duplicate geometry check (order-invariant; keep official_loop overlays distinct)
+        # Exact duplicate geometry check (order-invariant; keep official_loop & distinct featured routes distinct)
         is_loop = str(props.get("source_region") or "").strip().lower() == "official_loop"
-        key = (canonical_line_key(unfolded), is_loop)
+        feat_slug = str(props.get("featured_route") or "").strip()
+        key = (canonical_line_key(unfolded), is_loop, feat_slug)
         existing_pos = exact_by_key.get(key)
         if existing_pos is not None:
             stats["dropped_exact_duplicates"] += 1
