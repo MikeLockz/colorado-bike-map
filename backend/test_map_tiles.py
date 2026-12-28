@@ -1626,5 +1626,194 @@ class ForbiddenHighwayFilterTests(unittest.TestCase):
             self.assertEqual(names, ["Parallel Bikeway", "West Dillon Frontage"])
 
 
+class RawGisNormalizationTests(unittest.TestCase):
+    def test_junk_labels_sanitized_from_name_and_label_name(self):
+        for junk in (
+            "<Null>",
+            "NULL",
+            "Not Applicable",
+            "Unnamed Path",
+            "   ",
+            "N/A",
+            "---",
+            "???",
+            "Do Not Add",
+        ):
+            self.assertEqual(
+                router._clean_bike_route_name(junk, fallback="Unnamed Path"),
+                "Unnamed Path",
+                f"Expected fallback for {junk!r}",
+            )
+            self.assertEqual(
+                router._format_bike_route_label(junk),
+                "",
+                f"Expected empty label for {junk!r}",
+            )
+
+        self.assertEqual(
+            router._clean_bike_route_name("<Null>", "  Boulder   Creek  Path  "),
+            "Boulder Creek Path",
+        )
+        self.assertEqual(
+            router._format_bike_route_label("  COAL   CREEK  TRAIL "),
+            "Coal Creek Trail",
+        )
+
+    def test_normalize_bike_route_line_drops_slivers_and_unwinds_hairpins(self):
+        # < 2 m micro-sliver dropped
+        sliver = [[-105.250000, 40.015000], [-105.250010, 40.015000]]  # ~0.85 m
+        self.assertEqual(router._normalize_bike_route_line(sliver), [])
+
+        # Zero-length duplicate point line dropped
+        zero = [[-105.250000, 40.015000], [-105.250000, 40.015000]]
+        self.assertEqual(router._normalize_bike_route_line(zero), [])
+
+        # 180° folded-back hairpin spike unwound cleanly while keeping anchors
+        hairpin = [
+            [-105.250000, 40.015000],
+            [-105.249600, 40.015000],  # +34 m east
+            [-105.249800, 40.015000],  # -17 m west (180° spike!)
+            [-105.249200, 40.015000],  # +51 m east
+        ]
+        cleaned = router._normalize_bike_route_line(hairpin)
+        self.assertGreaterEqual(len(cleaned), 2)
+        self.assertEqual(cleaned[0], hairpin[0])
+        self.assertEqual(cleaned[-1], hairpin[-1])
+        # Verify no 170°+ fold-back remains
+        for i in range(1, len(cleaned) - 1):
+            dx1 = cleaned[i][0] - cleaned[i - 1][0]
+            dx2 = cleaned[i + 1][0] - cleaned[i][0]
+            self.assertGreater(dx1 * dx2, 0.0)
+
+        # Pure 3-point out-and-back retracement [A, B, A] collapses to [A, B]
+        retrace = [
+            [-105.250000, 40.015000],
+            [-105.248000, 40.015000],  # ~170 m east
+            [-105.250000, 40.015000],  # straight back to A
+        ]
+        cleaned_retrace = router._normalize_bike_route_line(retrace)
+        self.assertEqual(len(cleaned_retrace), 2)
+        self.assertEqual(cleaned_retrace[0], retrace[0])
+        self.assertEqual(cleaned_retrace[1], retrace[1])
+
+        # Genuine 50 m trail switchback (~172° turn, ~7 m lateral ramp separation) is preserved
+        switchback = [
+            [-105.250000, 40.015000],
+            [-105.249400, 40.015000],  # ~51 m east
+            [-105.250000, 40.015065],  # ~51 m west, ~7.2 m north (dot ≈ -0.990, lateral offset ≈ 7.2 m)
+        ]
+        cleaned_sb = router._normalize_bike_route_line(switchback)
+        self.assertEqual(len(cleaned_sb), 3)
+        self.assertEqual(cleaned_sb, switchback)
+
+    def test_exact_duplicate_deduplication_keeps_best_authority_and_preserves_loops(self):
+        line_fwd = [[-105.250000, 40.015000], [-105.248500, 40.015000]]
+        line_rev = list(reversed(line_fwd))
+        candidates = [
+            {
+                "eff_priority": 40,
+                "category": "paths",
+                "path_subtype": "paved",
+                "featured_route": "",
+                "label_name": "",
+                "source_region": "cotrex",
+                "line": line_rev,
+            },
+            {
+                "eff_priority": 10,
+                "category": "paths",
+                "path_subtype": "paved",
+                "featured_route": "boulder_creek",
+                "label_name": "Boulder Creek Path",
+                "source_region": "boulder",
+                "line": line_fwd,
+            },
+            {
+                "eff_priority": 5,
+                "category": "featured",
+                "path_subtype": "",
+                "featured_route": "boulder_b180",
+                "label_name": "Boulder B-180 Loop",
+                "source_region": "official_loop",
+                "line": line_fwd,
+            },
+        ]
+        deduped = router._deduplicate_exact_bike_route_candidates(candidates)
+        self.assertEqual(len(deduped), 2)
+        sources = sorted(item["source_region"] for item in deduped)
+        self.assertEqual(sources, ["boulder", "official_loop"])
+
+    def test_drcog_beats_cotrex_across_seam_without_gap_and_harmonizes_bridge_subtype(self):
+        # DRCOG covers x=0..100 m; COTREX overlaps x=0..100 m and continues to x=250 m.
+        # Projection clipping must suppress the COTREX overlap while continuing smoothly at x=100 m.
+        drcog_line = [[-105.100000, 39.960000], [-105.098830, 39.960000]]  # ~100 m
+        cotrex_line = [[-105.100000, 39.960002], [-105.097075, 39.960002]]  # ~250 m (~0.2 m offset)
+        candidates = [
+            {
+                "eff_priority": 30,
+                "category": "paths",
+                "facility_type": "Multi-Use Path",
+                "path_subtype": "paved",
+                "featured_route": "",
+                "label_name": "Regional Trail",
+                "source_region": "drcog",
+                "line": drcog_line,
+            },
+            {
+                "eff_priority": 40,
+                "category": "paths",
+                "facility_type": "Multi-Use Path",
+                "path_subtype": "paved",
+                "featured_route": "",
+                "label_name": "Regional Trail",
+                "source_region": "cotrex",
+                "line": cotrex_line,
+            },
+        ]
+        kept = router._deduplicate_bike_route_candidates(candidates, router._BikeRouteSpatialGrid())
+        drcog_kept = [it for it in kept if it["source_region"] == "drcog"]
+        cotrex_kept = [it for it in kept if it["source_region"] == "cotrex"]
+        self.assertEqual(len(drcog_kept), 1)
+        self.assertEqual(len(cotrex_kept), 1)
+        # COTREX continuation starts right at the DRCOG boundary (<= 5 m seam tolerance, no gap!)
+        seam_gap_m = router._bike_polyline_length_m([drcog_kept[0]["line"][-1], cotrex_kept[0]["line"][0]])
+        self.assertLessEqual(seam_gap_m, 5.0)
+        # COTREX total length should only be the ~150 m unique continuation (not 250 m overlap)
+        cotrex_len_m = router._bike_polyline_length_m(cotrex_kept[0]["line"])
+        self.assertGreater(cotrex_len_m, 135.0)
+        self.assertLess(cotrex_len_m, 165.0)
+
+        # Seam-bridge subtype harmonization: short DRCOG 'paved' bridging two city 'sidepath' runs
+        bridge_items = [
+            {
+                "eff_priority": 10,
+                "category": "paths",
+                "facility_type": "Sidepath",
+                "path_subtype": "sidepath",
+                "source_region": "broomfield",
+                "line": [[-105.080000, 39.950000], [-105.079000, 39.950000]],
+            },
+            {
+                "eff_priority": 30,
+                "category": "paths",
+                "facility_type": "Multi-Use Path",
+                "path_subtype": "paved",
+                "source_region": "drcog",
+                "line": [[-105.079000, 39.950000], [-105.078500, 39.950000]],
+            },
+            {
+                "eff_priority": 10,
+                "category": "paths",
+                "facility_type": "Sidepath",
+                "path_subtype": "sidepath",
+                "source_region": "broomfield",
+                "line": [[-105.078500, 39.950000], [-105.077500, 39.950000]],
+            },
+        ]
+        router._harmonize_seam_bridge_subtypes(bridge_items)
+        self.assertEqual(bridge_items[1]["path_subtype"], "sidepath")
+        self.assertEqual(bridge_items[1]["facility_type"], "Sidepath")
+
+
 if __name__ == "__main__":
     unittest.main()

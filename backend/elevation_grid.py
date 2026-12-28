@@ -32,7 +32,10 @@ ELEVATION_NODATA_U16 = 65535
 
 # Shared grade smoothing / clamping constants (must stay identical to Rust elevation.rs)
 GRADE_MIN_EFFECTIVE_LENGTH_M = 15.0
-GRADE_MAX_ABS_PCT = 25.0
+GRADE_MIN_EFFECTIVE_LENGTH_PATH_M = 25.0
+GRADE_MAX_ABS_PCT = 18.0
+GRADE_MAX_SEPARATED_PATH_PCT = 10.0
+GRADE_MAX_GRADE_SEPARATED_PCT = 5.0
 ELEVATION_DEADBAND_M = 1.2
 
 
@@ -182,8 +185,15 @@ def quantize_elevation_m(elev_m, base_elev_m=1000.0, scale_m=0.1):
     return q
 
 
-def compute_smoothed_edge_grade(elev_u, elev_v, length_m, is_crossing=False):
-    """Compute directional (grade_pct, elevation_gain_m) with micro-jitter smoothing.
+def compute_smoothed_edge_grade(
+    elev_u,
+    elev_v,
+    length_m,
+    is_crossing=False,
+    is_grade_separated=False,
+    is_separated_path=False,
+):
+    """Compute directional (grade_pct, elevation_gain_m) with micro-jitter & DEM artifact smoothing.
 
     Matches `rust/bike_routing_core/src/elevation.rs::compute_smoothed_edge_grade`.
     """
@@ -194,13 +204,28 @@ def compute_smoothed_edge_grade(elev_u, elev_v, length_m, is_crossing=False):
     if length_m <= 0.0 or not math.isfinite(length_m):
         return 0.0, 0.0
     dz = float(elev_v) - float(elev_u)
-    effective_run = max(float(length_m), GRADE_MIN_EFFECTIVE_LENGTH_M)
+    min_run = (
+        GRADE_MIN_EFFECTIVE_LENGTH_PATH_M
+        if (is_grade_separated or is_separated_path)
+        else GRADE_MIN_EFFECTIVE_LENGTH_M
+    )
+    effective_run = max(float(length_m), min_run)
+    if is_grade_separated:
+        max_grade = GRADE_MAX_GRADE_SEPARATED_PCT
+    elif is_separated_path:
+        max_grade = GRADE_MAX_SEPARATED_PATH_PCT
+    else:
+        max_grade = GRADE_MAX_ABS_PCT
     grade_pct = (dz / effective_run) * 100.0
-    if grade_pct > GRADE_MAX_ABS_PCT:
-        grade_pct = GRADE_MAX_ABS_PCT
-    elif grade_pct < -GRADE_MAX_ABS_PCT:
-        grade_pct = -GRADE_MAX_ABS_PCT
-    gain_m = dz if dz > 0.0 else 0.0
+    if grade_pct > max_grade:
+        grade_pct = max_grade
+    elif grade_pct < -max_grade:
+        grade_pct = -max_grade
+    if dz > 0.0:
+        max_gain = (effective_run * max_grade) / 100.0
+        gain_m = min(dz, max_gain)
+    else:
+        gain_m = 0.0
     return grade_pct, gain_m
 
 

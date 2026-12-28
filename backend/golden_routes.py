@@ -46,7 +46,9 @@ GOLDEN_LAYER_INSPECTIONS = [
         "min_lanes_polylines": 2,
         "max_lanes_polylines": 5,
         "require_featured_routes": ["broomfield_trail"],
-        "min_total_vertices": 200,
+        # Seam-overlap deduplication clips redundant DRCOG vertices overlapping Broomfield's
+        # higher-authority sidepaths while preserving all 69 Anthem Hilltop switchback vertices.
+        "min_total_vertices": 175,
         "description": (
             "Verifies road-centerline bike lanes on Sheridan Pkwy & Lowell Blvd, Broomfield Trail "
             "sidepaths, preserved Anthem Hilltop switchback curve, Siena soft-surface trails, and "
@@ -361,7 +363,9 @@ GOLDEN_ROUTE_SCENARIOS = [
             {"lat": 40.060, "lon": -105.275, "name": "", "kind": "via"},
             {"lat": 39.998, "lon": -105.283, "name": "", "kind": "via"},
             {"lat": 39.970, "lon": -105.245, "name": "", "kind": "via"},
-            {"lat": 40.045, "lon": -105.210, "name": "", "kind": "via"},
+            # East Boulder / Valmont & 61st built bikeway corridor (replaces an earlier
+            # Andrus Rd coordinate that previously routed over unbuilt highway=proposed way 1040917312).
+            {"lat": 40.029, "lon": -105.213, "name": "", "kind": "via"},
         ],
         "min_miles": 20.0,
         "max_miles": 30.0,

@@ -9,6 +9,64 @@ pub fn is_non_roadway_highway(highway: &str) -> bool {
     )
 }
 
+pub fn is_unpaved_surface_tag(surface: &str) -> bool {
+    matches!(
+        surface,
+        "dirt"
+            | "gravel"
+            | "unpaved"
+            | "ground"
+            | "earth"
+            | "rock"
+            | "grass"
+            | "sand"
+            | "mud"
+            | "fine_gravel"
+            | "compacted"
+            | "woodchips"
+    )
+}
+
+pub fn parse_osm_layer(tags: &HashMap<String, String>) -> i32 {
+    let raw = tag(tags, "layer").trim();
+    if !raw.is_empty() {
+        if let Some(first) = raw.split(';').next() {
+            if let Ok(v) = first.trim().parse::<f64>() {
+                if v.is_finite() {
+                    return v as i32;
+                }
+            }
+        }
+    }
+    let tunnel = tag(tags, "tunnel").trim().to_ascii_lowercase();
+    if matches!(
+        tunnel.as_str(),
+        "yes" | "building_passage" | "culvert" | "underpass"
+    ) {
+        return -1;
+    }
+    let bridge = tag(tags, "bridge").trim().to_ascii_lowercase();
+    if matches!(bridge.as_str(), "yes" | "viaduct" | "boardwalk") {
+        return 1;
+    }
+    0
+}
+
+pub fn is_grade_separated_way(tags: &HashMap<String, String>) -> bool {
+    let tunnel = tag(tags, "tunnel").trim().to_ascii_lowercase();
+    if matches!(
+        tunnel.as_str(),
+        "yes" | "building_passage" | "culvert" | "underpass"
+    ) {
+        return true;
+    }
+    let bridge = tag(tags, "bridge").trim().to_ascii_lowercase();
+    if matches!(bridge.as_str(), "yes" | "viaduct" | "boardwalk") {
+        return true;
+    }
+    parse_osm_layer(tags) != 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TravelDirection {
     Both,
@@ -215,13 +273,32 @@ pub fn get_way_class_and_multiplier(
         return (InfraType::Blocked, 999_999.0);
     }
 
-    let highway = tag(tags, "highway");
+    let highway_owned = tag(tags, "highway").trim().to_ascii_lowercase();
+    let highway = highway_owned.as_str();
     let cycleway = tag(tags, "cycleway");
     let cycleway_left = tag(tags, "cycleway:left");
     let cycleway_right = tag(tags, "cycleway:right");
     let cycleway_both = tag(tags, "cycleway:both");
     let sidewalk = tag(tags, "sidewalk");
-    let bicycle = tag(tags, "bicycle");
+    let bicycle_owned = tag(tags, "bicycle").trim().to_ascii_lowercase();
+    let bicycle = bicycle_owned.as_str();
+
+    // Explicitly prohibited or illegal ways must never leak into the routable graph.
+    if matches!(bicycle, "no" | "prohibited") {
+        return (InfraType::Blocked, 999_999.0);
+    }
+    if matches!(
+        highway,
+        "motorway" | "motorway_link" | "trunk" | "trunk_link" | "steps" | "construction" | "proposed"
+    ) {
+        return (InfraType::Blocked, 999_999.0);
+    }
+    if highway == "busway" {
+        if matches!(bicycle, "yes" | "designated" | "permissive") {
+            return (InfraType::BusyWithLane, weights.busy_with_lane);
+        }
+        return (InfraType::Blocked, 999_999.0);
+    }
 
     let is_crossing =
         tag(tags, "footway") == "crossing" || cycleway == "crossing" || highway == "crossing";
@@ -249,13 +326,6 @@ pub fn get_way_class_and_multiplier(
         } else {
             return (InfraType::CrossingSafe, weights.crossing_safe);
         }
-    }
-
-    if matches!(
-        highway,
-        "motorway" | "motorway_link" | "trunk" | "trunk_link"
-    ) {
-        return (InfraType::Blocked, 999_999.0);
     }
 
     let (lanes, _) = parse_lanes_strict(tags);
@@ -511,5 +581,50 @@ mod tests {
             ("note", "No golf carts allowed on cart path crossing"),
         ]);
         assert!(!is_golf_path_way(&trail_prohibition));
+    }
+
+    #[test]
+    fn blocks_illegal_busway_steps_and_bicycle_no_while_honoring_overrides() {
+        let weights = RouteWeights::default();
+        let safe_nodes = FxHashSet::default();
+        let busy_flags = FxHashMap::default();
+
+        for blocked_tags in [
+            tags_from(&[("highway", "busway"), ("bicycle", "no")]),
+            tags_from(&[("highway", "busway")]),
+            tags_from(&[("highway", "steps")]),
+            tags_from(&[("highway", "steps"), ("bicycle", "yes")]),
+            tags_from(&[("highway", "path"), ("bicycle", "no"), ("surface", "paved")]),
+            tags_from(&[("highway", "footway"), ("bicycle", "prohibited")]),
+            tags_from(&[("highway", "primary"), ("bicycle", "no")]),
+        ] {
+            let (infra, mult) = get_way_class_and_multiplier(
+                &blocked_tags,
+                &weights,
+                &[1, 2],
+                &safe_nodes,
+                &busy_flags,
+            );
+            assert_eq!(infra, InfraType::Blocked, "expected blocked for {blocked_tags:?}");
+            assert!(mult >= 100_000.0);
+        }
+
+        let allowed_busway = tags_from(&[("highway", "busway"), ("bicycle", "designated")]);
+        assert_eq!(
+            get_way_class_and_multiplier(&allowed_busway, &weights, &[1, 2], &safe_nodes, &busy_flags).0,
+            InfraType::BusyWithLane
+        );
+
+        let allowed_path = tags_from(&[("highway", "path"), ("bicycle", "permissive"), ("surface", "paved")]);
+        assert_eq!(
+            get_way_class_and_multiplier(&allowed_path, &weights, &[1, 2], &safe_nodes, &busy_flags).0,
+            InfraType::SeparatedPath
+        );
+
+        assert_eq!(parse_osm_layer(&tags_from(&[("tunnel", "yes")])), -1);
+        assert_eq!(parse_osm_layer(&tags_from(&[("bridge", "yes")])), 1);
+        assert_eq!(parse_osm_layer(&tags_from(&[("layer", "-2")])), -2);
+        assert!(is_grade_separated_way(&tags_from(&[("bridge", "yes")])));
+        assert!(!is_grade_separated_way(&tags_from(&[("highway", "residential")])));
     }
 }

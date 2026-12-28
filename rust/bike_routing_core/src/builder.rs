@@ -1,7 +1,8 @@
 use crate::classify::{
     bike_edge_direction, compute_is_major_from_tags, get_way_class_and_multiplier,
-    infer_osm_roadway_stress, is_busy_highway_str, is_non_roadway_highway, is_safe_crossing_node,
-    parse_lanes_strict, TravelDirection, HW_BUSY_BIT,
+    infer_osm_roadway_stress, is_busy_highway_str, is_grade_separated_way,
+    is_non_roadway_highway, is_safe_crossing_node, is_unpaved_surface_tag, parse_lanes_strict,
+    parse_osm_layer, TravelDirection, HW_BUSY_BIT,
 };
 use crate::elevation::{compute_smoothed_edge_grade, ElevationGrid};
 use crate::geo::haversine_distance;
@@ -180,6 +181,8 @@ struct PendingEdge {
     flags: u8,
     bike_route_code: BikeRouteCode,
     bike_route_name: String,
+    is_grade_separated: bool,
+    is_unpaved_surface: bool,
     tags_ref: TagsRef,
     keep_existing: bool,
 }
@@ -326,9 +329,17 @@ pub fn build_graph_from_files(
     let mut four_lane_nodes: FxHashSet<i64> = FxHashSet::default();
     let mut node_to_four_lane_way: FxHashMap<i64, i64> = FxHashMap::default();
     let mut way_orientations: FxHashMap<i64, Orientation> = FxHashMap::default();
+    // Map OSM node -> list of (layer, highway_str, lowercase_name) for major/arterial roadways
+    // so grade-separated underpasses/overpasses never falsely snap to overhead arterials.
+    let mut node_arterial_layers: FxHashMap<i64, Vec<(i32, String, String)>> = FxHashMap::default();
 
     for way in &osm_ways {
-        let highway = way.tags.get("highway").map(|s| s.as_str()).unwrap_or("");
+        let highway_owned = way
+            .tags
+            .get("highway")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let highway = highway_owned.as_str();
         if !highway.is_empty() && is_busy_highway_str(highway) {
             for &nid in &way.nodes {
                 *node_busy_flags.entry(nid).or_insert(0) |= HW_BUSY_BIT;
@@ -338,7 +349,14 @@ pub fn build_graph_from_files(
         if highway.is_empty()
             || matches!(
                 highway,
-                "motorway" | "motorway_link" | "trunk" | "trunk_link"
+                "motorway"
+                    | "motorway_link"
+                    | "trunk"
+                    | "trunk_link"
+                    | "steps"
+                    | "busway"
+                    | "construction"
+                    | "proposed"
             )
         {
             continue;
@@ -353,6 +371,30 @@ pub fn build_graph_from_files(
                 highway,
                 "primary" | "primary_link" | "secondary" | "secondary_link"
             );
+        let is_major_way = compute_is_major_from_tags(&way.tags);
+
+        if is_major_way
+            || lanes >= 4
+            || is_divided_arterial
+            || matches!(
+                highway,
+                "primary" | "primary_link" | "secondary" | "secondary_link"
+            )
+        {
+            let art_layer = parse_osm_layer(&way.tags);
+            let art_name = way
+                .tags
+                .get("name")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            for &nid in &way.nodes {
+                node_arterial_layers.entry(nid).or_default().push((
+                    art_layer,
+                    highway.to_string(),
+                    art_name.clone(),
+                ));
+            }
+        }
 
         if lanes >= 4 || is_divided_arterial {
             four_lane_ways.insert(way.id);
@@ -409,11 +451,78 @@ pub fn build_graph_from_files(
                 .get("name")
                 .map(|s| s.as_str())
                 .unwrap_or("Unnamed Path");
+            let way_name_lower = way
+                .tags
+                .get("name")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
             let is_major_way = compute_is_major_from_tags(&way.tags);
-            let highway = way.tags.get("highway").map(|s| s.as_str()).unwrap_or("");
+            let highway_owned = way
+                .tags
+                .get("highway")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let highway = highway_owned.as_str();
             let is_roadway = !is_non_roadway_highway(highway);
+            let way_layer = parse_osm_layer(&way.tags);
+            let way_grade_sep = is_grade_separated_way(&way.tags);
+            let way_surface = way
+                .tags
+                .get("surface")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let way_unpaved = is_unpaved_surface_tag(&way_surface);
             let oneway_raw = way.tags.get("oneway").map(|s| s.as_str()).unwrap_or("");
             let (bike_route_code, bike_route_name) = extract_way_bike_route(&way.tags);
+
+            let needs_layer_isolation = |nid: i64, is_endpoint: bool| -> bool {
+                if way_layer == 0 {
+                    return false;
+                }
+                let Some(arts) = node_arterial_layers.get(&nid) else {
+                    return false;
+                };
+                if is_roadway && is_endpoint {
+                    // Ground-level portal abutment of the same named road (even if a ramp joins here)
+                    if !way_name_lower.is_empty()
+                        && arts
+                            .iter()
+                            .any(|(al, _, an)| *al == 0 && an == &way_name_lower)
+                    {
+                        return false;
+                    }
+                    // Elevated non-ramp roadway bridge terminating at a ground-level arterial junction
+                    if way_layer > 0
+                        && !matches!(
+                            highway,
+                            "service" | "primary_link" | "secondary_link" | "tertiary_link"
+                        )
+                        && arts.iter().all(|(al, _, _)| *al == 0)
+                    {
+                        return false;
+                    }
+                }
+                for (art_layer, art_hw, art_name) in arts {
+                    if *art_layer == way_layer {
+                        continue;
+                    }
+                    // Same road transitioning onto/off its own bridge or tunnel portal is valid topology;
+                    // two differently named roads of the same highway class are NOT a same-road portal.
+                    if is_roadway
+                        && ((!way_name_lower.is_empty()
+                            && !art_name.is_empty()
+                            && way_name_lower == *art_name)
+                            || (way_name_lower.is_empty()
+                                && art_name.is_empty()
+                                && highway == art_hw.as_str()))
+                    {
+                        continue;
+                    }
+                    return true;
+                }
+                false
+            };
+            let isolated_side_code: u8 = (100 + way_layer.clamp(-50, 50)) as u8;
 
             if is_four_lane {
                 if infra_type != InfraType::Blocked && multiplier < 100_000.0 {
@@ -466,6 +575,8 @@ pub fn build_graph_from_files(
                                 flags,
                                 bike_route_code,
                                 bike_route_name: bike_route_name.clone(),
+                                is_grade_separated: way_grade_sep,
+                                is_unpaved_surface: way_unpaved,
                                 tags_ref: TagsRef::Way(way_idx),
                                 keep_existing: false,
                             });
@@ -523,18 +634,25 @@ pub fn build_graph_from_files(
                             flags,
                             bike_route_code: BikeRouteCode::None,
                             bike_route_name: String::new(),
+                            is_grade_separated: false,
+                            is_unpaved_surface: false,
                             tags_ref: TagsRef::Node(nid),
                             keep_existing: true,
                         });
                     }
                 }
             } else {
-                for pair in way.nodes.windows(2) {
+                let n_way_nodes = way.nodes.len();
+                for (seg_idx, pair) in way.nodes.windows(2).enumerate() {
                     let (u, v) = (pair[0], pair[1]);
                     let (Some(nu), Some(nv)) = (osm_nodes.get(&u), osm_nodes.get(&v)) else {
                         continue;
                     };
-                    let u_side = if four_lane_nodes.contains(&u) {
+                    let u_is_endpoint = seg_idx == 0;
+                    let v_is_endpoint = seg_idx + 1 == n_way_nodes - 1;
+                    let u_side = if needs_layer_isolation(u, u_is_endpoint) {
+                        isolated_side_code
+                    } else if four_lane_nodes.contains(&u) {
                         let parent_way_id = node_to_four_lane_way[&u];
                         match way_orientations[&parent_way_id] {
                             Orientation::NS => {
@@ -555,7 +673,9 @@ pub fn build_graph_from_files(
                     } else {
                         0
                     };
-                    let v_side = if four_lane_nodes.contains(&v) {
+                    let v_side = if needs_layer_isolation(v, v_is_endpoint) {
+                        isolated_side_code
+                    } else if four_lane_nodes.contains(&v) {
                         let parent_way_id = node_to_four_lane_way[&v];
                         match way_orientations[&parent_way_id] {
                             Orientation::NS => {
@@ -612,6 +732,8 @@ pub fn build_graph_from_files(
                             flags,
                             bike_route_code,
                             bike_route_name: bike_route_name.clone(),
+                            is_grade_separated: way_grade_sep,
+                            is_unpaved_surface: way_unpaved,
                             tags_ref: TagsRef::Way(way_idx),
                             keep_existing: false,
                         });
@@ -634,6 +756,8 @@ pub fn build_graph_from_files(
                             flags,
                             bike_route_code,
                             bike_route_name: bike_route_name.clone(),
+                            is_grade_separated: way_grade_sep,
+                            is_unpaved_surface: way_unpaved,
                             tags_ref: TagsRef::Way(way_idx),
                             keep_existing: false,
                         });
@@ -739,11 +863,18 @@ pub fn build_graph_from_files(
                 pe.infra_type,
                 InfraType::CrossingSafe | InfraType::CrossingUnsafe
             );
+            let offstreet_code = OffstreetCode::from_str(&pe.offstreet_type);
+            let is_paved_separated_path = (pe.infra_type == InfraType::SeparatedPath
+                || offstreet_code.is_multiuse())
+                && pe.offstreet_type != "Soft Surface Trail"
+                && !pe.is_unpaved_surface;
             let (grade_pct, elevation_gain_m) = compute_smoothed_edge_grade(
                 elev_u,
                 elev_v,
                 pe.length,
                 is_crossing,
+                pe.is_grade_separated,
+                is_paved_separated_path,
             );
 
             let edge = Edge {
@@ -756,7 +887,7 @@ pub fn build_graph_from_files(
                 infra_type: pe.infra_type,
                 facility_code: FacilityCode::from_str(&pe.facility_type),
                 stress_code: StressCode::from_str(&pe.bikestress),
-                offstreet_code: OffstreetCode::from_str(&pe.offstreet_type),
+                offstreet_code,
                 bikestress_id,
                 facility_type_id,
                 offstreet_type_id,
@@ -823,7 +954,8 @@ pub fn build_graph_from_files(
     }
     crossings.sort_by_key(|c| c.id);
 
-    // Filter to largest weakly connected component
+    // Filter to largest weakly connected component, then prune dead-end one-way sink/source
+    // traps by keeping the largest strongly connected component (when a dominant SCC exists).
     let raw_n = raw_lat.len();
     let mut dsu = Dsu::new(raw_n);
     for &(u, v) in edge_map.keys() {
@@ -843,12 +975,101 @@ pub fn build_graph_from_files(
         }
     }
 
+    let mut in_keep: Vec<bool> = (0..raw_n)
+        .map(|i| raw_n == 0 || dsu.find(i as u32) == largest_root)
+        .collect();
+
+    // Iterative Tarjan SCC over the largest WCC to eliminate one-way sink/source traps.
+    if raw_n >= 2 && largest_count >= 2 {
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); raw_n];
+        for &(u, v) in edge_map.keys() {
+            if in_keep[u as usize] && in_keep[v as usize] {
+                adj[u as usize].push(v);
+            }
+        }
+        let mut index_counter: u32 = 0;
+        let mut indices: Vec<u32> = vec![u32::MAX; raw_n];
+        let mut lowlink: Vec<u32> = vec![0; raw_n];
+        let mut on_stack: Vec<bool> = vec![false; raw_n];
+        let mut tarjan_stack: Vec<u32> = Vec::new();
+        let mut call_stack: Vec<(u32, usize)> = Vec::new();
+        let mut best_scc: Vec<u32> = Vec::new();
+
+        for start in 0..raw_n as u32 {
+            if !in_keep[start as usize] || indices[start as usize] != u32::MAX {
+                continue;
+            }
+            indices[start as usize] = index_counter;
+            lowlink[start as usize] = index_counter;
+            index_counter += 1;
+            tarjan_stack.push(start);
+            on_stack[start as usize] = true;
+            call_stack.push((start, 0));
+
+            while let Some((v, next_i)) = call_stack.last_mut() {
+                let v_val = *v;
+                let idx_i = *next_i;
+                if idx_i < adj[v_val as usize].len() {
+                    let w = adj[v_val as usize][idx_i];
+                    *next_i += 1;
+                    if indices[w as usize] == u32::MAX {
+                        indices[w as usize] = index_counter;
+                        lowlink[w as usize] = index_counter;
+                        index_counter += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w as usize] = true;
+                        call_stack.push((w, 0));
+                    } else if on_stack[w as usize] {
+                        lowlink[v_val as usize] = lowlink[v_val as usize].min(indices[w as usize]);
+                    }
+                } else {
+                    if lowlink[v_val as usize] == indices[v_val as usize] {
+                        let mut comp = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w as usize] = false;
+                            comp.push(w);
+                            if w == v_val {
+                                break;
+                            }
+                        }
+                        if comp.len() > best_scc.len() {
+                            best_scc = comp;
+                        }
+                    }
+                    let finished = v_val;
+                    call_stack.pop();
+                    if let Some((parent, _)) = call_stack.last() {
+                        lowlink[*parent as usize] =
+                            lowlink[*parent as usize].min(lowlink[finished as usize]);
+                    }
+                }
+            }
+        }
+
+        if best_scc.len() >= 2 && best_scc.len() * 2 >= largest_count as usize {
+            in_keep.fill(false);
+            for nid in best_scc {
+                in_keep[nid as usize] = true;
+            }
+        }
+    }
+
+    // Keep crossing markers aligned with the pruned routable graph nodes
+    let mut kept_osm_ids: FxHashSet<i64> = FxHashSet::default();
+    for (&(osm_id, _side), &raw_idx) in &node_key_to_raw {
+        if in_keep[raw_idx as usize] {
+            kept_osm_ids.insert(osm_id);
+        }
+    }
+    crossings.retain(|c| kept_osm_ids.contains(&c.id));
+
+    let kept_node_count = in_keep.iter().filter(|&&b| b).count();
     let mut old_to_new: Vec<u32> = vec![u32::MAX; raw_n];
-    let mut node_lat: Vec<f64> = Vec::with_capacity(largest_count as usize);
-    let mut node_lon: Vec<f64> = Vec::with_capacity(largest_count as usize);
-    let mut node_elevation_m: Vec<f32> = Vec::with_capacity(largest_count as usize);
+    let mut node_lat: Vec<f64> = Vec::with_capacity(kept_node_count);
+    let mut node_lon: Vec<f64> = Vec::with_capacity(kept_node_count);
+    let mut node_elevation_m: Vec<f32> = Vec::with_capacity(kept_node_count);
     for i in 0..raw_n {
-        if raw_n == 0 || dsu.find(i as u32) == largest_root {
+        if in_keep[i] {
             let new_id = node_lat.len() as u32;
             old_to_new[i] = new_id;
             node_lat.push(raw_lat[i]);
@@ -1130,9 +1351,23 @@ fn load_offstreet_index(offstreet_files: &[String]) -> Option<OffstreetSpatialIn
                 continue;
             };
             let priority = prop_priority(&feat.properties);
-            let facility = prop_str(&feat.properties, "FACILITYTYPE", "None");
+            let mut facility = prop_str(&feat.properties, "FACILITYTYPE", "None");
             let bicycles = prop_str(&feat.properties, "BICYCLES", "Yes");
             let ebike = prop_str(&feat.properties, "EBIKE", "Yes");
+            let source_trail_type = prop_str(&feat.properties, "SOURCE_TRAIL_TYPE", "")
+                .trim()
+                .to_ascii_lowercase();
+            let source_bat_type = prop_str(&feat.properties, "SOURCE_BAT_TRAILTYPE", "")
+                .trim()
+                .to_ascii_lowercase();
+            // Promote official detached trail sidepaths (e.g. Broomfield Trail, SE Community Loop)
+            // so the routing engine conflates them to low-stress separated paths just like the display layer.
+            if facility == "Sidewalk"
+                && (source_trail_type == "detached sidewalk" || source_bat_type == "trail")
+                && !bicycles.eq_ignore_ascii_case("no")
+            {
+                facility = "Multi-Use Path".to_string();
+            }
             for line in extract_line_paths(&geom) {
                 for pair in line.windows(2) {
                     idx.add_segment(

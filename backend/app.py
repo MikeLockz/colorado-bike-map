@@ -1225,6 +1225,7 @@ class SpatialGridIndex:
         max_dist_meters=15.0,
         bearing_tolerance=30.0,
         use_source_priority=False,
+        deprioritize_facility_types=None,
     ):
         cell_x, cell_y = self._get_cell(lat, lon)
         candidates = []
@@ -1239,7 +1240,7 @@ class SpatialGridIndex:
             return None
             
         best_candidate = None
-        best_rank = (999999, float("inf"))
+        best_rank = (999999, 999999, float("inf"))
         checked_segments = set()
         
         for lat1, lon1, lat2, lon2, feat_idx, props, gis_bearing in candidates:
@@ -1255,7 +1256,12 @@ class SpatialGridIndex:
             if dist > max_dist_meters:
                 continue
             priority = int(props.get("SOURCE_PRIORITY") or 10) if use_source_priority else 10
-            rank = (priority, dist)
+            deprioritized = 0
+            if deprioritize_facility_types:
+                eff_fac = _effective_offstreet_facility(props)
+                if eff_fac in deprioritize_facility_types:
+                    deprioritized = 1
+            rank = (deprioritized, priority, dist)
             if rank < best_rank:
                 best_rank = rank
                 best_candidate = (props, dist)
@@ -1290,6 +1296,36 @@ def calculate_centroid(pts):
     Cy = Cy / (6 * A) + offset_y  # Latitude (y)
     return Cy, Cx  # Returns (lat, lon)
 
+def _parse_osm_layer(tags):
+    """Parse vertical OSM layer integer from layer/tunnel/bridge tags (matches Rust parse_osm_layer)."""
+    raw = str((tags or {}).get("layer") or "").strip()
+    if raw:
+        try:
+            val = float(raw.split(";")[0].strip())
+            if math.isfinite(val):
+                return int(val)
+        except ValueError:
+            pass
+    tunnel = str((tags or {}).get("tunnel") or "").strip().lower()
+    if tunnel in {"yes", "building_passage", "culvert", "underpass"}:
+        return -1
+    bridge = str((tags or {}).get("bridge") or "").strip().lower()
+    if bridge in {"yes", "viaduct", "boardwalk"}:
+        return 1
+    return 0
+
+
+def _is_grade_separated_way(tags):
+    """Return True for bridges, tunnels, or non-zero OSM layer ways."""
+    tunnel = str((tags or {}).get("tunnel") or "").strip().lower()
+    if tunnel in {"yes", "building_passage", "culvert", "underpass"}:
+        return True
+    bridge = str((tags or {}).get("bridge") or "").strip().lower()
+    if bridge in {"yes", "viaduct", "boardwalk"}:
+        return True
+    return _parse_osm_layer(tags) != 0
+
+
 def _is_golf_path_way(tags):
     """Return True for OSM golf course cart paths that should never be routed as bike infrastructure."""
     golf = str(tags.get("golf", "")).strip().lower()
@@ -1316,14 +1352,24 @@ def get_way_class_and_multiplier(tags, weights, way_nodes=None, safe_crossing_no
     if _is_golf_path_way(tags):
         return "blocked", 999999.0
 
-    highway = tags.get("highway", "")
+    highway = str(tags.get("highway", "")).strip().lower()
     cycleway = tags.get("cycleway", "")
     cycleway_left = tags.get("cycleway:left", "")
     cycleway_right = tags.get("cycleway:right", "")
     cycleway_both = tags.get("cycleway:both", "")
     sidewalk = tags.get("sidewalk", "")
-    bicycle = tags.get("bicycle", "")
-    
+    bicycle = str(tags.get("bicycle", "")).strip().lower()
+
+    # Explicitly prohibited or illegal ways must never leak into the routable graph.
+    if bicycle in {"no", "prohibited"}:
+        return "blocked", 999999.0
+    if highway in {"motorway", "motorway_link", "trunk", "trunk_link", "steps", "construction", "proposed"}:
+        return "blocked", 999999.0
+    if highway == "busway":
+        if bicycle in {"yes", "designated", "permissive"}:
+            return "busy_with_lane", weights.get("busy_with_lane", 5.0)
+        return "blocked", 999999.0
+
     # Check for crossings first
     is_crossing = (tags.get("footway") == "crossing" or tags.get("cycleway") == "crossing" or highway == "crossing")
     if is_crossing and way_nodes and safe_crossing_nodes is not None and node_highways is not None:
@@ -1347,10 +1393,6 @@ def get_way_class_and_multiplier(tags, weights, way_nodes=None, safe_crossing_no
         else:
             # Crosses a quiet street or footpath connector: comfortable
             return "crossing_safe", weights.get("crossing_safe", 1.0)
-
-    # Block motorways and trunks entirely
-    if highway in ["motorway", "motorway_link", "trunk", "trunk_link"]:
-        return "blocked", 999999.0
         
     # Check lanes count
     lanes_str = tags.get("lanes", "")
@@ -1563,6 +1605,27 @@ def has_nearby_stress_facility_for_edge(u, v, nodes, spatial_index, facility_typ
     return False
 
 
+PEDESTRIAN_ONLY_OFFSTREET_TYPES = {
+    "Sidewalk",
+    "Pedestrian Path",
+    "Pedestrian Overpass",
+    "Pedestrian Underpass",
+    "Plaza Path",
+}
+
+
+def _effective_offstreet_facility(props):
+    """Promote official detached trail sidepaths (e.g. Broomfield Trail) to Multi-Use Path."""
+    facility_type = (props.get("FACILITYTYPE", "None") or "None")
+    if facility_type == "Sidewalk":
+        source_trail_type = str(props.get("SOURCE_TRAIL_TYPE") or "").strip().lower()
+        source_bat_type = str(props.get("SOURCE_BAT_TRAILTYPE") or "").strip().lower()
+        bicycles = str(props.get("BICYCLES") or "Yes").strip().lower()
+        if (source_trail_type == "detached sidewalk" or source_bat_type == "trail") and bicycles != "no":
+            return "Multi-Use Path"
+    return facility_type
+
+
 def match_offstreet_for_edge(u, v, nodes, spatial_index):
     if not spatial_index or u not in nodes or v not in nodes:
         return "None", "Yes", "Yes"
@@ -1576,17 +1639,16 @@ def match_offstreet_for_edge(u, v, nodes, spatial_index):
         midpoint[0], midpoint[1], osm_bearing,
         max_dist_meters=15.0, bearing_tolerance=30.0,
         use_source_priority=True,
+        deprioritize_facility_types=PEDESTRIAN_ONLY_OFFSTREET_TYPES,
     )
     if match:
         props, dist = match
-        facility_type = props.get("FACILITYTYPE", "None") or "None"
+        facility_type = _effective_offstreet_facility(props)
 
         # Sidewalks and pedestrian paths run alongside roads and will naturally
         # snap onto the adjacent road edge. Their BICYCLES=No means the SIDEWALK
         # itself is ped-only — it must NOT block the road running next to it.
-        PEDESTRIAN_ONLY_TYPES = {"Sidewalk", "Pedestrian Path", "Pedestrian Overpass",
-                                  "Pedestrian Underpass", "Plaza Path"}
-        if facility_type in PEDESTRIAN_ONLY_TYPES:
+        if facility_type in PEDESTRIAN_ONLY_OFFSTREET_TYPES:
             return (facility_type, "Yes", "Yes")
 
         return (
@@ -1952,19 +2014,20 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                         node_highways[node_id] = set()
                     node_highways[node_id].add(highway)
 
-    # Pre-identify all ways that have lanes >= 4
+    # Pre-identify all ways that have lanes >= 4 and map arterial layers per OSM node
     four_lane_ways = {}
     four_lane_nodes = set()
     node_to_four_lane_ways = {}
     way_orientations = {}
+    node_arterial_layers = {}
     
     for element in data.get("elements", []):
         if element.get("type") == "way":
             way_id = element["id"]
             way_nodes = element.get("nodes", [])
             tags = element.get("tags", {})
-            highway = tags.get("highway", "")
-            if not highway or highway in ["motorway", "motorway_link", "trunk", "trunk_link"]:
+            highway = str(tags.get("highway", "")).strip().lower()
+            if not highway or highway in {"motorway", "motorway_link", "trunk", "trunk_link", "steps", "busway", "construction", "proposed"}:
                 continue
                 
             lanes_str = tags.get("lanes", "")
@@ -1997,6 +2060,17 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                 and lanes >= 2
                 and highway in {"primary", "primary_link", "secondary", "secondary_link"}
             )
+            if (
+                compute_is_major_from_tags(tags)
+                or lanes >= 4
+                or is_divided_arterial
+                or highway in {"primary", "primary_link", "secondary", "secondary_link"}
+            ):
+                art_layer = _parse_osm_layer(tags)
+                art_name = str(tags.get("name") or "").strip().lower()
+                for nid in way_nodes:
+                    node_arterial_layers.setdefault(nid, []).append((art_layer, highway, art_name))
+
             if lanes >= 4 or is_divided_arterial:
                 four_lane_ways[way_id] = tags
                 for nid in way_nodes:
@@ -2032,9 +2106,58 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                 continue
                 
             way_name = tags.get("name", "Unnamed Path")
+            way_name_lower = str(tags.get("name") or "").strip().lower()
             is_major_way = compute_is_major_from_tags(tags)
-            is_roadway = tags.get("highway", "") not in NON_ROADWAY_HIGHWAYS
+            way_highway = str(tags.get("highway", "")).strip().lower()
+            is_roadway = way_highway not in NON_ROADWAY_HIGHWAYS
+            way_layer = _parse_osm_layer(tags)
+            way_grade_sep = _is_grade_separated_way(tags)
+            way_surface = str(tags.get("surface") or "").strip().lower()
+            way_unpaved = way_surface in {
+                "dirt",
+                "gravel",
+                "unpaved",
+                "ground",
+                "earth",
+                "rock",
+                "grass",
+                "sand",
+                "mud",
+                "fine_gravel",
+                "compacted",
+                "woodchips",
+            }
             bike_route_network, bike_route_name = _extract_way_bike_route(tags)
+
+            def _needs_layer_isolation(nid, is_endpoint=False):
+                if way_layer == 0:
+                    return False
+                arts = node_arterial_layers.get(nid)
+                if not arts:
+                    return False
+                if is_roadway and is_endpoint:
+                    # Ground-level portal abutment of the same named road (even if a ramp joins here)
+                    if way_name_lower and any(
+                        al == 0 and an == way_name_lower for al, _, an in arts
+                    ):
+                        return False
+                    # Elevated non-ramp roadway bridge terminating at a ground-level arterial junction
+                    if (
+                        way_layer > 0
+                        and way_highway not in {"service", "primary_link", "secondary_link", "tertiary_link"}
+                        and all(al == 0 for al, _, _ in arts)
+                    ):
+                        return False
+                for art_layer, art_hw, art_name in arts:
+                    if art_layer == way_layer:
+                        continue
+                    if is_roadway and (
+                        (way_name_lower and art_name and way_name_lower == art_name)
+                        or (not way_name_lower and not art_name and way_highway == art_hw)
+                    ):
+                        continue
+                    return True
+                return False
             
             if way_id in four_lane_ways:
                 # Reconstruct parallel sides for 4+ lane way (only if not blocked)
@@ -2100,17 +2223,29 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
 
                             direction = _bike_edge_direction(tags, edge_infra_type, facility_type)
                             is_crossing_edge = edge_infra_type in {"crossing_safe", "crossing_unsafe"}
+                            is_sep_path = (
+                                (
+                                    edge_infra_type == "separated_path"
+                                    or offstreet_type in OFFSTREET_MULTIUSE_TYPES
+                                )
+                                and offstreet_type != "Soft Surface Trail"
+                                and not way_unpaved
+                            )
                             fwd_grade, fwd_gain = compute_smoothed_edge_grade(
                                 nodes[u].get("elevation_m"),
                                 nodes[v].get("elevation_m"),
                                 dist,
                                 is_crossing=is_crossing_edge,
+                                is_grade_separated=way_grade_sep,
+                                is_separated_path=is_sep_path,
                             )
                             rev_grade, rev_gain = compute_smoothed_edge_grade(
                                 nodes[v].get("elevation_m"),
                                 nodes[u].get("elevation_m"),
                                 dist,
                                 is_crossing=is_crossing_edge,
+                                is_grade_separated=way_grade_sep,
+                                is_separated_path=is_sep_path,
                             )
                             base_edge_attrs = dict(
                                 weight=weight,
@@ -2199,14 +2334,19 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                                        tags=nodes[nid].get("tags", {}))
             else:
                 # For other streets, connect to side1 or side2 if they touch a 4+ lane node
-                for i in range(len(way_nodes) - 1):
+                n_way_nodes = len(way_nodes)
+                for i in range(n_way_nodes - 1):
                     u = way_nodes[i]
                     v = way_nodes[i+1]
                     if u in nodes and v in nodes:
                         u_name = u
                         v_name = v
+                        u_is_endpoint = (i == 0)
+                        v_is_endpoint = (i + 1 == n_way_nodes - 1)
                         
-                        if u in four_lane_nodes:
+                        if _needs_layer_isolation(u, u_is_endpoint):
+                            u_name = f"{u}_L{way_layer}"
+                        elif u in four_lane_nodes:
                             parent_way_id = list(node_to_four_lane_ways[u])[0]
                             orientation = way_orientations[parent_way_id]
                             if orientation == "NS":
@@ -2220,7 +2360,9 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                                 else:
                                     u_name = f"{u}_side2"
                                     
-                        if v in four_lane_nodes:
+                        if _needs_layer_isolation(v, v_is_endpoint):
+                            v_name = f"{v}_L{way_layer}"
+                        elif v in four_lane_nodes:
                             parent_way_id = list(node_to_four_lane_ways[v])[0]
                             orientation = way_orientations[parent_way_id]
                             if orientation == "NS":
@@ -2283,17 +2425,29 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                         
                         direction = _bike_edge_direction(tags, edge_infra_type, facility_type)
                         is_crossing_edge = edge_infra_type in {"crossing_safe", "crossing_unsafe"}
+                        is_sep_path = (
+                            (
+                                edge_infra_type == "separated_path"
+                                or offstreet_type in OFFSTREET_MULTIUSE_TYPES
+                            )
+                            and offstreet_type != "Soft Surface Trail"
+                            and not way_unpaved
+                        )
                         fwd_grade, fwd_gain = compute_smoothed_edge_grade(
                             nodes[u].get("elevation_m"),
                             nodes[v].get("elevation_m"),
                             dist,
                             is_crossing=is_crossing_edge,
+                            is_grade_separated=way_grade_sep,
+                            is_separated_path=is_sep_path,
                         )
                         rev_grade, rev_gain = compute_smoothed_edge_grade(
                             nodes[v].get("elevation_m"),
                             nodes[u].get("elevation_m"),
                             dist,
                             is_crossing=is_crossing_edge,
+                            is_grade_separated=way_grade_sep,
+                            is_separated_path=is_sep_path,
                         )
                         base_edge_attrs = dict(
                             weight=weight,
@@ -2317,10 +2471,16 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                         if direction in ("both", "reverse"):
                             G.add_edge(v_name, u_name, **dict(base_edge_attrs, grade_pct=rev_grade, elevation_gain_m=rev_gain))
 
-    # Get largest connected component to ensure routes are reachable
+    # Get largest weakly connected component, then prune dead-end one-way sink/source traps
+    # by taking the largest strongly connected component when a dominant SCC exists.
     if len(G) > 0:
         largest_cc = max(nx.weakly_connected_components(G), key=len)
-        G_connected = G.subgraph(largest_cc).copy()
+        G_wcc = G.subgraph(largest_cc)
+        largest_scc = max(nx.strongly_connected_components(G_wcc), key=len)
+        if len(largest_scc) >= 2 and len(largest_scc) * 2 >= len(largest_cc):
+            G_connected = G_wcc.subgraph(largest_scc).copy()
+        else:
+            G_connected = G_wcc.copy()
         print(f"Graph loaded successfully for {region_id}: {G_connected.number_of_nodes()} nodes, {G_connected.number_of_edges()} edges.")
     else:
         G_connected = G
@@ -2638,13 +2798,70 @@ _BIKE_ROUTE_GENERIC_LABELS = {
     "field",
 }
 
+_BIKE_ROUTE_JUNK_EXACT = {
+    "",
+    "<null>",
+    "null",
+    "none",
+    "nil",
+    "n/a",
+    "na",
+    "not applicable",
+    "unknown",
+    "unnamed",
+    "unnamed path",
+    "unnamed trail",
+    "unnamed street",
+    "unnamed route",
+    "unnamed road",
+    "tbd",
+    "todo",
+    "test",
+    "temp",
+    "do not add",
+    "do not add to sea",
+    "no name",
+    "noname",
+    "other",
+    "misc",
+    "error",
+    "undefined",
+    "nan",
+    "-",
+    "--",
+    "?",
+    "???",
+}
+
+_BIKE_ROUTE_JUNK_RE = re.compile(
+    r"(^\s*[\d_\-#./]+\s*$"
+    r"|\ufffd"
+    r"|\?\?+"
+    r"|^\s*(not\s+applicable|n/?a|null|none|unnamed\b|do\s+not\s+add)\b"
+    r"|[<>{}\[\]|\\])",
+    re.IGNORECASE,
+)
+
 _BIKE_ROUTE_ACRONYMS = {"us": "US", "sh": "SH", "co": "CO", "lobo": "LoBo", "nw": "NW", "ne": "NE", "sw": "SW", "se": "SE"}
+
+
+def _is_junk_bike_route_name(text):
+    """Return True for placeholder, null, or junk GIS name strings."""
+    cleaned = " ".join(str(text or "").strip().split())
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    if low in _BIKE_ROUTE_JUNK_EXACT:
+        return True
+    if _BIKE_ROUTE_JUNK_RE.search(cleaned):
+        return True
+    return False
 
 
 def _format_bike_route_label(raw_name):
     """Return a clean title-cased label for map display, or '' for generic/placeholder names."""
     text = " ".join(str(raw_name or "").strip().split())
-    if not text:
+    if _is_junk_bike_route_name(text):
         return ""
     low = text.lower()
     if low in _BIKE_ROUTE_GENERIC_LABELS:
@@ -3538,12 +3755,151 @@ def grouped_bike_route_geojson(features):
 BIKE_ROUTE_ONSTREET_CATEGORIES = {"lanes", "protected", "designated"}
 BIKE_ROUTE_EXCLUDED_CITY_PATH_TYPES = {"Sidewalk", "Pedestrian Path"}
 BIKE_ROUTE_DEDUPE_PATHS_RADIUS_M = 10.0
+BIKE_ROUTE_DEDUPE_REGIONAL_PATHS_RADIUS_M = 15.0
 BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT = 0.72
 BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M = 25.0
 BIKE_ROUTE_DEDUPE_SIDEWALK_RADIUS_M = 6.0
 BIKE_ROUTE_DEDUPE_SAMPLE_STEP_M = 10.0
 BIKE_ROUTE_DEDUPE_MIN_SUPPRESS_M = 22.0
 BIKE_ROUTE_DEDUPE_MIN_KEEP_M = 15.0
+BIKE_ROUTE_MIN_LINE_LENGTH_M = 2.0
+BIKE_ROUTE_HAIRPIN_DOT_THRESHOLD = -0.985
+BIKE_ROUTE_HAIRPIN_MAX_LEG_M = 75.0
+BIKE_ROUTE_HAIRPIN_MAX_LATERAL_OFFSET_M = 2.5
+
+
+def _normalize_bike_route_line(
+    line,
+    *,
+    min_length_m=BIKE_ROUTE_MIN_LINE_LENGTH_M,
+    hairpin_dot_threshold=BIKE_ROUTE_HAIRPIN_DOT_THRESHOLD,
+    max_hairpin_leg_m=BIKE_ROUTE_HAIRPIN_MAX_LEG_M,
+    max_hairpin_lateral_offset_m=BIKE_ROUTE_HAIRPIN_MAX_LATERAL_OFFSET_M,
+):
+    """Sanitize a raw GIS polyline before deduplication and tile generalization.
+
+    - Drops consecutive duplicate vertices
+    - Unwinds 170°+ folded-back hairpin spike vertices whose shorter leg retraces within
+      `max_hairpin_lateral_offset_m` (preserving genuine wider trail switchbacks and anchors)
+    - Drops degenerate micro-slivers shorter than `min_length_m`
+    """
+    if not isinstance(line, list) or len(line) < 2:
+        return []
+
+    pts = []
+    for raw in line:
+        if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+            continue
+        lon, lat = float(raw[0]), float(raw[1])
+        if not (math.isfinite(lon) and math.isfinite(lat)):
+            continue
+        if pts and abs(lon - pts[-1][0]) < 1e-7 and abs(lat - pts[-1][1]) < 1e-7:
+            continue
+        pts.append([lon, lat])
+
+    if len(pts) < 2:
+        return []
+
+    # Iteratively unwind folded-back hairpin spikes (dot <= -0.985, >= 170°, narrow retracement offset)
+    if len(pts) >= 3:
+        scale_x = 111320.0 * math.cos(math.radians(pts[0][1]))
+        i = 1
+        while i < len(pts) - 1:
+            ax, ay = pts[i - 1]
+            bx, by = pts[i]
+            cx, cy = pts[i + 1]
+            v1x, v1y = (bx - ax) * scale_x, (by - ay) * 110540.0
+            v2x, v2y = (cx - bx) * scale_x, (cy - by) * 110540.0
+            l1 = math.hypot(v1x, v1y)
+            l2 = math.hypot(v2x, v2y)
+            if l1 >= 1.0 and l2 >= 1.0 and min(l1, l2) <= max_hairpin_leg_m:
+                dot = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                if dot <= hairpin_dot_threshold:
+                    lateral_offset_m = min(l1, l2) * math.sqrt(max(0.0, 1.0 - dot * dot))
+                    if lateral_offset_m <= max_hairpin_lateral_offset_m:
+                        pts.pop(i)
+                        # Remove consecutive duplicate if A and C coincide
+                        if (
+                            i < len(pts)
+                            and abs(pts[i][0] - pts[i - 1][0]) < 1e-7
+                            and abs(pts[i][1] - pts[i - 1][1]) < 1e-7
+                        ):
+                            pts.pop(i)
+                        i = max(1, i - 1)
+                        continue
+            i += 1
+
+    # Handle pure 3-point exact out-and-back retracement [A, B, A] of any length (e.g. doubled loop edge)
+    if len(pts) == 3:
+        scale_x = 111320.0 * math.cos(math.radians(pts[0][1]))
+        ax, ay = pts[0]
+        bx, by = pts[1]
+        cx, cy = pts[2]
+        v1x, v1y = (bx - ax) * scale_x, (by - ay) * 110540.0
+        v2x, v2y = (cx - bx) * scale_x, (cy - by) * 110540.0
+        l1 = math.hypot(v1x, v1y)
+        l2 = math.hypot(v2x, v2y)
+        ac = math.hypot((cx - ax) * scale_x, (cy - ay) * 110540.0)
+        if l1 >= 1.0 and l2 >= 1.0 and (v1x * v2x + v1y * v2y) / (l1 * l2) <= -0.995 and ac < 1.5:
+            pts = [pts[0], pts[1]]
+
+    if len(pts) < 2:
+        return []
+    if min_length_m > 0.0 and _bike_polyline_length_m(pts) < min_length_m:
+        return []
+    return pts
+
+
+def _canonical_bike_line_key(line):
+    """Order-invariant canonical coordinate key (6-decimal precision) for exact duplicate detection."""
+    fwd = tuple((round(float(p[0]), 6), round(float(p[1]), 6)) for p in line)
+    rev = fwd[::-1]
+    return fwd if fwd <= rev else rev
+
+
+def _deduplicate_exact_bike_route_candidates(candidates):
+    """Remove exact duplicate LineStrings, preserving the highest-authority/best-tagged feature."""
+    category_rank = {
+        "featured": 0,
+        "protected": 1,
+        "paths": 2,
+        "lanes": 3,
+        "designated": 4,
+        "connectors": 5,
+    }
+    subtype_rank = {
+        "paved": 0,
+        "sidepath": 1,
+        "soft": 2,
+        "": 3,
+        "crosswalk": 4,
+    }
+
+    def _quality_key(item):
+        return (
+            int(item.get("eff_priority", 50)),
+            0 if item.get("featured_route") else 1,
+            0 if item.get("label_name") else 1,
+            category_rank.get(item.get("category", ""), 9),
+            subtype_rank.get(item.get("path_subtype", ""), 9),
+            str(item.get("source_region", "")),
+        )
+
+    best_by_key = {}
+    order = []
+    for item in candidates:
+        line = item.get("line") or []
+        if len(line) < 2:
+            continue
+        is_loop = item.get("source_region") == "official_loop"
+        key = (is_loop, _canonical_bike_line_key(line))
+        existing = best_by_key.get(key)
+        if existing is None:
+            best_by_key[key] = item
+            order.append(key)
+        elif _quality_key(item) < _quality_key(existing):
+            best_by_key[key] = item
+    return [best_by_key[k] for k in order]
 
 
 class _NamedTrailSpatialGrid:
@@ -3626,14 +3982,15 @@ class _NamedTrailSpatialGrid:
 
 
 class _BikeRouteSpatialGrid:
-    """Lightweight uniform lat/lon grid with tangent vectors for priority-aware polyline deduplication."""
+    """Lightweight uniform lat/lon grid with segment projection for priority-aware polyline deduplication."""
 
     def __init__(self, cell_deg=0.00035):
         self.cell_deg = cell_deg
         self.inv_cell = 1.0 / cell_deg
         self.cells = {}
+        self.max_seg_len_m = 0.0
 
-    def add_line(self, line, step_m=8.0):
+    def add_line(self, line, step_m=15.0):
         if not line or len(line) < 2:
             return
         cos_lat = math.cos(math.radians(float(line[0][1])))
@@ -3646,46 +4003,71 @@ class _BikeRouteSpatialGrid:
             dx_m = (bx - ax) * scale_x
             dy_m = (by - ay) * 111320.0
             dist = math.hypot(dx_m, dy_m)
-            tx, ty = (dx_m / dist, dy_m / dist) if dist > 1e-6 else (0.0, 0.0)
+            if dist <= 1e-6:
+                continue
+            tx, ty = dx_m / dist, dy_m / dist
             steps = max(1, int(math.ceil(dist / step_m)))
-            for k in range(steps + 1):
-                t = k / steps
-                x = ax + (bx - ax) * t
-                y = ay + (by - ay) * t
-                key = (int(math.floor(x * inv_cell)), int(math.floor(y * inv_cell)))
+            sub_len = dist / steps
+            if sub_len > self.max_seg_len_m:
+                self.max_seg_len_m = sub_len
+            for k in range(steps):
+                t0 = k / steps
+                t1 = (k + 1) / steps
+                x0 = ax + (bx - ax) * t0
+                y0 = ay + (by - ay) * t0
+                x1 = ax + (bx - ax) * t1
+                y1 = ay + (by - ay) * t1
+                mx = 0.5 * (x0 + x1)
+                my = 0.5 * (y0 + y1)
+                key = (int(math.floor(mx * inv_cell)), int(math.floor(my * inv_cell)))
+                entry = (x0, y0, tx, ty, sub_len)
                 bucket = cells.get(key)
                 if bucket is None:
-                    cells[key] = [(x, y, tx, ty)]
+                    cells[key] = [entry]
                 else:
-                    bucket.append((x, y, tx, ty))
+                    bucket.append(entry)
 
-    def has_point_within(self, lon, lat, radius_m, cos_lat, tx=None, ty=None, min_alignment=0.0):
+    def has_point_within(
+        self,
+        lon,
+        lat,
+        radius_m,
+        cos_lat,
+        tx=None,
+        ty=None,
+        min_alignment=0.0,
+        end_slack_m=None,
+    ):
         if not self.cells:
             return False
         scale_x = 111320.0 * cos_lat
-        r_lat = radius_m / 111320.0
-        r_lon = radius_m / scale_x if scale_x > 0 else r_lat
+        slack = float(radius_m) if end_slack_m is None else float(end_slack_m)
+        search_r = radius_m + 0.5 * max(self.max_seg_len_m, 15.0) + max(slack, 2.0)
+        r_lat = search_r / 111320.0
+        r_lon = search_r / scale_x if scale_x > 0 else r_lat
         inv_cell = self.inv_cell
         cx0 = int(math.floor((lon - r_lon) * inv_cell))
         cx1 = int(math.floor((lon + r_lon) * inv_cell))
         cy0 = int(math.floor((lat - r_lat) * inv_cell))
         cy1 = int(math.floor((lat + r_lat) * inv_cell))
-        r2 = radius_m * radius_m
         check_align = min_alignment > 0.0 and tx is not None and ty is not None
         cells = self.cells
         for cx in range(cx0, cx1 + 1):
             for cy in range(cy0, cy1 + 1):
-                pts = cells.get((cx, cy))
-                if not pts:
+                segs = cells.get((cx, cy))
+                if not segs:
                     continue
-                for px, py, ptx, pty in pts:
-                    dx = (px - lon) * scale_x
-                    dy = (py - lat) * 111320.0
-                    if dx * dx + dy * dy <= r2:
-                        if not check_align or (ptx == 0.0 and pty == 0.0):
-                            return True
-                        if abs(tx * ptx + ty * pty) >= min_alignment:
-                            return True
+                for x0, y0, ptx, pty, seg_len in segs:
+                    if check_align and abs(tx * ptx + ty * pty) < min_alignment:
+                        continue
+                    vx = (lon - x0) * scale_x
+                    vy = (lat - y0) * 111320.0
+                    perp = abs(vx * (-pty) + vy * ptx)
+                    if perp > radius_m:
+                        continue
+                    along = vx * ptx + vy * pty
+                    if -slack <= along <= seg_len + slack:
+                        return True
         return False
 
 
@@ -3697,12 +4079,14 @@ def _clip_line_against_grid(
     min_suppress_m=BIKE_ROUTE_DEDUPE_MIN_SUPPRESS_M,
     min_keep_m=BIKE_ROUTE_DEDUPE_MIN_KEEP_M,
     min_alignment=0.0,
+    end_slack_m=2.5,
 ):
     """Clip portions of `line` covered within `radius_m` by higher-priority `grid`.
 
     When `min_alignment > 0`, only segments roughly parallel (`|dot(t1, t2)| >= min_alignment`)
     to the higher-priority geometry are treated as duplicates, preserving switchback curves,
-    angled approaches, and T-junctions.
+    angled approaches, and T-junctions. Tight `end_slack_m` prevents opening gaps across
+    jurisdiction seams when a higher-authority trail ends and a lower-authority trail continues.
     """
     if not line or len(line) < 2 or not grid.cells:
         return [line] if line and len(line) >= 2 else []
@@ -3737,6 +4121,7 @@ def _clip_line_against_grid(
             tx=d[0],
             ty=d[1],
             min_alignment=min_alignment,
+            end_slack_m=end_slack_m,
         )
         for a, b, d in zip(sub_pts, sub_pts[1:], seg_dirs)
     ]
@@ -3785,8 +4170,74 @@ def _clip_line_against_grid(
     return runs
 
 
+def _harmonize_seam_bridge_subtypes(items, max_bridge_len_m=250.0, snap_m=7.5):
+    """Prevent barber-pole style flicker when a short lower-authority regional path segment
+    bridges a gap between two higher-authority path segments of the same path_subtype."""
+    path_idxs = [i for i, it in enumerate(items) if it.get("category") == "paths" and len(it.get("line") or []) >= 2]
+    if len(path_idxs) < 3:
+        return items
+
+    inv = 1.0 / 0.00025
+    ep_grid = {}
+    for idx in path_idxs:
+        line = items[idx]["line"]
+        for pt in (line[0], line[-1]):
+            lon, lat = float(pt[0]), float(pt[1])
+            key = (int(math.floor(lon * inv)), int(math.floor(lat * inv)))
+            ep_grid.setdefault(key, []).append((lon, lat, idx))
+
+    subtype_to_fac = {
+        "sidepath": "Sidepath",
+        "paved": "Multi-Use Path",
+        "soft": "Soft Surface Trail",
+    }
+
+    for idx in path_idxs:
+        item = items[idx]
+        prio = int(item.get("eff_priority", 50))
+        if prio <= 10:
+            continue
+        line = item["line"]
+        if _bike_polyline_length_m(line) > max_bridge_len_m:
+            continue
+        cur_sub = item.get("path_subtype") or ""
+        if not cur_sub:
+            continue
+
+        end_subtypes = []
+        for pt in (line[0], line[-1]):
+            lon, lat = float(pt[0]), float(pt[1])
+            scale_x = 111320.0 * math.cos(math.radians(lat))
+            r2 = snap_m * snap_m
+            cx, cy = int(math.floor(lon * inv)), int(math.floor(lat * inv))
+            best = None
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for px, py, o_idx in ep_grid.get((cx + dx, cy + dy), ()):
+                        if o_idx == idx:
+                            continue
+                        o_item = items[o_idx]
+                        o_prio = int(o_item.get("eff_priority", 50))
+                        if o_prio >= prio:
+                            continue
+                        d2 = ((px - lon) * scale_x) ** 2 + ((py - lat) * 110540.0) ** 2
+                        if d2 <= r2:
+                            rank = (o_prio, d2)
+                            if best is None or rank < best[0]:
+                                best = (rank, o_item.get("path_subtype") or "")
+            end_subtypes.append(best[1] if best is not None else None)
+
+        if end_subtypes[0] and end_subtypes[0] == end_subtypes[1] and end_subtypes[0] != cur_sub:
+            target_sub = end_subtypes[0]
+            item["path_subtype"] = target_sub
+            if target_sub in subtype_to_fac:
+                item["facility_type"] = subtype_to_fac[target_sub]
+    return items
+
+
 def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
     """Suppress lower-priority overlapping GIS segments while preserving unique coverage and curves."""
+    candidates = _deduplicate_exact_bike_route_candidates(candidates)
     onstreet_grid = _BikeRouteSpatialGrid()
     paths_grid = _BikeRouteSpatialGrid()
     kept = []
@@ -3802,11 +4253,16 @@ def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
             eff_priority = item["eff_priority"]
 
             if category == "paths":
+                path_dedupe_radius = (
+                    BIKE_ROUTE_DEDUPE_REGIONAL_PATHS_RADIUS_M
+                    if eff_priority >= 30
+                    else BIKE_ROUTE_DEDUPE_PATHS_RADIUS_M
+                )
                 surviving = (
                     _clip_line_against_grid(
                         line,
                         paths_grid,
-                        BIKE_ROUTE_DEDUPE_PATHS_RADIUS_M,
+                        path_dedupe_radius,
                         min_alignment=BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT,
                     )
                     if paths_grid.cells
@@ -3825,8 +4281,11 @@ def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
                         )
                     surviving = filtered
                 for seg in surviving:
-                    kept.append({**item, "line": seg})
-                    tier_kept_paths.append(seg)
+                    norm_seg = _normalize_bike_route_line(seg)
+                    if not norm_seg:
+                        continue
+                    kept.append({**item, "line": norm_seg})
+                    tier_kept_paths.append(norm_seg)
             elif category in BIKE_ROUTE_ONSTREET_CATEGORIES:
                 surviving = (
                     _clip_line_against_grid(line, onstreet_grid, BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M)
@@ -3834,25 +4293,30 @@ def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
                     else [line]
                 )
                 for seg in surviving:
-                    kept.append({**item, "line": seg})
-                    tier_kept_onstreet.append(seg)
+                    norm_seg = _normalize_bike_route_line(seg)
+                    if not norm_seg:
+                        continue
+                    kept.append({**item, "line": norm_seg})
+                    tier_kept_onstreet.append(norm_seg)
             else:
-                kept.append(item)
+                norm_seg = _normalize_bike_route_line(line)
+                if norm_seg:
+                    kept.append({**item, "line": norm_seg})
 
         for seg in tier_kept_onstreet:
             onstreet_grid.add_line(seg)
         for seg in tier_kept_paths:
             paths_grid.add_line(seg)
 
-    return kept
+    return _harmonize_seam_bridge_subtypes(_deduplicate_exact_bike_route_candidates(kept))
 
 
 def _clean_bike_route_name(*candidates, fallback="Unnamed Route"):
     for raw in candidates:
         if raw is None:
             continue
-        text = str(raw).strip()
-        if text and text.lower() not in {"unknown", "none", "null", "n/a"}:
+        text = " ".join(str(raw).strip().split())
+        if not _is_junk_bike_route_name(text):
             return text
     return fallback
 
@@ -3892,6 +4356,11 @@ def _load_official_loop_candidates(config):
                             for pt in line
                         ):
                             continue
+                    norm_loop_line = _normalize_bike_route_line(
+                        [[float(pt[0]), float(pt[1])] for pt in line if len(pt) >= 2]
+                    )
+                    if not norm_loop_line:
+                        continue
                     loop_candidates.append({
                         "eff_priority": 5,
                         "category": "featured",
@@ -3903,7 +4372,7 @@ def _load_official_loop_candidates(config):
                         "featured_tier": spec["tier"],
                         "featured_color": spec["color"],
                         "source_region": "official_loop",
-                        "line": [[float(pt[0]), float(pt[1])] for pt in line if len(pt) >= 2],
+                        "line": norm_loop_line,
                     })
         except Exception as exc:
             print(f"Error loading official loop {slug} ({os.path.basename(path)}): {exc}")
@@ -3971,7 +4440,8 @@ def build_bike_routes_geojson(
                 label_name = _format_bike_route_label(name)
                 width_ft = _parse_bike_width_ft(props.get("WIDTH_FT"))
                 for line in bike_route_geometry_paths(geom):
-                    if isinstance(line, list) and len(line) >= 2:
+                    norm_line = _normalize_bike_route_line(line)
+                    if norm_line:
                         candidates.append({
                             "eff_priority": eff_priority,
                             "category": category,
@@ -3984,7 +4454,7 @@ def build_bike_routes_geojson(
                             "featured_color": "",
                             "width_ft": width_ft,
                             "source_region": source_region,
-                            "line": line,
+                            "line": norm_line,
                         })
         except Exception as e:
             print(f"Error compiling stress routes for {region_id} ({os.path.basename(stress_file)}): {e}")
@@ -4068,7 +4538,11 @@ def build_bike_routes_geojson(
                         else:
                             eff_priority = priority
                     else:
-                        eff_priority = priority
+                        # Clear agency authority hierarchy: local city (10) > county (20) > DRCOG (30) > COTREX (40)
+                        if source_region == "cotrex":
+                            eff_priority = max(priority, 40)
+                        else:
+                            eff_priority = priority
 
                 name = _clean_bike_route_name(props.get("NAME"), props.get("STREETNAME"), fallback="Unnamed Path")
                 label_name = _format_bike_route_label(name)
@@ -4076,9 +4550,10 @@ def build_bike_routes_geojson(
                 width_ft = _parse_bike_width_ft(props.get("WIDTH_FT"))
 
                 for line in bike_route_geometry_paths(geom):
-                    if isinstance(line, list) and len(line) >= 2:
+                    norm_line = _normalize_bike_route_line(line)
+                    if norm_line:
                         if category == "paths" and (label_name or featured):
-                            named_trail_grid.add_line(line, label_name, featured)
+                            named_trail_grid.add_line(norm_line, label_name, featured)
                         candidates.append({
                             "eff_priority": eff_priority,
                             "category": category,
@@ -4091,7 +4566,7 @@ def build_bike_routes_geojson(
                             "featured_color": featured["color"] if featured else "",
                             "width_ft": width_ft,
                             "source_region": source_region,
-                            "line": line,
+                            "line": norm_line,
                         })
         except Exception as e:
             print(f"Error compiling off-street routes for {region_id} ({os.path.basename(offstreet_file)}): {e}")
@@ -5638,9 +6113,20 @@ def get_crossings():
     nodes = nodes_by_region.get(region_id) or nodes_by_region.get(UNIFIED_GRAPH_ID, {})
     four_lane_nodes = four_lane_nodes_by_region.get(region_id) or four_lane_nodes_by_region.get(UNIFIED_GRAPH_ID, set())
     safe_crossing_nodes = safe_crossings_by_region.get(region_id) or safe_crossings_by_region.get(UNIFIED_GRAPH_ID, set())
+    kept_osm_ids = None
+    if graph is not None:
+        kept_osm_ids = set()
+        for gn in graph.nodes():
+            base = str(gn).split("_", 1)[0]
+            try:
+                kept_osm_ids.add(int(base))
+            except ValueError:
+                kept_osm_ids.add(gn)
     
     crossings_list = []
     for nid, ndata in nodes.items():
+        if kept_osm_ids is not None and nid not in kept_osm_ids:
+            continue
         tags = ndata.get("tags", {})
         highway = tags.get("highway", "")
         if highway == "crossing" or highway == "traffic_signals":

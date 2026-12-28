@@ -7,7 +7,10 @@ pub const ELEVATION_HEADER_BYTES: usize = 60;
 pub const ELEVATION_NODATA_U16: u16 = 65535;
 
 pub const GRADE_MIN_EFFECTIVE_LENGTH_M: f64 = 15.0;
-pub const GRADE_MAX_ABS_PCT: f64 = 25.0;
+pub const GRADE_MIN_EFFECTIVE_LENGTH_PATH_M: f64 = 25.0;
+pub const GRADE_MAX_ABS_PCT: f64 = 18.0;
+pub const GRADE_MAX_SEPARATED_PATH_PCT: f64 = 10.0;
+pub const GRADE_MAX_GRADE_SEPARATED_PCT: f64 = 5.0;
 
 #[derive(Debug, Clone)]
 pub struct ElevationGrid {
@@ -140,13 +143,31 @@ pub fn compute_smoothed_edge_grade(
     elev_v: f32,
     length_m: f64,
     is_crossing: bool,
+    is_grade_separated: bool,
+    is_separated_path: bool,
 ) -> (f32, f32) {
     if is_crossing || !elev_u.is_finite() || !elev_v.is_finite() || length_m <= 0.0 || !length_m.is_finite() {
         return (0.0, 0.0);
     }
     let dz = (elev_v as f64) - (elev_u as f64);
-    let effective_run = length_m.max(GRADE_MIN_EFFECTIVE_LENGTH_M);
-    let grade_pct = ((dz / effective_run) * 100.0).clamp(-GRADE_MAX_ABS_PCT, GRADE_MAX_ABS_PCT);
-    let gain_m = if dz > 0.0 { dz } else { 0.0 };
+    let min_run = if is_grade_separated || is_separated_path {
+        GRADE_MIN_EFFECTIVE_LENGTH_PATH_M
+    } else {
+        GRADE_MIN_EFFECTIVE_LENGTH_M
+    };
+    let effective_run = length_m.max(min_run);
+    let max_grade = if is_grade_separated {
+        GRADE_MAX_GRADE_SEPARATED_PCT
+    } else if is_separated_path {
+        GRADE_MAX_SEPARATED_PATH_PCT
+    } else {
+        GRADE_MAX_ABS_PCT
+    };
+    let grade_pct = ((dz / effective_run) * 100.0).clamp(-max_grade, max_grade);
+    let gain_m = if dz > 0.0 {
+        dz.min((effective_run * max_grade) / 100.0)
+    } else {
+        0.0
+    };
     (grade_pct as f32, gain_m as f32)
 }
