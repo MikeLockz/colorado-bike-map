@@ -10,6 +10,7 @@ use std::f64::consts::PI;
 
 #[derive(Debug, Clone)]
 pub struct RouteSegment {
+    pub leg_index: usize,
     pub coords: [[f64; 2]; 2],
     pub infra_type: String,
     pub name: String,
@@ -28,8 +29,20 @@ pub struct RouteSegment {
 }
 
 #[derive(Debug, Clone)]
+pub struct RouteLeg {
+    pub leg_index: usize,
+    pub segment_start: usize,
+    pub segment_end: usize,
+    pub distance_meters: f64,
+    pub total_weight: f64,
+    pub start_snap_dist_meters: f64,
+    pub end_snap_dist_meters: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct RouteResult {
     pub segments: Vec<RouteSegment>,
+    pub legs: Vec<RouteLeg>,
     pub total_length_meters: f64,
     pub total_weight: f64,
     pub start_node_dist_meters: f64,
@@ -237,13 +250,17 @@ pub fn route_through_points(
     }
 
     let mut segments = Vec::new();
+    let mut legs = Vec::with_capacity(snapped.len().saturating_sub(1));
     let mut total_length = 0.0;
     let mut total_weight = 0.0;
 
-    for leg in snapped.windows(2) {
+    for (leg_index, leg) in snapped.windows(2).enumerate() {
         let src = leg[0].0;
         let dst = leg[1].0;
         let edge_indices = astar_edge_path(graph, src, dst, weights).ok_or(RouteError::NoPath)?;
+        let segment_start = segments.len();
+        let mut leg_length = 0.0;
+        let mut leg_weight = 0.0;
         for edge_idx in edge_indices {
             let e = &graph.edges[edge_idx];
             let (multiplier, cost) = compute_edge_cost(
@@ -258,6 +275,8 @@ pub fn route_through_points(
                 e.bike_route_code,
                 weights,
             );
+            leg_length += e.length;
+            leg_weight += cost;
             total_length += e.length;
             total_weight += cost;
             let raw_start_e = graph
@@ -286,6 +305,7 @@ pub fn route_through_points(
                 .cloned()
                 .unwrap_or_default();
             segments.push(RouteSegment {
+                leg_index,
                 coords: [
                     [
                         graph.node_lat[e.source as usize],
@@ -320,10 +340,21 @@ pub fn route_through_points(
                 bike_route_name,
             });
         }
+        let segment_end = segments.len();
+        legs.push(RouteLeg {
+            leg_index,
+            segment_start,
+            segment_end,
+            distance_meters: leg_length,
+            total_weight: leg_weight,
+            start_snap_dist_meters: leg[0].1,
+            end_snap_dist_meters: leg[1].1,
+        });
     }
 
     Ok(RouteResult {
         segments,
+        legs,
         total_length_meters: total_length,
         total_weight,
         start_node_dist_meters: snapped.first().map(|s| s.1).unwrap_or(0.0),

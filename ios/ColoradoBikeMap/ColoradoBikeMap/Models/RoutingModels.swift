@@ -27,6 +27,49 @@ struct GeoCoordinate: Codable, Equatable, Hashable {
     }
 }
 
+enum WaypointKind: String, Codable, Hashable {
+    case stop
+    case via
+}
+
+/// Canonical waypoint model shared across Backend, Web, and iOS.
+struct RouteWaypoint: Codable, Hashable, Equatable {
+    let lat: Double
+    let lon: Double
+    let name: String
+    let kind: WaypointKind
+
+    init(lat: Double, lon: Double, name: String = "", kind: WaypointKind = .stop) {
+        self.lat = lat
+        self.lon = lon
+        self.name = name
+        self.kind = kind
+    }
+
+    init(coordinate: CLLocationCoordinate2D, name: String = "", kind: WaypointKind = .stop) {
+        self.lat = coordinate.latitude
+        self.lon = coordinate.longitude
+        self.name = name
+        self.kind = kind
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case lat, lon, name, kind
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        lat = try container.decode(Double.self, forKey: .lat)
+        lon = try container.decode(Double.self, forKey: .lon)
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        kind = try container.decodeIfPresent(WaypointKind.self, forKey: .kind) ?? .stop
+    }
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+}
+
 /// Request payload for the `/api/route` endpoint.
 struct RouteRequest: Codable {
     let region: String
@@ -34,7 +77,7 @@ struct RouteRequest: Codable {
     let startLon: Double
     let endLat: Double
     let endLon: Double
-    let waypoints: [[Double]] // List of [lat, lon] pairs
+    let waypoints: [RouteWaypoint]
     let weights: [String: Double]
     let offsets: [String: Double]?
 
@@ -127,6 +170,7 @@ struct RouteSegment: Codable, Identifiable, Equatable {
         return "\(name)-\(type)-\(firstCoord[0])-\(firstCoord[1])"
     }
 
+    var legIndex: Int? = nil
     let coords: [[Double]] // List of [lat, lon] pairs
     let type: String       // e.g., "separated_path", "residential", "crossing_safe"
     let name: String       // Street/path name
@@ -146,6 +190,7 @@ struct RouteSegment: Codable, Identifiable, Equatable {
     var bikeRouteName: String? = nil
 
     enum CodingKeys: String, CodingKey {
+        case legIndex = "leg_index"
         case coords, type, name, length, multiplier, bikestress
         case offstreetType = "offstreet_type"
         case bicyclesAllowed = "bicycles_allowed"
@@ -201,10 +246,33 @@ struct ElevationProfilePoint: Codable, Equatable, Identifiable {
     var elevationFeet: Double { elevationMeters * 3.28084 }
 }
 
+struct RouteLeg: Codable, Equatable {
+    let legIndex: Int
+    let segmentStart: Int
+    let segmentEnd: Int
+    let distanceMeters: Double
+    let totalWeight: Double
+    var startSnapDistMeters: Double? = nil
+    var endSnapDistMeters: Double? = nil
+    var elevationSummary: ElevationSummary? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case legIndex = "leg_index"
+        case segmentStart = "segment_start"
+        case segmentEnd = "segment_end"
+        case distanceMeters = "distance_meters"
+        case totalWeight = "total_weight"
+        case startSnapDistMeters = "start_snap_dist_meters"
+        case endSnapDistMeters = "end_snap_dist_meters"
+        case elevationSummary = "elevation_summary"
+    }
+}
+
 /// Response payload from the `/api/route` endpoint.
 struct RouteResponse: Codable, Equatable {
     var region: String? = nil
     let segments: [RouteSegment]
+    var legs: [RouteLeg]? = nil
     let totalLengthMeters: Double
     let totalWeight: Double
     let error: String?
@@ -212,7 +280,7 @@ struct RouteResponse: Codable, Equatable {
     var elevationProfile: [ElevationProfilePoint]? = nil
 
     enum CodingKeys: String, CodingKey {
-        case region, segments
+        case region, segments, legs
         case totalLengthMeters = "total_length_meters"
         case totalWeight = "total_weight"
         case error
@@ -258,7 +326,7 @@ struct PresetConfig: Codable, Identifiable, Hashable {
     let desc: String
     let start: [Double]
     let end: [Double]
-    let waypoints: [[Double]]
+    let waypoints: [RouteWaypoint]
     let routeType: String?
     var region: String? = nil
 
@@ -278,10 +346,7 @@ struct PresetConfig: Codable, Identifiable, Hashable {
     }
 
     var waypointCoordinates: [CLLocationCoordinate2D] {
-        waypoints.compactMap { wp in
-            guard wp.count >= 2 else { return nil }
-            return CLLocationCoordinate2D(latitude: wp[0], longitude: wp[1])
-        }
+        waypoints.map(\.coordinate)
     }
 }
 
@@ -1000,7 +1065,7 @@ struct SavedRoute: Codable, Identifiable, Hashable {
     let endLon: Double
     let startPointName: String
     let endPointName: String
-    let waypoints: [[Double]]
+    let waypoints: [RouteWaypoint]
     let region: String
     let totalLengthMeters: Double?
     let notes: String
@@ -1037,7 +1102,7 @@ struct SavedRoute: Codable, Identifiable, Hashable {
         endLon: Double,
         startPointName: String = "",
         endPointName: String = "",
-        waypoints: [[Double]] = [],
+        waypoints: [RouteWaypoint] = [],
         region: String = "",
         totalLengthMeters: Double? = nil,
         notes: String = "",
@@ -1074,7 +1139,7 @@ struct SavedRoute: Codable, Identifiable, Hashable {
         endLon = try container.decode(Double.self, forKey: .endLon)
         startPointName = try container.decodeIfPresent(String.self, forKey: .startPointName) ?? ""
         endPointName = try container.decodeIfPresent(String.self, forKey: .endPointName) ?? ""
-        waypoints = try container.decodeIfPresent([[Double]].self, forKey: .waypoints) ?? []
+        waypoints = try container.decodeIfPresent([RouteWaypoint].self, forKey: .waypoints) ?? []
         region = try container.decodeIfPresent(String.self, forKey: .region) ?? ""
         totalLengthMeters = try container.decodeIfPresent(Double.self, forKey: .totalLengthMeters)
         notes = try container.decodeIfPresent(String.self, forKey: .notes) ?? ""
@@ -1091,10 +1156,7 @@ struct SavedRoute: Codable, Identifiable, Hashable {
     }
 
     var waypointCoordinates: [CLLocationCoordinate2D] {
-        waypoints.compactMap { wp in
-            guard wp.count >= 2 else { return nil }
-            return CLLocationCoordinate2D(latitude: wp[0], longitude: wp[1])
-        }
+        waypoints.map(\.coordinate)
     }
 
     var formattedSubtitle: String {
@@ -1116,7 +1178,7 @@ struct SavedRouteUpsertPayload: Codable {
     let endLon: Double
     let startPointName: String
     let endPointName: String
-    let waypoints: [[Double]]
+    let waypoints: [RouteWaypoint]
     let region: String
     let totalLengthMeters: Double?
     let notes: String
@@ -1146,7 +1208,7 @@ struct SharedRouteCreatePayload: Codable {
     let endLon: Double
     let startPointName: String
     let endPointName: String
-    let waypoints: [[Double]]
+    let waypoints: [RouteWaypoint]
     let region: String
     let weights: [String: Double]?
     let offsets: [String: Double]?
@@ -1181,7 +1243,7 @@ struct SharedRouteResponse: Codable, Hashable {
     let endLon: Double
     let startPointName: String
     let endPointName: String
-    let waypoints: [[Double]]
+    let waypoints: [RouteWaypoint]
     let region: String
     let weights: [String: Double]?
     let offsets: [String: Double]?
@@ -1216,9 +1278,6 @@ struct SharedRouteResponse: Codable, Hashable {
     }
 
     var waypointCoordinates: [CLLocationCoordinate2D] {
-        waypoints.compactMap { wp in
-            guard wp.count >= 2 else { return nil }
-            return CLLocationCoordinate2D(latitude: wp[0], longitude: wp[1])
-        }
+        waypoints.map(\.coordinate)
     }
 }

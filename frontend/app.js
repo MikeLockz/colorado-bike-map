@@ -24,8 +24,19 @@ let startMarker = null;
 let endMarker = null;
 let routeSegments = [];
 let activeRouteBoundsPoints = [];
+const MAX_ROUTE_WAYPOINTS = 25;
 let waypointMarkers = [];
 let currentWaypoints = [];
+let waypointIdSeq = 1;
+let lastRouteLegs = [];
+let routeDragHandleMarker = null;
+let hoveredRouteDragContext = null;
+let routeLineDragState = null;
+let liveDragAbortController = null;
+let liveDragThrottleTimer = null;
+let lastLiveDragRequestAt = 0;
+let mapContextMenuLatLng = null;
+let plannerDragState = null;
 let allCrossings = [];
 let activeCrossingMarkers = [];
 let debugModeEnabled = false;
@@ -82,6 +93,7 @@ const dynamicOverlayData = {
     routeSegments: EMPTY_FEATURE_COLLECTION,
     routeCrossings: EMPTY_FEATURE_COLLECTION,
     routeHover: EMPTY_FEATURE_COLLECTION,
+    routeDragPreview: EMPTY_FEATURE_COLLECTION,
     waypoints: EMPTY_FEATURE_COLLECTION,
     historyLine: EMPTY_FEATURE_COLLECTION,
     historyPoint: EMPTY_FEATURE_COLLECTION,
@@ -92,6 +104,7 @@ const PLAN_OVERLAY_LAYER_IDS = [
     "active-route-segments-layer",
     "active-route-crossings-layer",
     "active-route-hover-layer",
+    "route-drag-preview-layer",
     "waypoints-circle-layer",
     "history-route-line-layer",
     "history-route-point-layer",
@@ -689,6 +702,7 @@ function ensureDynamicOverlayLayers() {
     addOrUpdateSource("active-route-segments", dynamicOverlayData.routeSegments);
     addOrUpdateSource("active-route-crossings", dynamicOverlayData.routeCrossings);
     addOrUpdateSource("active-route-hover", dynamicOverlayData.routeHover);
+    addOrUpdateSource("route-drag-preview", dynamicOverlayData.routeDragPreview);
     addOrUpdateSource("waypoints-source", dynamicOverlayData.waypoints);
     addOrUpdateSource("history-route-line", dynamicOverlayData.historyLine);
     addOrUpdateSource("history-route-point", dynamicOverlayData.historyPoint);
@@ -751,6 +765,21 @@ function ensureDynamicOverlayLayers() {
                 "line-color": ["coalesce", ["get", "color"], "#64ffda"],
                 "line-width": 9.0,
                 "line-opacity": 1.0
+            }
+        });
+    }
+
+    if (!map.getLayer("route-drag-preview-layer")) {
+        map.addLayer({
+            id: "route-drag-preview-layer",
+            type: "line",
+            source: "route-drag-preview",
+            layout: { "line-cap": "round", "line-join": "round", visibility: planVisibility },
+            paint: {
+                "line-color": "#64ffda",
+                "line-width": 4.0,
+                "line-opacity": 0.85,
+                "line-dasharray": [2.0, 2.0]
             }
         });
     }
@@ -846,6 +875,15 @@ function syncPlanOverlayLayerVisibility() {
             map.setLayoutProperty(layerId, "visibility", visibility);
         }
     }
+    const markerDisplay = mapNonPlanMode ? "none" : "";
+    waypointMarkers.forEach(marker => {
+        const el = marker?.getElement?.();
+        if (el) el.style.display = markerDisplay;
+    });
+    if (mapNonPlanMode) {
+        hideRouteDragHandle();
+        hideMapContextMenu();
+    }
 }
 
 function syncMapThemeUI() {
@@ -920,21 +958,87 @@ function clearHoverFeedback() {
         hoveredRouteFeatureId = null;
         updateDynamicOverlaySource("routeHover", "active-route-hover", EMPTY_FEATURE_COLLECTION);
     }
+    if (!routeLineDragState) {
+        hideRouteDragHandle();
+    }
     if (map?.getCanvas?.()) {
         map.getCanvas().style.cursor = "";
     }
 }
 
+function projectLngLatOntoLineCoords(lngLat, geoCoords) {
+    if (!Array.isArray(geoCoords) || geoCoords.length < 2) {
+        return { lng: lngLat.lng, lat: lngLat.lat };
+    }
+    let bestPt = { lng: geoCoords[0][0], lat: geoCoords[0][1] };
+    let bestDistSq = Infinity;
+    for (let i = 0; i < geoCoords.length - 1; i++) {
+        const ax = geoCoords[i][0], ay = geoCoords[i][1];
+        const bx = geoCoords[i + 1][0], by = geoCoords[i + 1][1];
+        const dx = bx - ax, dy = by - ay;
+        const lenSq = dx * dx + dy * dy;
+        let t = lenSq > 0 ? ((lngLat.lng - ax) * dx + (lngLat.lat - ay) * dy) / lenSq : 0;
+        t = Math.max(0, Math.min(1, t));
+        const px = ax + t * dx;
+        const py = ay + t * dy;
+        const dSq = (lngLat.lng - px) ** 2 + (lngLat.lat - py) ** 2;
+        if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestPt = { lng: px, lat: py };
+        }
+    }
+    return bestPt;
+}
+
+function hideRouteDragHandle() {
+    hoveredRouteDragContext = null;
+    if (routeDragHandleMarker) {
+        routeDragHandleMarker.remove();
+        routeDragHandleMarker = null;
+    }
+}
+
+function canShapeCurrentRouteOnMap() {
+    if (!startMarker || !endMarker) return false;
+    if (activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360") return false;
+    if (inspectModeActive || homeSelectionActive || routeSelectionTarget) return false;
+    if (getActiveWaypointObjects().length >= MAX_ROUTE_WAYPOINTS) return false;
+    if (document.getElementById("nav-overlay")?.classList.contains("visible")) return false;
+    return true;
+}
+
+function showRouteDragHandle(lngLat, legIndex) {
+    if (!canShapeCurrentRouteOnMap()) {
+        hideRouteDragHandle();
+        return;
+    }
+    hoveredRouteDragContext = { legIndex, lngLat: { lat: lngLat.lat, lng: lngLat.lng } };
+    if (!routeDragHandleMarker) {
+        const el = document.createElement("div");
+        el.className = "route-drag-handle-marker";
+        el.title = "Drag to reshape route";
+        el.addEventListener("mousedown", onRouteDragHandleMouseDown);
+        routeDragHandleMarker = new maplibregl.Marker({
+            element: el,
+            anchor: "center",
+            draggable: false
+        }).setLngLat([lngLat.lng, lngLat.lat]).addTo(map);
+    } else {
+        routeDragHandleMarker.setLngLat([lngLat.lng, lngLat.lat]);
+    }
+}
+
 function handleMapMouseMove(e) {
     if (!map || !map.isStyleLoaded() || mapNonPlanMode) return;
+    if (routeLineDragState) return;
     if (typeof Navigation !== "undefined" && document.getElementById("nav-overlay")?.classList.contains("visible")) {
         clearHoverFeedback();
         return;
     }
 
     const queryBox = [
-        [e.point.x - 5, e.point.y - 5],
-        [e.point.x + 5, e.point.y + 5]
+        [e.point.x - 6, e.point.y - 6],
+        [e.point.x + 6, e.point.y + 6]
     ];
 
     // 1. Check active route segments / crossings first
@@ -947,7 +1051,15 @@ function handleMapMouseMove(e) {
         if (routeHits.length > 0) {
             const hit = routeHits[0];
             const props = hit.properties || {};
-            map.getCanvas().style.cursor = "pointer";
+            const legIndex = Number.isFinite(Number(props.leg_index)) ? Number(props.leg_index) : 0;
+            const snapped = projectLngLatOntoLineCoords(e.lngLat, hit.geometry?.coordinates);
+            const canDrag = canShapeCurrentRouteOnMap();
+            map.getCanvas().style.cursor = canDrag ? "grab" : "pointer";
+            if (canDrag) {
+                showRouteDragHandle(snapped, legIndex);
+            } else {
+                hideRouteDragHandle();
+            }
             if (props.featureId !== hoveredRouteFeatureId) {
                 hoveredRouteFeatureId = props.featureId;
                 updateDynamicOverlaySource("routeHover", "active-route-hover", {
@@ -963,44 +1075,23 @@ function handleMapMouseMove(e) {
                 activeHoverPopup = new maplibregl.Popup({
                     closeButton: false,
                     closeOnClick: false,
-                    offset: 12
+                    offset: 14
                 });
             }
+            const dragHint = canDrag
+                ? `<div style="margin-top:4px;font-size:11px;color:#64ffda;"><i class="fa-solid fa-hand"></i> Drag route to reshape</div>`
+                : "";
             activeHoverPopup
                 .setLngLat(e.lngLat)
-                .setHTML(props.tooltipHtml || `<strong>${escapeHtml(props.name || "Route Segment")}</strong>`)
+                .setHTML((props.tooltipHtml || `<strong>${escapeHtml(props.name || "Route Segment")}</strong>`) + dragHint)
                 .addTo(map);
             return;
         }
     }
 
-    // 2. Check waypoints
-    const wpLayers = getInteractiveQueryLayers(["waypoints-circle-layer"]);
-    if (wpLayers.length > 0) {
-        const wpHits = map.queryRenderedFeatures(queryBox, { layers: wpLayers });
-        if (wpHits.length > 0) {
-            const props = wpHits[0].properties || {};
-            map.getCanvas().style.cursor = "pointer";
-            if (hoveredRouteFeatureId !== null) {
-                hoveredRouteFeatureId = null;
-                updateDynamicOverlaySource("routeHover", "active-route-hover", EMPTY_FEATURE_COLLECTION);
-            }
-            if (!activeHoverPopup) {
-                activeHoverPopup = new maplibregl.Popup({
-                    closeButton: false,
-                    closeOnClick: false,
-                    offset: 10
-                });
-            }
-            activeHoverPopup
-                .setLngLat(e.lngLat)
-                .setHTML(escapeHtml(props.label || "Waypoint"))
-                .addTo(map);
-            return;
-        }
-    }
+    hideRouteDragHandle();
 
-    // 3. Check official bike-routes vector tile layers
+    // 2. Check official bike-routes vector tile layers
     const bikeLayers = getInteractiveQueryLayers(OFFICIAL_BIKE_ROUTE_LAYER_IDS);
     if (bikeLayers.length > 0) {
         const bikeHits = map.queryRenderedFeatures(queryBox, { layers: bikeLayers });
@@ -1089,16 +1180,94 @@ function initMap() {
         }
     });
 
-    // Map Click & Hover Listeners
+    // Map Click, Right-Click, Long-Press & Hover Listeners
     map.on("click", onMapClick);
+    map.on("contextmenu", onMapContextMenu);
     map.on("mousemove", handleMapMouseMove);
     map.on("mouseout", clearHoverFeedback);
+    map.on("movestart", hideMapContextMenu);
+
+    // Touch long-press support for map context menu
+    const mapCanvas = map.getCanvas();
+    let longPressTimer = null;
+    let longPressOrigin = null;
+    mapCanvas.addEventListener("touchstart", (ev) => {
+        if (ev.touches.length !== 1) {
+            clearTimeout(longPressTimer);
+            return;
+        }
+        const touch = ev.touches[0];
+        longPressOrigin = { x: touch.clientX, y: touch.clientY };
+        clearTimeout(longPressTimer);
+        longPressTimer = setTimeout(() => {
+            if (!longPressOrigin || document.getElementById("nav-overlay")?.classList.contains("visible")) return;
+            const rect = mapCanvas.getBoundingClientRect();
+            const pt = [longPressOrigin.x - rect.left, longPressOrigin.y - rect.top];
+            const lngLat = map.unproject(pt);
+            showMapContextMenu(longPressOrigin.x, longPressOrigin.y, { lat: lngLat.lat, lng: lngLat.lng });
+            longPressOrigin = null;
+        }, 480);
+    }, { passive: true });
+    mapCanvas.addEventListener("touchmove", (ev) => {
+        if (!longPressOrigin || ev.touches.length !== 1) {
+            clearTimeout(longPressTimer);
+            return;
+        }
+        const touch = ev.touches[0];
+        if (Math.hypot(touch.clientX - longPressOrigin.x, touch.clientY - longPressOrigin.y) > 10) {
+            clearTimeout(longPressTimer);
+            longPressOrigin = null;
+        }
+    }, { passive: true });
+    mapCanvas.addEventListener("touchend", () => {
+        clearTimeout(longPressTimer);
+        longPressOrigin = null;
+    }, { passive: true });
     syncMapThemeUI();
 }
 
-// Map Click Handler: Set Start / Destination or Inspect
+function hideMapContextMenu() {
+    const menu = document.getElementById("map-context-menu");
+    if (menu) menu.classList.add("hidden");
+    mapContextMenuLatLng = null;
+}
+
+function showMapContextMenu(clientX, clientY, latlng) {
+    const menu = document.getElementById("map-context-menu");
+    if (!menu) return;
+    mapContextMenuLatLng = { lat: latlng.lat, lng: latlng.lng };
+    const viaBtn = document.getElementById("map-context-via-btn");
+    if (viaBtn) {
+        const showVia = Boolean(startMarker && endMarker && getActiveWaypointObjects().length < MAX_ROUTE_WAYPOINTS && activeOfficialRouteType !== "b180" && activeOfficialRouteType !== "b360");
+        viaBtn.classList.toggle("hidden", !showVia);
+    }
+    menu.classList.remove("hidden");
+    const rect = menu.getBoundingClientRect();
+    const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, clientX));
+    const y = Math.max(8, Math.min(window.innerHeight - rect.height - 8, clientY));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+}
+
+function onMapContextMenu(e) {
+    if (e.originalEvent) e.originalEvent.preventDefault();
+    if (mapNonPlanMode || homeSelectionActive) return;
+    if (document.getElementById("nav-overlay")?.classList.contains("visible")) return;
+    const orig = e.originalEvent;
+    const clientX = orig ? orig.clientX : e.point.x;
+    const clientY = orig ? orig.clientY : e.point.y;
+    showMapContextMenu(clientX, clientY, { lat: e.lngLat.lat, lng: e.lngLat.lng });
+}
+
+// Map Click Handler: Set Start / Stop / Destination or Inspect
 function onMapClick(e) {
+    hideMapContextMenu();
     const latlng = { lat: e.lngLat.lat, lng: e.lngLat.lng };
+
+    // Active navigation map-pick mode (add next stop by tapping map)
+    if (typeof Navigation !== "undefined" && typeof Navigation.handleMapClick === "function" && Navigation.handleMapClick(latlng)) {
+        return;
+    }
 
     // Inspector is only available in the isolated debug surface.
     if (debugModeEnabled && (inspectModeActive || (e.originalEvent && e.originalEvent.shiftKey))) {
@@ -1112,8 +1281,16 @@ function onMapClick(e) {
     }
 
     if (routeSelectionTarget) {
-        setRoutePoint(routeSelectionTarget, latlng, { popup: routeSelectionTarget === "start" ? "Start Point" : "Destination" });
-        showToast(`${routeSelectionTarget === "start" ? "Start" : "Destination"} set from map.`);
+        if (routeSelectionTarget === "start" || routeSelectionTarget === "end") {
+            setRoutePoint(routeSelectionTarget, latlng, {
+                popup: routeSelectionTarget === "start" ? "Start Point" : "Destination",
+                preserveWaypoints: true
+            });
+            showToast(`${routeSelectionTarget === "start" ? "Start" : "Destination"} set from map.`);
+        } else {
+            setWaypointCoordinate(routeSelectionTarget, latlng);
+            showToast("Stop set from map.");
+        }
         routeSelectionTarget = null;
         return;
     }
@@ -1137,16 +1314,16 @@ function onMapClick(e) {
     }
 
     if (!startMarker) {
-        setRoutePoint("start", latlng, { popup: "Start Point" });
+        setRoutePoint("start", latlng, { popup: "Start Point", preserveWaypoints: true });
         updatePlaygroundStartText("Custom Start");
-        
     } else if (!endMarker) {
-        setRoutePoint("end", latlng, { popup: "Destination" });
+        setRoutePoint("end", latlng, { popup: "Destination", preserveWaypoints: true });
     } else {
-        // Reset and set new start
-        clearRoute();
-        setRoutePoint("start", latlng, { popup: "Start Point" });
-        updatePlaygroundStartText("Custom Start");
+        // Both Start & Destination are already set — show action menu instead of wiping stops!
+        const orig = e.originalEvent;
+        const clientX = orig ? orig.clientX : e.point.x;
+        const clientY = orig ? orig.clientY : e.point.y;
+        showMapContextMenu(clientX, clientY, latlng);
     }
 }
 
@@ -1238,8 +1415,24 @@ function labelForLocation(latlng) {
     return formatCoordinateInput(latlng);
 }
 
+function getRouteTargetInput(target) {
+    if (target === "start") return document.getElementById("route-start-input");
+    if (target === "end") return document.getElementById("route-end-input");
+    return document.getElementById(`route-wp-input-${target}`);
+}
+
+function getRouteTargetSuggestionsEl(target) {
+    if (target === "start") return document.getElementById("route-start-suggestions");
+    if (target === "end") return document.getElementById("route-end-suggestions");
+    return document.getElementById(`route-wp-suggestions-${target}`);
+}
+
 function updateClearButton(target, hasValue) {
-    const btn = document.getElementById(target === "start" ? "btn-clear-start" : "btn-clear-end");
+    const btn = target === "start"
+        ? document.getElementById("btn-clear-start")
+        : target === "end"
+            ? document.getElementById("btn-clear-end")
+            : document.getElementById(`btn-clear-wp-${target}`);
     if (!btn) return;
     btn.classList.toggle("hidden", !hasValue);
 }
@@ -1254,14 +1447,16 @@ function parseCoordinateInput(value) {
 }
 
 function updateRouteInput(target, latlng) {
-    const input = document.getElementById(target === "start" ? "route-start-input" : "route-end-input");
-    if (!input) return;
-    input.value = labelForLocation(latlng);
-    updateClearButton(target, Boolean(input.value));
+    const label = labelForLocation(latlng);
+    updateRouteInputValue(target, label);
 }
 
 function updateRouteInputValue(target, value) {
-    const input = document.getElementById(target === "start" ? "route-start-input" : "route-end-input");
+    const input = getRouteTargetInput(target);
+    if (target !== "start" && target !== "end") {
+        const wp = findWaypointById(target);
+        if (wp) wp.name = value;
+    }
     if (!input) return;
     input.value = value;
     updateClearButton(target, Boolean(value));
@@ -1275,7 +1470,7 @@ function setCurrentRouteTitle(title) {
 }
 
 function hideAutocompleteSuggestions(target) {
-    const suggestions = document.getElementById(target === "start" ? "route-start-suggestions" : "route-end-suggestions");
+    const suggestions = getRouteTargetSuggestionsEl(target);
     if (!suggestions) return;
     suggestions.innerHTML = "";
     suggestions.classList.add("hidden");
@@ -1292,7 +1487,7 @@ function setNavBtnHiddenForSearch(hidden) {
 }
 
 function renderAutocompleteSuggestions(target, places, query = "") {
-    const suggestions = document.getElementById(target === "start" ? "route-start-suggestions" : "route-end-suggestions");
+    const suggestions = getRouteTargetSuggestionsEl(target);
     if (!suggestions) return;
 
     setNavBtnHiddenForSearch(true);
@@ -1307,6 +1502,7 @@ function renderAutocompleteSuggestions(target, places, query = "") {
         return;
     }
 
+    const analyticsTarget = (target === "start" || target === "end") ? target : "waypoint";
     places.forEach(place => {
         const button = document.createElement("button");
         button.type = "button";
@@ -1326,7 +1522,7 @@ function renderAutocompleteSuggestions(target, places, query = "") {
             event.preventDefault();
             sendAnalyticsEvent("/api/analytics/place-search", {
                 query,
-                target,
+                target: analyticsTarget,
                 selected_place: {
                     id: place.id,
                     name: place.name
@@ -1337,12 +1533,20 @@ function renderAutocompleteSuggestions(target, places, query = "") {
                     source: place.source
                 }
             });
-            setRoutePoint(target, [Number(place.lat), Number(place.lng)], {
-                popup: place.name,
-                label: place.name,
-                routeTitle: target === "end" ? place.name : undefined
-            });
+            if (target === "start" || target === "end") {
+                setRoutePoint(target, [Number(place.lat), Number(place.lng)], {
+                    popup: place.name,
+                    label: place.name,
+                    routeTitle: target === "end" ? place.name : undefined,
+                    preserveWaypoints: true
+                });
+            } else {
+                setWaypointCoordinate(target, { lat: Number(place.lat), lng: Number(place.lng) }, {
+                    label: place.name
+                });
+            }
             hideAutocompleteSuggestions(target);
+            setNavBtnHiddenForSearch(false);
         });
         suggestions.appendChild(button);
     });
@@ -1358,10 +1562,11 @@ async function fetchAutocompleteSuggestions(target, query) {
     autocompleteAbortControllers[target] = controller;
 
     try {
+        const analyticsTarget = (target === "start" || target === "end") ? target : "waypoint";
         const params = new URLSearchParams({
             q: query,
             limit: "8",
-            target,
+            target: analyticsTarget,
             source: "web",
         });
         if (typeof map !== "undefined" && map && typeof map.getCenter === "function") {
@@ -1408,8 +1613,8 @@ function handleAutocompleteInput(target, value) {
     }, 220);
 }
 
-let nearestPlaceDebounceTimers = { start: null, end: null };
-let nearestPlaceAbortControllers = { start: null, end: null };
+let nearestPlaceDebounceTimers = {};
+let nearestPlaceAbortControllers = {};
 
 async function fetchNearestPlaceImmediately(target, latlng) {
     clearTimeout(nearestPlaceDebounceTimers[target]);
@@ -1435,6 +1640,9 @@ async function fetchNearestPlaceImmediately(target, latlng) {
                 updatePlaygroundStartText(data.place ? data.place.name : "Custom Start");
             } else if (target === "end") {
                 setCurrentRouteTitle(data.place ? data.place.name : "Custom Route");
+            } else {
+                renderWaypointRows();
+                syncWaypointMarkers();
             }
         }
     } catch (error) {
@@ -1457,12 +1665,23 @@ function fetchNearestPlaceDebounced(target, latlng) {
 
 function setupMarkerEvents(target, marker) {
     marker.on("drag", () => {
-        fetchNearestPlaceDebounced(target, getMarkerLatLng(marker));
+        const ll = getMarkerLatLng(marker);
+        fetchNearestPlaceDebounced(target, ll);
+        if (startMarker && endMarker) {
+            triggerLiveDragRoutePreview(
+                target === "start" ? ll : getMarkerLatLng(startMarker),
+                target === "end" ? ll : getMarkerLatLng(endMarker),
+                getActiveCanonicalWaypoints()
+            );
+        }
     });
     
     marker.on("dragend", () => {
+        cancelLiveDragPreview();
         document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
-        clearWaypoints();
+        if (activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360") {
+            clearWaypoints();
+        }
         lockWeights(false);
         activeSavedRouteId = null;
         activeOfficialRouteType = null;
@@ -1472,7 +1691,7 @@ function setupMarkerEvents(target, marker) {
         }
         fetchNearestPlaceImmediately(target, getMarkerLatLng(marker));
         updateSaveRouteButtonState();
-        calculateRoute();
+        calculateRoute({ skipFitBounds: true });
     });
 }
 
@@ -1505,7 +1724,9 @@ function setRoutePoint(target, latlngLike, options = {}) {
     }
     activePlanMapSource = "planner";
     document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
-    if (!options.preserveWaypoints) {
+    const shouldClearWaypoints = options.preserveWaypoints === false
+        || (options.preserveWaypoints === undefined && (activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360"));
+    if (shouldClearWaypoints) {
         clearWaypoints();
     }
     lockWeights(false);
@@ -1516,8 +1737,8 @@ function setRoutePoint(target, latlngLike, options = {}) {
     const marker = createPinMarker(latlng, {
         draggable: true,
         icon: options.icon || createCustomIcon(isStart ? "green" : "red"),
-        popupHtml: `<strong>${popupTitle}</strong><br>Drag to move`,
-        openPopup: true
+        popupHtml: `<strong>${escapeHtml(popupTitle)}</strong><br>Drag to move`,
+        openPopup: options.openPopup !== false
     });
     setupMarkerEvents(target, marker);
 
@@ -1540,11 +1761,1098 @@ function setRoutePoint(target, latlngLike, options = {}) {
     activeSavedRouteId = null;
     activeOfficialRouteType = null;
     clearSharedRouteViewState();
+    updateRoutePlannerToolbarState();
     updateSaveRouteButtonState();
-    if (startMarker && endMarker) {
+    if (startMarker && endMarker && !options.skipCalculate) {
         calculateRoute();
     }
 }
+
+// --- Canonical Waypoints Management (Google Maps-style Stops & Via Shaping) ---
+
+function createCanonicalWaypoint(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const lat = raw.lat === null || raw.lat === undefined ? null : Number(raw.lat);
+    const lon = raw.lon === null || raw.lon === undefined ? null : Number(raw.lon);
+    const hasCoords = lat !== null && lon !== null && Number.isFinite(lat) && Number.isFinite(lon);
+    const kind = raw.kind === "via" ? "via" : "stop";
+    const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 200) : "";
+    return {
+        id: raw.id || `wp_${waypointIdSeq++}`,
+        lat: hasCoords ? lat : null,
+        lon: hasCoords ? lon : null,
+        name,
+        kind,
+        marker: null
+    };
+}
+
+function findWaypointById(id) {
+    return currentWaypoints.find(wp => wp.id === id) || null;
+}
+
+function getActiveWaypointObjects() {
+    return currentWaypoints.filter(wp => Number.isFinite(wp.lat) && Number.isFinite(wp.lon));
+}
+
+function getActiveCanonicalWaypoints() {
+    return getActiveWaypointObjects().map(wp => ({
+        lat: Number(wp.lat),
+        lon: Number(wp.lon),
+        name: String(wp.name || "").trim(),
+        kind: wp.kind === "via" ? "via" : "stop"
+    }));
+}
+
+function detachOfficialAndSavedState() {
+    document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+    lockWeights(false);
+    activeSavedRouteId = null;
+    activeOfficialRouteType = null;
+    clearSharedRouteViewState();
+}
+
+function clearViaWaypoints() {
+    let removed = false;
+    currentWaypoints = currentWaypoints.filter(wp => {
+        if (wp.kind === "via") {
+            removed = true;
+            return false;
+        }
+        return true;
+    });
+    if (removed) {
+        syncWaypointMarkers();
+        renderWaypointRows();
+    }
+    return removed;
+}
+
+function updateRoutePlannerToolbarState() {
+    const addBtn = document.getElementById("btn-add-stop");
+    const badge = document.getElementById("waypoint-count-badge");
+    const reverseBtn = document.getElementById("btn-reverse-route");
+    const loopBtn = document.getElementById("btn-loop-route");
+
+    const totalCount = currentWaypoints.length;
+    if (addBtn) {
+        addBtn.disabled = totalCount >= MAX_ROUTE_WAYPOINTS;
+    }
+    if (badge) {
+        if (totalCount > 0) {
+            badge.textContent = `${totalCount}/${MAX_ROUTE_WAYPOINTS}`;
+            badge.classList.remove("hidden");
+        } else {
+            badge.classList.add("hidden");
+        }
+    }
+    if (reverseBtn) {
+        reverseBtn.disabled = !(startMarker && endMarker);
+    }
+    if (loopBtn) {
+        let canLoop = false;
+        if (startMarker && endMarker && totalCount < MAX_ROUTE_WAYPOINTS) {
+            const s = getMarkerLatLng(startMarker);
+            const e = getMarkerLatLng(endMarker);
+            canLoop = getLatLngDistance(s.lat, s.lng, e.lat, e.lng) > 50;
+        }
+        loopBtn.disabled = !canLoop;
+    }
+}
+
+function addEmptyStopBeforeDestination() {
+    if (currentWaypoints.length >= MAX_ROUTE_WAYPOINTS) {
+        showToast(`Maximum of ${MAX_ROUTE_WAYPOINTS} waypoints reached.`);
+        return null;
+    }
+    if (activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360") {
+        detachOfficialAndSavedState();
+    }
+    const wp = createCanonicalWaypoint({ lat: null, lon: null, name: "", kind: "stop" });
+    currentWaypoints.push(wp);
+    renderWaypointRows();
+    updateRoutePlannerToolbarState();
+    const input = getRouteTargetInput(wp.id);
+    if (input) input.focus();
+    return wp;
+}
+
+function addStopAtCoordinate(latlngLike, options = {}) {
+    if (currentWaypoints.length >= MAX_ROUTE_WAYPOINTS) {
+        showToast(`Maximum of ${MAX_ROUTE_WAYPOINTS} waypoints reached.`);
+        return null;
+    }
+    const ll = toLatLng(latlngLike);
+    detachOfficialAndSavedState();
+    const wp = createCanonicalWaypoint({
+        lat: ll.lat,
+        lon: ll.lng,
+        name: options.label || labelForLocation(ll),
+        kind: options.kind === "via" ? "via" : "stop"
+    });
+    if (typeof options.insertIndex === "number" && options.insertIndex >= 0 && options.insertIndex <= currentWaypoints.length) {
+        currentWaypoints.splice(options.insertIndex, 0, wp);
+    } else {
+        // Default: insert before final destination, after all previous waypoints
+        currentWaypoints.push(wp);
+    }
+    renderWaypointRows();
+    syncWaypointMarkers();
+    updateRoutePlannerToolbarState();
+    updateSaveRouteButtonState();
+    if (!options.label && wp.kind === "stop") {
+        fetchNearestPlaceImmediately(wp.id, ll);
+    }
+    if (startMarker && endMarker && !options.skipCalculate) {
+        calculateRoute({ skipFitBounds: Boolean(options.skipFitBounds) });
+    }
+    return wp;
+}
+
+function setWaypointCoordinate(waypointId, latlngLike, options = {}) {
+    const wp = findWaypointById(waypointId);
+    if (!wp) return;
+    const ll = toLatLng(latlngLike);
+    detachOfficialAndSavedState();
+    wp.lat = ll.lat;
+    wp.lon = ll.lng;
+    if (options.label) {
+        wp.name = options.label;
+    } else {
+        wp.name = labelForLocation(ll);
+        if (wp.kind === "stop") {
+            fetchNearestPlaceImmediately(wp.id, ll);
+        }
+    }
+    renderWaypointRows();
+    syncWaypointMarkers();
+    updateRoutePlannerToolbarState();
+    updateSaveRouteButtonState();
+    if (startMarker && endMarker && !options.skipCalculate) {
+        calculateRoute({ skipFitBounds: Boolean(options.skipFitBounds) });
+    }
+}
+
+function removeWaypointById(waypointId, options = {}) {
+    const idx = currentWaypoints.findIndex(wp => wp.id === waypointId);
+    if (idx === -1) return;
+    detachOfficialAndSavedState();
+    currentWaypoints.splice(idx, 1);
+    renderWaypointRows();
+    syncWaypointMarkers();
+    updateRoutePlannerToolbarState();
+    updateSaveRouteButtonState();
+    if (startMarker && endMarker && !options.skipCalculate) {
+        calculateRoute({ skipFitBounds: Boolean(options.skipFitBounds) });
+    }
+}
+
+function toggleWaypointKind(waypointId) {
+    const wp = findWaypointById(waypointId);
+    if (!wp) return;
+    detachOfficialAndSavedState();
+    wp.kind = wp.kind === "via" ? "stop" : "via";
+    if (wp.kind === "stop" && !wp.name && Number.isFinite(wp.lat) && Number.isFinite(wp.lon)) {
+        wp.name = labelForLocation({ lat: wp.lat, lng: wp.lon });
+        fetchNearestPlaceImmediately(wp.id, { lat: wp.lat, lng: wp.lon });
+    }
+    renderWaypointRows();
+    syncWaypointMarkers();
+    updateSaveRouteButtonState();
+    if (window.lastRouteSegments && window.lastRouteSegments.length > 0) {
+        renderLegsSummary(lastRouteLegs, getActiveWaypointObjects());
+        renderTurnByTurn(null, window.lastRouteSegments, lastRouteLegs, getActiveWaypointObjects());
+    }
+}
+
+function activeLegIndexToWaypointInsertIndex(legIndex) {
+    // Map a leg index (between resolved points: Start -> active[0] -> ... -> active[k-1] -> End)
+    // into the insertion position inside currentWaypoints.
+    const active = getActiveWaypointObjects();
+    if (legIndex <= 0) return 0;
+    if (legIndex >= active.length) return currentWaypoints.length;
+    const targetActive = active[legIndex];
+    const realIdx = currentWaypoints.findIndex(wp => wp.id === targetActive.id);
+    return realIdx === -1 ? currentWaypoints.length : realIdx;
+}
+
+function findClosestLegIndexForLatLng(latlng) {
+    const segs = window.lastRouteSegments;
+    if (!Array.isArray(segs) || segs.length === 0) return getActiveWaypointObjects().length;
+    let bestLeg = 0;
+    let bestDistSq = Infinity;
+    for (const seg of segs) {
+        if (!Array.isArray(seg.coords) || seg.coords.length < 2) continue;
+        const legIdx = Number.isFinite(Number(seg.leg_index)) ? Number(seg.leg_index) : 0;
+        for (const pt of seg.coords) {
+            const dSq = (pt[0] - latlng.lat) ** 2 + (pt[1] - latlng.lng) ** 2;
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                bestLeg = legIdx;
+            }
+        }
+    }
+    return bestLeg;
+}
+
+function reverseCurrentRoute() {
+    if (!startMarker || !endMarker) return;
+    detachOfficialAndSavedState();
+    const startLL = getMarkerLatLng(startMarker);
+    const endLL = getMarkerLatLng(endMarker);
+    const startLabel = (document.getElementById("route-start-input")?.value || "").trim();
+    const endLabel = (document.getElementById("route-end-input")?.value || "").trim();
+
+    // Clear via shaping points on route reversal/reordering like Google Maps
+    currentWaypoints = currentWaypoints.filter(wp => wp.kind !== "via").reverse();
+
+    setRoutePoint("start", endLL, {
+        label: endLabel || labelForLocation(endLL),
+        popup: endLabel || "Start Point",
+        openPopup: false,
+        preserveWaypoints: true,
+        skipCalculate: true
+    });
+    setRoutePoint("end", startLL, {
+        label: startLabel || labelForLocation(startLL),
+        popup: startLabel || "Destination",
+        openPopup: false,
+        preserveWaypoints: true,
+        skipCalculate: true
+    });
+    renderWaypointRows();
+    syncWaypointMarkers();
+    updateRoutePlannerToolbarState();
+    calculateRoute();
+}
+
+function makeLoopFromCurrentRoute() {
+    if (!startMarker || !endMarker) return;
+    if (currentWaypoints.length >= MAX_ROUTE_WAYPOINTS) {
+        showToast(`Maximum of ${MAX_ROUTE_WAYPOINTS} waypoints reached.`);
+        return;
+    }
+    const startLL = getMarkerLatLng(startMarker);
+    const endLL = getMarkerLatLng(endMarker);
+    if (getLatLngDistance(startLL.lat, startLL.lng, endLL.lat, endLL.lng) <= 50) {
+        showToast("Route already loops back to start.");
+        return;
+    }
+    const startLabel = (document.getElementById("route-start-input")?.value || "").trim() || labelForLocation(startLL);
+    const endLabel = (document.getElementById("route-end-input")?.value || "").trim() || labelForLocation(endLL);
+
+    detachOfficialAndSavedState();
+    currentWaypoints.push(createCanonicalWaypoint({
+        lat: endLL.lat,
+        lon: endLL.lng,
+        name: endLabel,
+        kind: "stop"
+    }));
+    setRoutePoint("end", startLL, {
+        label: startLabel,
+        popup: startLabel,
+        routeTitle: `${endLabel} Loop`,
+        openPopup: false,
+        preserveWaypoints: true,
+        skipCalculate: true
+    });
+    renderWaypointRows();
+    syncWaypointMarkers();
+    updateRoutePlannerToolbarState();
+    calculateRoute();
+}
+
+function createWaypointMarkerElement(stopNumber, wp) {
+    const el = document.createElement("div");
+    if (wp.kind === "via") {
+        el.className = "waypoint-via-marker";
+        el.title = wp.name ? `Via ${wp.name} (drag to adjust)` : "Route shaping point (drag to adjust)";
+    } else {
+        el.className = "waypoint-stop-marker";
+        el.textContent = String(stopNumber);
+        el.title = wp.name ? `Stop ${stopNumber}: ${wp.name}` : `Stop ${stopNumber}`;
+    }
+    return el;
+}
+
+function buildWaypointPopupContent(wp, stopNumber) {
+    const wrap = document.createElement("div");
+    const title = wp.kind === "via"
+        ? (wp.name ? `Via ${wp.name}` : "Route shaping point")
+        : `Stop ${stopNumber}${wp.name ? `: ${wp.name}` : ""}`;
+    wrap.innerHTML = `
+        <div><strong>${escapeHtml(title)}</strong></div>
+        <div style="font-size:11px;color:#94a3b8;margin-top:2px;">Drag marker to move</div>
+        <div class="waypoint-popup-actions">
+            <button type="button" class="waypoint-popup-btn" data-wp-action="toggle-kind">
+                ${wp.kind === "via" ? "Make named stop" : "Make via point"}
+            </button>
+            <button type="button" class="waypoint-popup-btn danger" data-wp-action="remove">Remove</button>
+        </div>
+    `;
+    wrap.querySelector('[data-wp-action="toggle-kind"]')?.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        activeWaypointPopup?.remove();
+        toggleWaypointKind(wp.id);
+    });
+    wrap.querySelector('[data-wp-action="remove"]')?.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        activeWaypointPopup?.remove();
+        removeWaypointById(wp.id, { skipFitBounds: true });
+    });
+    return wrap;
+}
+
+function syncWaypointMarkers() {
+    waypointMarkers.forEach(marker => removeMapMarker(marker));
+    waypointMarkers = [];
+    if (activeWaypointPopup) {
+        activeWaypointPopup.remove();
+        activeWaypointPopup = null;
+    }
+    updateDynamicOverlaySource("waypoints", "waypoints-source", EMPTY_FEATURE_COLLECTION);
+
+    if (!map) return;
+    let stopCounter = 0;
+    const isLockedOfficial = activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360";
+
+    currentWaypoints.forEach(wp => {
+        wp.marker = null;
+        if (!Number.isFinite(wp.lat) || !Number.isFinite(wp.lon)) return;
+        const stopNumber = wp.kind === "stop" ? ++stopCounter : null;
+        const el = createWaypointMarkerElement(stopNumber, wp);
+        const marker = new maplibregl.Marker({
+            element: el,
+            anchor: "center",
+            draggable: !isLockedOfficial
+        }).setLngLat([wp.lon, wp.lat]).addTo(map);
+
+        if (mapNonPlanMode) {
+            el.style.display = "none";
+        }
+
+        let dragged = false;
+        marker.on("dragstart", () => {
+            dragged = true;
+            if (activeWaypointPopup) {
+                activeWaypointPopup.remove();
+                activeWaypointPopup = null;
+            }
+        });
+        marker.on("drag", () => {
+            const ll = getMarkerLatLng(marker);
+            wp.lat = ll.lat;
+            wp.lon = ll.lng;
+            if (wp.kind === "stop") {
+                fetchNearestPlaceDebounced(wp.id, ll);
+            }
+            if (startMarker && endMarker) {
+                triggerLiveDragRoutePreview(
+                    getMarkerLatLng(startMarker),
+                    getMarkerLatLng(endMarker),
+                    getActiveCanonicalWaypoints()
+                );
+            }
+        });
+        marker.on("dragend", () => {
+            cancelLiveDragPreview();
+            const ll = getMarkerLatLng(marker);
+            wp.lat = ll.lat;
+            wp.lon = ll.lng;
+            detachOfficialAndSavedState();
+            if (wp.kind === "stop") {
+                fetchNearestPlaceImmediately(wp.id, ll);
+            }
+            updateSaveRouteButtonState();
+            calculateRoute({ skipFitBounds: true });
+            setTimeout(() => { dragged = false; }, 50);
+        });
+
+        el.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (dragged || isLockedOfficial) return;
+            if (activeWaypointPopup) {
+                activeWaypointPopup.remove();
+                activeWaypointPopup = null;
+            }
+            activeWaypointPopup = new maplibregl.Popup({ offset: 14, closeOnClick: true })
+                .setLngLat([wp.lon, wp.lat])
+                .setDOMContent(buildWaypointPopupContent(wp, stopNumber))
+                .addTo(map);
+        });
+
+        wp.marker = marker;
+        waypointMarkers.push(marker);
+    });
+}
+
+function renderWaypointRows() {
+    const container = document.getElementById("route-waypoints-container");
+    if (!container) return;
+
+    const activeEl = document.activeElement;
+    const focusedWpId = activeEl?.dataset?.waypointInputId || null;
+    const selStart = activeEl?.selectionStart ?? null;
+    const selEnd = activeEl?.selectionEnd ?? null;
+
+    container.innerHTML = "";
+    let stopNumber = 0;
+
+    currentWaypoints.forEach(wp => {
+        if (wp.kind === "via") {
+            const chipRow = document.createElement("div");
+            chipRow.className = "route-via-chip-row";
+            chipRow.dataset.waypointId = wp.id;
+
+            const label = document.createElement("span");
+            label.className = "route-via-chip-label";
+            const viaText = wp.name
+                ? `Via ${wp.name}`
+                : (Number.isFinite(wp.lat) && Number.isFinite(wp.lon)
+                    ? `Route tweak (${wp.lat.toFixed(4)}, ${wp.lon.toFixed(4)})`
+                    : "Route tweak");
+            label.innerHTML = `<i class="fa-regular fa-circle-dot"></i> ${escapeHtml(viaText)}`;
+
+            const actions = document.createElement("div");
+            actions.className = "route-via-chip-actions";
+
+            const promoteBtn = document.createElement("button");
+            promoteBtn.type = "button";
+            promoteBtn.className = "route-via-chip-btn";
+            promoteBtn.textContent = "Make stop";
+            promoteBtn.addEventListener("click", () => toggleWaypointKind(wp.id));
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "route-via-chip-btn danger";
+            delBtn.title = "Remove route shaping point";
+            delBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+            delBtn.addEventListener("click", () => removeWaypointById(wp.id, { skipFitBounds: true }));
+
+            actions.append(promoteBtn, delBtn);
+            chipRow.append(label, actions);
+            container.appendChild(chipRow);
+            return;
+        }
+
+        stopNumber += 1;
+        const row = document.createElement("div");
+        row.className = "route-planner-row route-waypoint-row";
+        row.dataset.stopRole = "waypoint";
+        row.dataset.waypointId = wp.id;
+
+        const handle = document.createElement("button");
+        handle.type = "button";
+        handle.className = "route-drag-handle";
+        handle.dataset.dragRole = "waypoint";
+        handle.dataset.waypointId = wp.id;
+        handle.title = "Drag to reorder";
+        handle.setAttribute("aria-label", `Reorder stop ${stopNumber}`);
+        handle.innerHTML = '<i class="fa-solid fa-grip-vertical"></i>';
+
+        const badge = document.createElement("span");
+        badge.className = "route-stop-badge";
+        badge.textContent = String(stopNumber);
+
+        const input = document.createElement("input");
+        input.type = "text";
+        input.id = `route-wp-input-${wp.id}`;
+        input.className = "route-coordinate-input";
+        input.dataset.waypointInputId = wp.id;
+        input.placeholder = `Stop ${stopNumber}`;
+        input.value = wp.name || "";
+
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.id = `btn-clear-wp-${wp.id}`;
+        clearBtn.className = `route-input-clear${wp.name ? "" : " hidden"}`;
+        clearBtn.title = "Clear stop text";
+        clearBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+
+        const actions = document.createElement("div");
+        actions.className = "route-waypoint-actions";
+
+        const pgBtn = document.createElement("button");
+        pgBtn.type = "button";
+        pgBtn.className = "route-planner-action";
+        pgBtn.title = "Choose a playground stop";
+        pgBtn.innerHTML = '<i class="fa-solid fa-child-reaching"></i>';
+
+        const pinBtn = document.createElement("button");
+        pinBtn.type = "button";
+        pinBtn.className = "route-planner-action";
+        pinBtn.title = "Drop stop pin on map";
+        pinBtn.innerHTML = '<i class="fa-solid fa-map-pin"></i>';
+
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "route-planner-action danger";
+        removeBtn.title = `Remove stop ${stopNumber}`;
+        removeBtn.innerHTML = '<i class="fa-solid fa-trash-can"></i>';
+
+        const suggestions = document.createElement("div");
+        suggestions.id = `route-wp-suggestions-${wp.id}`;
+        suggestions.className = "route-place-suggestions hidden";
+        suggestions.setAttribute("role", "listbox");
+        suggestions.setAttribute("aria-label", `Stop ${stopNumber} suggestions`);
+
+        input.addEventListener("focus", () => setNavBtnHiddenForSearch(true));
+        input.addEventListener("input", () => {
+            wp.name = input.value;
+            updateClearButton(wp.id, Boolean(input.value));
+            handleAutocompleteInput(wp.id, input.value);
+        });
+        input.addEventListener("blur", () => {
+            setTimeout(() => {
+                hideAutocompleteSuggestions(wp.id);
+                setNavBtnHiddenForSearch(false);
+            }, 140);
+        });
+        input.addEventListener("change", () => {
+            const parsed = parseCoordinateInput(input.value);
+            if (parsed) {
+                setWaypointCoordinate(wp.id, parsed);
+            }
+        });
+
+        clearBtn.addEventListener("click", () => {
+            wp.lat = null;
+            wp.lon = null;
+            wp.name = "";
+            input.value = "";
+            updateClearButton(wp.id, false);
+            hideAutocompleteSuggestions(wp.id);
+            syncWaypointMarkers();
+            if (startMarker && endMarker) {
+                calculateRoute({ skipFitBounds: true });
+            }
+            input.focus();
+        });
+
+        pgBtn.addEventListener("click", async () => {
+            await loadPlaygrounds();
+            input.focus();
+            renderAutocompleteSuggestions(wp.id, playgroundPlaces, "playgrounds");
+        });
+
+        pinBtn.addEventListener("click", () => {
+            routeSelectionTarget = wp.id;
+            stopHomeSelectionMode(false);
+            showToast(`Click the map to place Stop ${stopNumber}.`);
+        });
+
+        removeBtn.addEventListener("click", () => {
+            removeWaypointById(wp.id, { skipFitBounds: true });
+        });
+
+        actions.append(pgBtn, pinBtn, removeBtn);
+        row.append(handle, badge, input, clearBtn, actions, suggestions);
+        container.appendChild(row);
+    });
+
+    if (focusedWpId) {
+        const restored = getRouteTargetInput(focusedWpId);
+        if (restored) {
+            restored.focus();
+            if (selStart !== null && selEnd !== null) {
+                try { restored.setSelectionRange(selStart, selEnd); } catch (_) {}
+            }
+        }
+    }
+    updateRoutePlannerToolbarState();
+}
+
+// --- Live Throttled Drag Rerouting (Pins & Route-Line Drag-to-Shape) ---
+
+function cancelLiveDragPreview() {
+    clearTimeout(liveDragThrottleTimer);
+    liveDragThrottleTimer = null;
+    if (liveDragAbortController) {
+        liveDragAbortController.abort();
+        liveDragAbortController = null;
+    }
+    updateDynamicOverlaySource("routeDragPreview", "route-drag-preview", EMPTY_FEATURE_COLLECTION);
+}
+
+function triggerLiveDragRoutePreview(startLL, endLL, waypointsPayload) {
+    if (!startLL || !endLL) return;
+    const now = Date.now();
+    const waitMs = Math.max(0, 240 - (now - lastLiveDragRequestAt));
+    clearTimeout(liveDragThrottleTimer);
+    liveDragThrottleTimer = setTimeout(async () => {
+        lastLiveDragRequestAt = Date.now();
+        if (liveDragAbortController) {
+            liveDragAbortController.abort();
+        }
+        const controller = new AbortController();
+        liveDragAbortController = controller;
+        const weights = activeSharedWeightsOverride || getWeightsFromSliders();
+        try {
+            const resp = await fetch(`${API_BASE}/api/route`, {
+                method: "POST",
+                signal: controller.signal,
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Client-Source": "web",
+                    "X-Client-Session-Id": analyticsSessionId
+                },
+                body: JSON.stringify({
+                    start_lat: startLL.lat,
+                    start_lon: startLL.lng,
+                    end_lat: endLL.lat,
+                    end_lon: endLL.lng,
+                    waypoints: waypointsPayload,
+                    weights,
+                    offsets: activeSharedOffsetsOverride || getRouteOffsetsFromEditor(),
+                    region: activeRegionId
+                })
+            });
+            if (!resp.ok || controller.signal.aborted) return;
+            const data = await resp.json();
+            if (controller.signal.aborted || data.error || !Array.isArray(data.segments) || data.segments.length === 0) return;
+            drawRoute(data.segments, { skipFitBounds: true });
+            updateDynamicOverlaySource("routeDragPreview", "route-drag-preview", EMPTY_FEATURE_COLLECTION);
+        } catch (err) {
+            if (err?.name !== "AbortError") {
+                console.warn("[LiveDragRoute] Preview failed:", err);
+            }
+        }
+    }, waitMs);
+}
+
+function getLegAnchorLatLngs(legIndex) {
+    const activeWps = getActiveWaypointObjects();
+    const startLL = startMarker ? getMarkerLatLng(startMarker) : null;
+    const endLL = endMarker ? getMarkerLatLng(endMarker) : null;
+    if (!startLL || !endLL) return null;
+    const points = [
+        startLL,
+        ...activeWps.map(wp => ({ lat: wp.lat, lng: wp.lon })),
+        endLL
+    ];
+    const fromIdx = Math.max(0, Math.min(points.length - 2, legIndex));
+    return {
+        from: points[fromIdx],
+        to: points[fromIdx + 1]
+    };
+}
+
+function onRouteDragHandleMouseDown(ev) {
+    if (ev.button !== 0 || !hoveredRouteDragContext || !canShapeCurrentRouteOnMap()) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    const legIndex = hoveredRouteDragContext.legIndex;
+    const anchors = getLegAnchorLatLngs(legIndex);
+    if (!anchors) return;
+
+    map.dragPan.disable();
+    if (activeHoverPopup) {
+        activeHoverPopup.remove();
+        activeHoverPopup = null;
+    }
+
+    const handleEl = routeDragHandleMarker?.getElement?.();
+    if (handleEl) handleEl.classList.add("dragging");
+
+    routeLineDragState = {
+        legIndex,
+        anchors,
+        startScreenX: ev.clientX,
+        startScreenY: ev.clientY,
+        currentLatLng: { ...hoveredRouteDragContext.lngLat },
+        hasMoved: false,
+        originalSegments: Array.isArray(window.lastRouteSegments) ? [...window.lastRouteSegments] : []
+    };
+
+    const onWindowMouseMove = (moveEv) => {
+        if (!routeLineDragState) return;
+        const distPx = Math.hypot(
+            moveEv.clientX - routeLineDragState.startScreenX,
+            moveEv.clientY - routeLineDragState.startScreenY
+        );
+        if (distPx > 5) {
+            routeLineDragState.hasMoved = true;
+        }
+        if (!routeLineDragState.hasMoved) return;
+
+        const rect = map.getCanvas().getBoundingClientRect();
+        const lngLat = map.unproject([moveEv.clientX - rect.left, moveEv.clientY - rect.top]);
+        routeLineDragState.currentLatLng = { lat: lngLat.lat, lng: lngLat.lng };
+        routeDragHandleMarker?.setLngLat([lngLat.lng, lngLat.lat]);
+
+        // Instant dashed fallback line while throttled Rust route computes
+        const { from, to } = routeLineDragState.anchors;
+        updateDynamicOverlaySource("routeDragPreview", "route-drag-preview", {
+            type: "FeatureCollection",
+            features: [{
+                type: "Feature",
+                geometry: {
+                    type: "LineString",
+                    coordinates: [
+                        [from.lng, from.lat],
+                        [lngLat.lng, lngLat.lat],
+                        [to.lng, to.lat]
+                    ]
+                },
+                properties: {}
+            }]
+        });
+
+        // Live throttled reroute with temporary via point inserted at legIndex
+        const previewWps = getActiveCanonicalWaypoints();
+        previewWps.splice(routeLineDragState.legIndex, 0, {
+            lat: lngLat.lat,
+            lon: lngLat.lng,
+            name: "",
+            kind: "via"
+        });
+        triggerLiveDragRoutePreview(getMarkerLatLng(startMarker), getMarkerLatLng(endMarker), previewWps);
+    };
+
+    const cleanupDrag = (commit) => {
+        window.removeEventListener("mousemove", onWindowMouseMove);
+        window.removeEventListener("mouseup", onWindowMouseUp);
+        window.removeEventListener("keydown", onKeyDown);
+        cancelLiveDragPreview();
+        map.dragPan.enable();
+
+        const finished = routeLineDragState;
+        routeLineDragState = null;
+        hideRouteDragHandle();
+
+        if (!finished) return;
+        if (commit && finished.hasMoved) {
+            const insertIdx = activeLegIndexToWaypointInsertIndex(finished.legIndex);
+            addStopAtCoordinate(finished.currentLatLng, {
+                kind: "via",
+                label: "",
+                insertIndex: insertIdx,
+                skipFitBounds: true
+            });
+        } else if (!commit && finished.originalSegments.length > 0) {
+            drawRoute(finished.originalSegments, { skipFitBounds: true });
+        }
+    };
+
+    const onWindowMouseUp = () => cleanupDrag(true);
+    const onKeyDown = (keyEv) => {
+        if (keyEv.key === "Escape") {
+            cleanupDrag(false);
+        }
+    };
+
+    window.addEventListener("mousemove", onWindowMouseMove);
+    window.addEventListener("mouseup", onWindowMouseUp);
+    window.addEventListener("keydown", onKeyDown);
+}
+
+// --- Pointer Drag-to-Reorder Across Start, Stops, and Destination ---
+
+function getReorderablePlannerRows() {
+    const root = document.getElementById("route-planner-inputs");
+    if (!root) return [];
+    return Array.from(root.querySelectorAll(".route-planner-row[data-stop-role]"));
+}
+
+function initPlannerDragReorder() {
+    const root = document.getElementById("route-planner-inputs");
+    if (!root || root.dataset.dragInit === "1") return;
+    root.dataset.dragInit = "1";
+
+    root.addEventListener("pointerdown", (ev) => {
+        const handle = ev.target.closest(".route-drag-handle");
+        if (!handle || ev.button !== 0) return;
+        const sourceRow = handle.closest(".route-planner-row[data-stop-role]");
+        if (!sourceRow) return;
+
+        const rows = getReorderablePlannerRows();
+        const fromIndex = rows.indexOf(sourceRow);
+        if (fromIndex === -1 || rows.length < 2) return;
+
+        ev.preventDefault();
+        sourceRow.classList.add("is-dragging");
+        plannerDragState = {
+            fromIndex,
+            targetIndex: fromIndex,
+            rows
+        };
+
+        const clearDropClasses = () => {
+            plannerDragState?.rows.forEach(r => r.classList.remove("drag-over-above", "drag-over-below"));
+        };
+
+        const onPointerMove = (moveEv) => {
+            if (!plannerDragState) return;
+            clearDropClasses();
+            let chosenIdx = plannerDragState.rows.length - 1;
+            for (let i = 0; i < plannerDragState.rows.length; i++) {
+                const rect = plannerDragState.rows[i].getBoundingClientRect();
+                const midY = rect.top + rect.height / 2;
+                if (moveEv.clientY < midY) {
+                    chosenIdx = i;
+                    plannerDragState.rows[i].classList.add("drag-over-above");
+                    break;
+                }
+                if (i === plannerDragState.rows.length - 1) {
+                    plannerDragState.rows[i].classList.add("drag-over-below");
+                }
+            }
+            plannerDragState.targetIndex = chosenIdx;
+        };
+
+        const onPointerUp = () => {
+            window.removeEventListener("pointermove", onPointerMove);
+            window.removeEventListener("pointerup", onPointerUp);
+            window.removeEventListener("pointercancel", onPointerUp);
+            if (!plannerDragState) return;
+            clearDropClasses();
+            sourceRow.classList.remove("is-dragging");
+            const { fromIndex: srcIdx, targetIndex: dstIdx } = plannerDragState;
+            plannerDragState = null;
+            if (srcIdx !== dstIdx) {
+                reorderAllPlannerStops(srcIdx, dstIdx);
+            }
+        };
+
+        window.addEventListener("pointermove", onPointerMove);
+        window.addEventListener("pointerup", onPointerUp);
+        window.addEventListener("pointercancel", onPointerUp);
+    });
+}
+
+function reorderAllPlannerStops(fromIndex, toIndex) {
+    const startInput = document.getElementById("route-start-input");
+    const endInput = document.getElementById("route-end-input");
+    const startLL = startMarker ? getMarkerLatLng(startMarker) : null;
+    const endLL = endMarker ? getMarkerLatLng(endMarker) : null;
+
+    // Build unified slot list: [Start, ...namedStops, Destination]
+    // Clearing via shaping points on reorder matches Google Maps behavior.
+    const namedStops = currentWaypoints.filter(wp => wp.kind !== "via");
+    const slots = [
+        {
+            lat: startLL ? startLL.lat : null,
+            lon: startLL ? startLL.lng : null,
+            name: (startInput?.value || "").trim()
+        },
+        ...namedStops.map(wp => ({
+            id: wp.id,
+            lat: wp.lat,
+            lon: wp.lon,
+            name: wp.name
+        })),
+        {
+            lat: endLL ? endLL.lat : null,
+            lon: endLL ? endLL.lng : null,
+            name: (endInput?.value || "").trim()
+        }
+    ];
+
+    if (fromIndex < 0 || fromIndex >= slots.length || toIndex < 0 || toIndex >= slots.length) return;
+    const [moved] = slots.splice(fromIndex, 1);
+    slots.splice(toIndex, 0, moved);
+
+    detachOfficialAndSavedState();
+    const hadViaPoints = currentWaypoints.some(wp => wp.kind === "via");
+
+    const newStart = slots[0];
+    const newEnd = slots[slots.length - 1];
+    const newMid = slots.slice(1, -1);
+
+    currentWaypoints = newMid.map(item => createCanonicalWaypoint({
+        id: item.id,
+        lat: item.lat,
+        lon: item.lon,
+        name: item.name,
+        kind: "stop"
+    }));
+
+    if (Number.isFinite(newStart.lat) && Number.isFinite(newStart.lon)) {
+        setRoutePoint("start", [newStart.lat, newStart.lon], {
+            label: newStart.name || labelForLocation({ lat: newStart.lat, lng: newStart.lon }),
+            popup: newStart.name || "Start Point",
+            openPopup: false,
+            preserveWaypoints: true,
+            skipCalculate: true
+        });
+    } else {
+        if (startMarker) { removeMapMarker(startMarker); startMarker = null; }
+        updateRouteInputValue("start", newStart.name || "");
+    }
+
+    if (Number.isFinite(newEnd.lat) && Number.isFinite(newEnd.lon)) {
+        setRoutePoint("end", [newEnd.lat, newEnd.lon], {
+            label: newEnd.name || labelForLocation({ lat: newEnd.lat, lng: newEnd.lon }),
+            popup: newEnd.name || "Destination",
+            openPopup: false,
+            preserveWaypoints: true,
+            skipCalculate: true
+        });
+    } else {
+        if (endMarker) { removeMapMarker(endMarker); endMarker = null; }
+        updateRouteInputValue("end", newEnd.name || "");
+    }
+
+    renderWaypointRows();
+    syncWaypointMarkers();
+    updateRoutePlannerToolbarState();
+    updateSaveRouteButtonState();
+    if (hadViaPoints) {
+        showToast("Stops reordered (route shaping tweaks cleared).");
+    }
+    if (startMarker && endMarker) {
+        calculateRoute();
+    } else {
+        clearPolylines();
+        document.getElementById("route-info")?.classList.add("hidden");
+    }
+}
+
+function initMapContextMenu() {
+    const menu = document.getElementById("map-context-menu");
+    if (!menu || menu.dataset.init === "1") return;
+    menu.dataset.init = "1";
+
+    menu.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-context-action]");
+        if (!btn || !mapContextMenuLatLng) return;
+        const action = btn.dataset.contextAction;
+        const ll = { ...mapContextMenuLatLng };
+        hideMapContextMenu();
+
+        if (action === "start") {
+            setRoutePoint("start", ll, { popup: "Start Point", preserveWaypoints: true });
+            updatePlaygroundStartText("Custom Start");
+        } else if (action === "end") {
+            setRoutePoint("end", ll, { popup: "Destination", preserveWaypoints: true });
+        } else if (action === "add-stop") {
+            addStopAtCoordinate(ll, { kind: "stop" });
+            showToast("Stop added before destination.");
+        } else if (action === "add-via") {
+            const closestLeg = findClosestLegIndexForLatLng(ll);
+            const insertIdx = activeLegIndexToWaypointInsertIndex(closestLeg);
+            addStopAtCoordinate(ll, { kind: "via", label: "", insertIndex: insertIdx, skipFitBounds: true });
+            showToast("Route shaped through selected point.");
+        }
+    });
+
+    document.addEventListener("click", (ev) => {
+        if (!menu.classList.contains("hidden") && !menu.contains(ev.target)) {
+            hideMapContextMenu();
+        }
+    });
+    document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") hideMapContextMenu();
+    });
+}
+
+function renderLegsSummary(legs, activeWaypoints) {
+    const container = document.getElementById("route-legs-summary");
+    if (!container) return;
+    if (!Array.isArray(legs) || legs.length <= 1) {
+        container.classList.add("hidden");
+        container.innerHTML = "";
+        return;
+    }
+
+    // Group legs separated by `via` points into visible Stop-to-Stop legs
+    const startName = (document.getElementById("route-start-input")?.value || "").trim() || "Start";
+    const endName = (document.getElementById("route-end-input")?.value || "").trim() || "Destination";
+    const groupedLegs = [];
+    let currentLabelFrom = startName;
+    let accumMeters = 0;
+    let accumAscentM = 0;
+    let stopNum = 0;
+
+    legs.forEach((leg, i) => {
+        accumMeters += Number(leg.distance_meters) || 0;
+        accumAscentM += Number(leg.elevation_summary?.total_ascent_meters) || 0;
+        const targetWp = activeWaypoints[i];
+        const isLastLeg = i === legs.length - 1;
+        if (isLastLeg || !targetWp || targetWp.kind !== "via") {
+            let toLabel = endName;
+            if (!isLastLeg && targetWp) {
+                stopNum += 1;
+                toLabel = `Stop ${stopNum}${targetWp.name ? `: ${targetWp.name}` : ""}`;
+            }
+            groupedLegs.push({
+                from: currentLabelFrom,
+                to: toLabel,
+                distanceMeters: accumMeters,
+                ascentMeters: accumAscentM
+            });
+            currentLabelFrom = toLabel;
+            accumMeters = 0;
+            accumAscentM = 0;
+        }
+    });
+
+    if (groupedLegs.length <= 1) {
+        container.classList.add("hidden");
+        container.innerHTML = "";
+        return;
+    }
+
+    const totalStops = activeWaypoints.filter(wp => wp.kind !== "via").length;
+    container.innerHTML = `
+        <div class="route-legs-summary-header">
+            <span><i class="fa-solid fa-flag"></i> ${totalStops} ${totalStops === 1 ? "Stop" : "Stops"}</span>
+            <span>${groupedLegs.length} Legs</span>
+        </div>
+    `;
+    groupedLegs.forEach((g) => {
+        const row = document.createElement("div");
+        row.className = "route-leg-item";
+        const mins = Math.max(1, Math.round(g.distanceMeters / (4.47 * 60)));
+        const elevTxt = g.ascentMeters >= 3 ? ` · ↑${Math.round(g.ascentMeters * 3.28084)} ft` : "";
+        row.innerHTML = `
+            <span class="route-leg-label" title="${escapeHtml(`${g.from} → ${g.to}`)}">${escapeHtml(g.to)}</span>
+            <span class="route-leg-meta">${formatDistance(g.distanceMeters)} · ${mins} min${elevTxt}</span>
+        `;
+        container.appendChild(row);
+    });
+    container.classList.remove("hidden");
+}
+
+// Callback used by active Navigation when stops are added/removed/reordered mid-ride
+window.applyNavigationRouteUpdate = function(updated) {
+    if (!updated) return;
+    if (Array.isArray(updated.waypoints)) {
+        currentWaypoints = updated.waypoints
+            .map(wp => createCanonicalWaypoint(wp))
+            .filter(Boolean);
+        renderWaypointRows();
+        syncWaypointMarkers();
+        updateRoutePlannerToolbarState();
+    }
+    if (updated.destination && Number.isFinite(updated.destination.lat) && Number.isFinite(updated.destination.lng)) {
+        setRoutePoint("end", [updated.destination.lat, updated.destination.lng], {
+            label: updated.destination.name || undefined,
+            openPopup: false,
+            preserveWaypoints: true,
+            skipCalculate: true
+        });
+    }
+    if (Array.isArray(updated.segments)) {
+        window.lastRouteSegments = updated.segments;
+        lastRouteLegs = Array.isArray(updated.legs) ? updated.legs : [];
+        drawRoute(updated.segments, { skipFitBounds: true });
+    }
+};
+
+window.getNavigationHelperContext = function() {
+    return {
+        apiBase: API_BASE,
+        region: activeRegionId,
+        analyticsSessionId,
+        homeLocation,
+        loadPlaygrounds: async () => {
+            await loadPlaygrounds();
+            return playgroundPlaces;
+        }
+    };
+};
 
 // Create customized SVG marker element for MapLibre markers
 function createCustomIcon(color) {
@@ -1743,15 +3051,19 @@ function initEventListeners() {
             updateClearButton("start", false);
             hideAutocompleteSuggestions("start");
             document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
-            clearWaypoints();
+            if (activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360") {
+                clearWaypoints();
+            }
             lockWeights(false);
             activeSavedRouteId = null;
             activeOfficialRouteType = null;
             clearSharedRouteViewState();
             lastRouteLengthMeters = null;
             lastRouteElevationGainMeters = null;
+            lastRouteLegs = [];
             clearPolylines();
             document.getElementById("route-info").classList.add("hidden");
+            updateRoutePlannerToolbarState();
             updateSaveRouteButtonState();
         });
     }
@@ -1766,19 +3078,42 @@ function initEventListeners() {
             updateClearButton("end", false);
             hideAutocompleteSuggestions("end");
             document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
-            clearWaypoints();
+            if (activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360") {
+                clearWaypoints();
+            }
             lockWeights(false);
             activeSavedRouteId = null;
             activeOfficialRouteType = null;
             clearSharedRouteViewState();
             lastRouteLengthMeters = null;
             lastRouteElevationGainMeters = null;
+            lastRouteLegs = [];
             setCurrentRouteTitle();
             clearPolylines();
             document.getElementById("route-info").classList.add("hidden");
+            updateRoutePlannerToolbarState();
             updateSaveRouteButtonState();
         });
     }
+
+    const addStopBtn = document.getElementById("btn-add-stop");
+    if (addStopBtn) {
+        addStopBtn.addEventListener("click", () => addEmptyStopBeforeDestination());
+    }
+
+    const reverseRouteBtn = document.getElementById("btn-reverse-route");
+    if (reverseRouteBtn) {
+        reverseRouteBtn.addEventListener("click", () => reverseCurrentRoute());
+    }
+
+    const loopRouteBtn = document.getElementById("btn-loop-route");
+    if (loopRouteBtn) {
+        loopRouteBtn.addEventListener("click", () => makeLoopFromCurrentRoute());
+    }
+
+    initPlannerDragReorder();
+    initMapContextMenu();
+    updateRoutePlannerToolbarState();
 
     if (startCurrentBtn) {
         startCurrentBtn.addEventListener("click", async () => {
@@ -1850,9 +3185,23 @@ function initEventListeners() {
     if (navBtn) {
         navBtn.addEventListener("click", () => {
             if (window.lastRouteSegments && window.lastRouteSegments.length > 0) {
+                const startNameVal = (document.getElementById("route-start-input")?.value || "").trim() || "Start Point";
+                const endNameVal = (document.getElementById("route-end-input")?.value || "").trim() || currentRouteTitle || "Destination";
+                const endLL = endMarker ? getMarkerLatLng(endMarker) : null;
                 Navigation.start(window.lastRouteSegments, map, {
                     weights: activeSharedWeightsOverride || getWeightsFromSliders(),
-                    offsets: activeSharedOffsetsOverride || getRouteOffsetsFromEditor()
+                    offsets: activeSharedOffsetsOverride || getRouteOffsetsFromEditor(),
+                    region: activeRegionId,
+                    waypoints: getActiveCanonicalWaypoints(),
+                    legs: lastRouteLegs,
+                    startName: startNameVal,
+                    destinationName: endNameVal,
+                    destination: endLL ? { lat: endLL.lat, lng: endLL.lng, name: endNameVal } : null,
+                    onRouteModified: (updated) => {
+                        if (typeof window.applyNavigationRouteUpdate === "function") {
+                            window.applyNavigationRouteUpdate(updated);
+                        }
+                    }
                 });
             } else {
                 alert("No route to navigate. Compute a route first.");
@@ -2432,8 +3781,13 @@ function saveLocalSavedRoutes(items) {
 function normalizeSavedRoute(route, fallbackUserId = null) {
     const rawWaypoints = Array.isArray(route?.waypoints)
         ? route.waypoints
-            .filter(wp => Array.isArray(wp) && wp.length >= 2 && Number.isFinite(Number(wp[0])) && Number.isFinite(Number(wp[1])))
-            .map(wp => [Number(wp[0]), Number(wp[1])])
+            .filter(wp => wp && typeof wp === "object" && Number.isFinite(Number(wp.lat)) && Number.isFinite(Number(wp.lon)))
+            .map(wp => ({
+                lat: Number(wp.lat),
+                lon: Number(wp.lon),
+                name: String(wp.name || "").trim().slice(0, 200),
+                kind: wp.kind === "via" ? "via" : "stop"
+            }))
         : [];
     const totalLengthMeters = Number.isFinite(Number(route?.total_length_meters)) && Number(route?.total_length_meters) > 0
         ? Number(route.total_length_meters)
@@ -2693,8 +4047,9 @@ function buildStatelessShareParams(payload) {
         params.set(
             "wp",
             payload.waypoints
-                .slice(0, 25)
-                .map(wp => `${Number(wp[0]).toFixed(6)},${Number(wp[1]).toFixed(6)}`)
+                .slice(0, MAX_ROUTE_WAYPOINTS)
+                .filter(wp => wp && typeof wp === "object" && Number.isFinite(Number(wp.lat)) && Number.isFinite(Number(wp.lon)))
+                .map(wp => `${Number(wp.lat).toFixed(6)},${Number(wp.lon).toFixed(6)}`)
                 .join(";")
         );
     }
@@ -2736,7 +4091,7 @@ function buildSharePayloadFromCurrentPlan() {
         end_lon: endLatLng.lng,
         start_point_name: startPointName,
         end_point_name: endPointName,
-        waypoints: Array.isArray(currentWaypoints) ? currentWaypoints.map(wp => [Number(wp[0]), Number(wp[1])]) : [],
+        waypoints: getActiveCanonicalWaypoints(),
         region: activeRegionId || "",
         weights: activeSharedWeightsOverride || getWeightsFromSliders(),
         offsets: activeSharedOffsetsOverride || getRouteOffsetsFromEditor(),
@@ -2955,9 +4310,9 @@ async function loadIncomingSharedRouteFromUrl() {
         const waypoints = [];
         const rawWp = (params.get("wp") || "").trim();
         if (rawWp) {
-            rawWp.split(";").slice(0, 25).forEach(item => {
+            rawWp.split(";").slice(0, MAX_ROUTE_WAYPOINTS).forEach(item => {
                 const parsed = parseCoordinateInput(item);
-                if (parsed) waypoints.push([parsed.lat, parsed.lng]);
+                if (parsed) waypoints.push({ lat: parsed.lat, lon: parsed.lng, name: "", kind: "stop" });
             });
         }
         const parsedWeights = {};
@@ -3069,7 +4424,7 @@ async function saveCurrentRoute(name) {
         end_lon: endLatLng.lng,
         start_point_name: startPointName,
         end_point_name: endPointName,
-        waypoints: Array.isArray(currentWaypoints) ? currentWaypoints.map(wp => [Number(wp[0]), Number(wp[1])]) : [],
+        waypoints: getActiveCanonicalWaypoints(),
         region: activeRegionId || "",
         total_length_meters: lastRouteLengthMeters,
         notes: "",
@@ -3386,10 +4741,20 @@ function clearRoute() {
 }
 
 function clearWaypoints() {
+    cancelLiveDragPreview();
+    hideRouteDragHandle();
     waypointMarkers.forEach(marker => removeMapMarker(marker));
     waypointMarkers = [];
     currentWaypoints = [];
+    lastRouteLegs = [];
+    if (activeWaypointPopup) {
+        activeWaypointPopup.remove();
+        activeWaypointPopup = null;
+    }
     updateDynamicOverlaySource("waypoints", "waypoints-source", EMPTY_FEATURE_COLLECTION);
+    renderWaypointRows();
+    renderLegsSummary([], []);
+    updateRoutePlannerToolbarState();
 }
 
 function clearPolylines() {
@@ -3410,20 +4775,21 @@ function debouncedCalculateRoute() {
 }
 
 // Call backend API to compute route and render path on map
-async function calculateRoute() {
+async function calculateRoute(options = {}) {
     if (!startMarker || !endMarker) return;
     const requestSeq = ++calculateRouteRequestSeq;
 
     const startLatLng = getMarkerLatLng(startMarker);
     const endLatLng = getMarkerLatLng(endMarker);
     const weights = activeSharedWeightsOverride || getWeightsFromSliders();
+    const canonicalWaypoints = getActiveCanonicalWaypoints();
 
     const requestBody = {
         start_lat: startLatLng.lat,
         start_lon: startLatLng.lng,
         end_lat: endLatLng.lat,
         end_lon: endLatLng.lng,
-        waypoints: currentWaypoints,
+        waypoints: canonicalWaypoints,
         weights: weights,
         offsets: activeSharedOffsetsOverride || getRouteOffsetsFromEditor(),
         region: activeRegionId
@@ -3451,7 +4817,8 @@ async function calculateRoute() {
         }
 
         // Draw path segments
-        drawRoute(data.segments);
+        lastRouteLegs = Array.isArray(data.legs) ? data.legs : [];
+        drawRoute(data.segments, { skipFitBounds: Boolean(options.skipFitBounds) });
         activePlanMapSource = "planner";
         sendAnalyticsEvent("/api/analytics/route-event", {
             event_type: "route_rendered",
@@ -3460,7 +4827,7 @@ async function calculateRoute() {
             start_lon: startLatLng.lng,
             end_lat: endLatLng.lat,
             end_lon: endLatLng.lng,
-            waypoint_count: currentWaypoints.length,
+            waypoint_count: canonicalWaypoints.length,
             total_length_meters: data.total_length_meters,
             total_weight: data.total_weight,
             segment_count: Array.isArray(data.segments) ? data.segments.length : 0,
@@ -3482,12 +4849,14 @@ async function calculateRoute() {
         document.getElementById("info-distance").textContent = `${distanceMiles} mi`;
         document.getElementById("info-cost").textContent = costScore;
         setCurrentRouteTitle(currentRouteTitle);
+        renderLegsSummary(lastRouteLegs, getActiveWaypointObjects());
         renderElevationProfile(data.elevation_summary, data.elevation_profile, data.segments);
         document.getElementById("route-info").classList.remove("hidden");
+        updateRoutePlannerToolbarState();
         updateSaveRouteButtonState();
 
         // Render turn-by-turn directions dynamically
-        renderTurnByTurn(null, data.segments);
+        renderTurnByTurn(null, data.segments, lastRouteLegs, getActiveWaypointObjects());
 
     } catch (err) {
         console.error("Failed to fetch route:", err);
@@ -3496,7 +4865,7 @@ async function calculateRoute() {
 }
 
 // Draw route segments on the MapLibre map with type-specific color styling
-function drawRoute(segments) {
+function drawRoute(segments, options = {}) {
     clearPolylines();
 
     // Build one continuous casing underneath the entire route so segment joints stay seamless
@@ -3567,6 +4936,7 @@ function drawRoute(segments) {
             },
             properties: {
                 featureId: `seg-${idx}`,
+                leg_index: Number.isFinite(Number(segment.leg_index)) ? Number(segment.leg_index) : 0,
                 color,
                 name: segment.name || "Route Segment",
                 tooltipHtml
@@ -3606,7 +4976,7 @@ function drawRoute(segments) {
     });
 
     activeRouteBoundsPoints = boundsPoints;
-    if (boundsPoints.length > 0) {
+    if (boundsPoints.length > 0 && !options.skipFitBounds) {
         fitMapToLatLngs(map, boundsPoints, getFitBoundsOptions());
     }
 
@@ -3700,7 +5070,9 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
 
     // Otherwise, unlock weights and use dynamic router
     lockWeights(false);
-    currentWaypoints = waypoints;
+    currentWaypoints = (Array.isArray(waypoints) ? waypoints : [])
+        .map(wp => createCanonicalWaypoint(wp))
+        .filter(Boolean);
 
     const startLatLng = toLatLng(startCoords);
     const endLatLng = toLatLng(endCoords);
@@ -3731,21 +5103,12 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
         fetchNearestPlaceImmediately("end", endLatLng);
     }
 
-    // Draw waypoints as small, semi-transparent amber circles via MapLibre circle layer
-    const wpFeatures = waypoints.map((wp, index) => ({
-        type: "Feature",
-        geometry: { type: "Point", coordinates: [Number(wp[1]), Number(wp[0])] },
-        properties: {
-            label: `Waypoint ${index + 1}: ${Number(wp[0]).toFixed(3)}, ${Number(wp[1]).toFixed(3)}`
-        }
-    }));
-    updateDynamicOverlaySource("waypoints", "waypoints-source", {
-        type: "FeatureCollection",
-        features: wpFeatures
-    });
+    renderWaypointRows();
+    syncWaypointMarkers();
 
     // Render official turn-by-turn directions if applicable
     renderTurnByTurn(routeType);
+    updateRoutePlannerToolbarState();
     updateSaveRouteButtonState();
 
     // Trigger path calculation
@@ -3853,7 +5216,7 @@ function lockWeights(lock) {
     }
 }
 
-function renderTurnByTurn(routeType, segments = null) {
+function renderTurnByTurn(routeType, segments = null, legs = null, activeWaypoints = null) {
     const tbtContainer = document.getElementById("turn-by-turn-container");
     const tbtList = document.getElementById("turn-by-turn-list");
     
@@ -3861,19 +5224,21 @@ function renderTurnByTurn(routeType, segments = null) {
     
     let cues = [];
     if (routeType && OFFICIAL_CUES[routeType]) {
-        cues = OFFICIAL_CUES[routeType];
+        cues = OFFICIAL_CUES[routeType].map(text => ({ text, isStopArrival: false }));
     } else if (segments && segments.length > 0) {
-        cues = generateDynamicCues(segments);
+        cues = generateDynamicCues(segments, legs, activeWaypoints);
     }
     
     if (cues.length > 0) {
         tbtList.innerHTML = "";
-        cues.forEach((cue, index) => {
+        cues.forEach((cueObj, index) => {
+            const text = typeof cueObj === "string" ? cueObj : cueObj.text;
+            const isStop = Boolean(cueObj && typeof cueObj === "object" && cueObj.isStopArrival);
             const li = document.createElement("li");
-            li.className = "cue-item";
+            li.className = isStop ? "cue-item cue-stop-arrival" : "cue-item";
             li.innerHTML = `
                 <span class="cue-number">${index + 1}</span>
-                <span class="cue-text">${cue}</span>
+                <span class="cue-text">${escapeHtml(text)}</span>
             `;
             tbtList.appendChild(li);
         });
@@ -3908,71 +5273,98 @@ function formatDistance(meters) {
     }
 }
 
-// Generate dynamic cues from route segments
-function generateDynamicCues(segments) {
+// Generate dynamic cues from route segments (with stop arrival milestones)
+function generateDynamicCues(segments, legs = null, activeWaypoints = null) {
     if (!segments || segments.length === 0) return [];
 
-    // 1. Group segments by street name
-    const grouped = [];
-    segments.forEach(seg => {
-        const last = grouped[grouped.length - 1];
-        if (last && last.name === seg.name) {
-            last.length += seg.length;
-            if (seg.coords && seg.coords.length > 1) {
-                last.coords.push(seg.coords[1]);
+    const hasLegs = Array.isArray(legs) && legs.length > 1 && Array.isArray(activeWaypoints);
+    const buildCuesForSlice = (slice, isFirstLeg) => {
+        if (!slice || slice.length === 0) return [];
+        const grouped = [];
+        slice.forEach(seg => {
+            const last = grouped[grouped.length - 1];
+            if (last && last.name === seg.name) {
+                last.length += seg.length;
+                if (seg.coords && seg.coords.length > 1) {
+                    last.coords.push(seg.coords[1]);
+                }
+            } else {
+                grouped.push({
+                    name: seg.name || "Unnamed Path",
+                    length: seg.length,
+                    coords: seg.coords ? [...seg.coords] : []
+                });
             }
+        });
+
+        const out = [];
+        if (isFirstLeg) {
+            out.push({ text: `Start your route heading on ${grouped[0].name}.`, isStopArrival: false });
         } else {
-            grouped.push({
-                name: seg.name || "Unnamed Path",
-                length: seg.length,
-                coords: seg.coords ? [...seg.coords] : []
-            });
+            out.push({ text: `Continue on ${grouped[0].name}.`, isStopArrival: false });
         }
-    });
 
-    const cues = [];
-    cues.push(`Start your route heading on ${grouped[0].name}.`);
+        for (let i = 0; i < grouped.length - 1; i++) {
+            const legA = grouped[i];
+            const legB = grouped[i + 1];
+            const coordsA = legA.coords;
+            const ptA1 = coordsA[coordsA.length - 2] || coordsA[0];
+            const ptA2 = coordsA[coordsA.length - 1];
+            const bearingA = getBearing(ptA1, ptA2);
 
-    // 2. Generate turn actions between grouped legs
-    for (let i = 0; i < grouped.length - 1; i++) {
-        const legA = grouped[i];
-        const legB = grouped[i + 1];
+            const coordsB = legB.coords;
+            const ptB1 = coordsB[0];
+            const ptB2 = coordsB[1] || coordsB[0];
+            const bearingB = getBearing(ptB1, ptB2);
 
-        // Get final bearing of Leg A
-        const coordsA = legA.coords;
-        const ptA1 = coordsA[coordsA.length - 2] || coordsA[0];
-        const ptA2 = coordsA[coordsA.length - 1];
-        const bearingA = getBearing(ptA1, ptA2);
+            let diff = bearingB - bearingA;
+            if (diff > 180) diff -= 360;
+            if (diff < -180) diff += 360;
 
-        // Get initial bearing of Leg B
-        const coordsB = legB.coords;
-        const ptB1 = coordsB[0];
-        const ptB2 = coordsB[1] || coordsB[0];
-        const bearingB = getBearing(ptB1, ptB2);
+            let action = "Continue onto";
+            if (diff > 45 && diff <= 135) action = "Turn right onto";
+            else if (diff > 135) action = "Make a sharp right onto";
+            else if (diff > 15 && diff <= 45) action = "Slight right onto";
+            else if (diff < -45 && diff >= -135) action = "Turn left onto";
+            else if (diff < -135) action = "Make a sharp left onto";
+            else if (diff < -15 && diff >= -45) action = "Slight left onto";
+            else action = "Go straight onto";
 
-        // Calculate turn angle difference
-        let diff = bearingB - bearingA;
-        if (diff > 180) diff -= 360;
-        if (diff < -180) diff += 360;
+            out.push({ text: `Go for ${formatDistance(legA.length)}, then ${action} ${legB.name}.`, isStopArrival: false });
+        }
+        return out;
+    };
 
-        // Classify turn direction
-        let action = "Continue onto";
-        if (diff > 45 && diff <= 135) action = "Turn right onto";
-        else if (diff > 135) action = "Make a sharp right onto";
-        else if (diff > 15 && diff <= 45) action = "Slight right onto";
-        else if (diff < -45 && diff >= -135) action = "Turn left onto";
-        else if (diff < -135) action = "Make a sharp left onto";
-        else if (diff < -15 && diff >= -45) action = "Slight left onto";
-        else action = "Go straight onto";
-
-        const distStr = formatDistance(legA.length);
-        cues.push(`Go for ${distStr}, then ${action} ${legB.name}.`);
+    if (!hasLegs) {
+        const cues = buildCuesForSlice(segments, true);
+        const lastDistStr = formatDistance(segments.reduce((sum, s) => sum + (Number(s.length) || 0), 0));
+        cues.push({ text: `Arrive at your destination (${lastDistStr} total).`, isStopArrival: true });
+        return cues;
     }
 
-    const lastLeg = grouped[grouped.length - 1];
-    const lastDistStr = formatDistance(lastLeg.length);
-    cues.push(`Go for ${lastDistStr} to arrive at your destination.`);
-
+    const cues = [];
+    let stopNum = 0;
+    let sliceStart = 0;
+    let isFirst = true;
+    legs.forEach((leg, i) => {
+        const targetWp = activeWaypoints[i];
+        const isLastLeg = i === legs.length - 1;
+        if (isLastLeg || !targetWp || targetWp.kind !== "via") {
+            const sliceEnd = Number(leg.segment_end) || segments.length;
+            const legSlice = segments.slice(sliceStart, sliceEnd);
+            cues.push(...buildCuesForSlice(legSlice, isFirst));
+            isFirst = false;
+            sliceStart = sliceEnd;
+            if (!isLastLeg && targetWp) {
+                stopNum += 1;
+                const stopLabel = targetWp.name ? `Stop ${stopNum}: ${targetWp.name}` : `Stop ${stopNum}`;
+                cues.push({ text: `Arrive at ${stopLabel}`, isStopArrival: true });
+            } else {
+                const endLabel = (document.getElementById("route-end-input")?.value || "").trim() || "your destination";
+                cues.push({ text: `Arrive at ${endLabel}`, isStopArrival: true });
+            }
+        }
+    });
     return cues;
 }
 
@@ -4206,7 +5598,13 @@ function renderPresets(regionId) {
         btn.setAttribute("data-start", p.start.join(","));
         btn.setAttribute("data-end", p.end.join(","));
         if (p.waypoints && p.waypoints.length > 0) {
-            btn.setAttribute("data-waypoints", p.waypoints.map(wp => wp.join(",")).join(";"));
+            btn.setAttribute(
+                "data-waypoints",
+                p.waypoints
+                    .filter(wp => wp && typeof wp === "object" && Number.isFinite(Number(wp.lat)) && Number.isFinite(Number(wp.lon)))
+                    .map(wp => `${wp.lat},${wp.lon}`)
+                    .join(";")
+            );
         }
         if (p.route_type) {
             btn.setAttribute("data-route-type", p.route_type);

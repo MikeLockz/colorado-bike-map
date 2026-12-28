@@ -24,7 +24,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     
     <!-- Custom Style -->
-    <link rel="stylesheet" href="style.css?v=20261227-mobile-geo">
+    <link rel="stylesheet" href="style.css?v=20261228-waypoints">
 </head>
 <body>
     <div class="app-container">
@@ -78,9 +78,10 @@
                         <i class="fa-solid fa-chevron-down chevron"></i>
                     </summary>
                     <div class="section-content">
-                        <p id="preset-instruction" class="section-desc">Set a start and destination, or click points directly on the map.</p>
-                        <div class="route-planner-inputs" aria-label="Route planner coordinates">
-                            <div class="route-planner-row">
+                        <p id="preset-instruction" class="section-desc">Set a start, stops, and destination, or right-click / drag the route line on the map.</p>
+                        <div class="route-planner-inputs" id="route-planner-inputs" aria-label="Route planner stops">
+                            <div class="route-planner-row" id="route-row-start" data-stop-role="start">
+                                <button type="button" class="route-drag-handle" data-drag-role="start" title="Drag to reorder" aria-label="Reorder start"><i class="fa-solid fa-grip-vertical"></i></button>
                                 <i class="fa-solid fa-circle route-point-dot start"></i>
                                 <input type="text" id="route-start-input" class="route-coordinate-input" placeholder="Start Location">
                                 <button type="button" id="btn-clear-start" class="route-input-clear hidden" title="Clear start"><i class="fa-solid fa-xmark"></i></button>
@@ -97,7 +98,9 @@
                                 </div>
                                 <div id="route-start-suggestions" class="route-place-suggestions hidden" role="listbox" aria-label="Start location suggestions"></div>
                             </div>
-                            <div class="route-planner-row">
+                            <div id="route-waypoints-container" class="route-waypoints-container" aria-label="Intermediate stops"></div>
+                            <div class="route-planner-row" id="route-row-end" data-stop-role="end">
+                                <button type="button" class="route-drag-handle" data-drag-role="end" title="Drag to reorder" aria-label="Reorder destination"><i class="fa-solid fa-grip-vertical"></i></button>
                                 <i class="fa-solid fa-square route-point-dot end"></i>
                                 <input type="text" id="route-end-input" class="route-coordinate-input" placeholder="Destination">
                                 <button type="button" id="btn-clear-end" class="route-input-clear hidden" title="Clear destination"><i class="fa-solid fa-xmark"></i></button>
@@ -114,6 +117,17 @@
                                 </div>
                                 <div id="route-end-suggestions" class="route-place-suggestions hidden" role="listbox" aria-label="Destination suggestions"></div>
                             </div>
+                        </div>
+                        <div class="route-planner-toolbar" id="route-planner-toolbar">
+                            <button type="button" id="btn-add-stop" class="route-toolbar-btn route-toolbar-btn-primary" title="Add an intermediate stop before destination">
+                                <i class="fa-solid fa-plus"></i> <span>Add stop</span> <span id="waypoint-count-badge" class="waypoint-count-badge hidden"></span>
+                            </button>
+                            <button type="button" id="btn-reverse-route" class="route-toolbar-btn" title="Reverse route order">
+                                <i class="fa-solid fa-up-down"></i> <span>Reverse</span>
+                            </button>
+                            <button type="button" id="btn-loop-route" class="route-toolbar-btn" title="Return to start as a loop">
+                                <i class="fa-solid fa-rotate"></i> <span>Loop</span>
+                            </button>
                         </div>
                         <div id="plan-save-route-bar" class="plan-save-route-bar hidden">
                             <button type="button" id="btn-plan-save-route" class="btn btn-save-route btn-plan-save-route">
@@ -556,6 +570,9 @@
                         </div>
                     </div>
 
+                    <!-- Per-leg breakdown when multi-stop -->
+                    <div id="route-legs-summary" class="route-legs-summary hidden" aria-label="Route stops breakdown"></div>
+
                     <!-- Elevation Summary & Interactive Profile -->
                     <div id="route-elevation-box" class="elevation-profile-box hidden">
                         <div class="elevation-summary-row">
@@ -642,25 +659,67 @@
                     </div>
                 </div>
             </div>
-            <div class="nav-bottom-bar">
-                <button id="nav-mute-btn" class="nav-btn" onclick="Navigation.toggleMute()">
-                    <i class="fa-solid fa-volume-high"></i>
-                </button>
-                <div class="nav-stats">
-                    <div class="nav-stat">
-                        <span class="nav-stat-value" id="nav-remaining-dist">--</span>
-                        <span class="nav-stat-label">remaining</span>
-                    </div>
-                    <div class="nav-stat-divider"></div>
-                    <div class="nav-stat">
-                        <span class="nav-stat-value" id="nav-eta">--</span>
-                        <span class="nav-stat-label">ETA</span>
-                    </div>
-                </div>
-                <button id="nav-exit-btn" class="nav-btn nav-btn-exit" onclick="Navigation.stop(map)">
-                    <i class="fa-solid fa-xmark"></i>
-                </button>
+            <div id="nav-pick-map-banner" class="nav-pick-map-banner hidden">
+                <span><i class="fa-solid fa-map-pin"></i> Tap map to add your next stop</span>
+                <button type="button" id="btn-nav-cancel-pick" class="nav-pick-cancel-btn">Cancel</button>
             </div>
+            <div class="nav-bottom-stack">
+                <div id="nav-next-stop-pill" class="nav-next-stop-pill hidden">
+                    <span class="nav-next-stop-label" id="nav-next-stop-text"></span>
+                    <button type="button" id="btn-nav-skip-next-stop" class="nav-skip-stop-btn" title="Skip this stop">Skip</button>
+                </div>
+                <div id="nav-stops-drawer" class="nav-stops-drawer hidden" aria-label="Trip stops">
+                    <div class="nav-stops-drawer-header">
+                        <h3><i class="fa-solid fa-route"></i> Trip Stops</h3>
+                        <button type="button" id="btn-nav-close-stops" class="nav-drawer-close-btn" aria-label="Close stops"><i class="fa-solid fa-xmark"></i></button>
+                    </div>
+                    <div class="nav-add-stop-box">
+                        <div class="nav-add-stop-input-row">
+                            <i class="fa-solid fa-magnifying-glass"></i>
+                            <input type="text" id="nav-add-stop-input" class="nav-add-stop-input" placeholder="Search to add next stop...">
+                            <button type="button" id="btn-nav-add-stop-clear" class="route-input-clear hidden" aria-label="Clear search"><i class="fa-solid fa-xmark"></i></button>
+                        </div>
+                        <div class="nav-add-stop-chips">
+                            <button type="button" id="btn-nav-add-playground" class="nav-stop-chip"><i class="fa-solid fa-child-reaching"></i> Playgrounds</button>
+                            <button type="button" id="btn-nav-add-home" class="nav-stop-chip"><i class="fa-solid fa-house-chimney"></i> Home</button>
+                            <button type="button" id="btn-nav-pick-on-map" class="nav-stop-chip"><i class="fa-solid fa-map-pin"></i> Pick on map</button>
+                        </div>
+                        <div id="nav-add-stop-suggestions" class="route-place-suggestions hidden" role="listbox"></div>
+                    </div>
+                    <div id="nav-stops-list" class="nav-stops-list"></div>
+                </div>
+                <div class="nav-bottom-bar">
+                    <button id="nav-mute-btn" class="nav-btn" onclick="Navigation.toggleMute()" title="Toggle voice guidance">
+                        <i class="fa-solid fa-volume-high"></i>
+                    </button>
+                    <button id="nav-stops-btn" class="nav-btn nav-btn-stops" type="button" title="Manage or add stops" aria-label="Manage or add stops">
+                        <i class="fa-solid fa-magnifying-glass-plus"></i>
+                        <span id="nav-stops-badge" class="nav-stops-badge hidden">0</span>
+                    </button>
+                    <div class="nav-stats">
+                        <div class="nav-stat">
+                            <span class="nav-stat-value" id="nav-remaining-dist">--</span>
+                            <span class="nav-stat-label">remaining</span>
+                        </div>
+                        <div class="nav-stat-divider"></div>
+                        <div class="nav-stat">
+                            <span class="nav-stat-value" id="nav-eta">--</span>
+                            <span class="nav-stat-label">ETA</span>
+                        </div>
+                    </div>
+                    <button id="nav-exit-btn" class="nav-btn nav-btn-exit" onclick="Navigation.stop(map)" title="Exit navigation">
+                        <i class="fa-solid fa-xmark"></i>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Map Context Menu (Right-click / Long-press / Click with active route) -->
+        <div id="map-context-menu" class="map-context-menu hidden" role="menu" aria-label="Map actions">
+            <button type="button" class="map-context-item" data-context-action="start"><i class="fa-solid fa-circle route-point-dot start"></i> Directions from here</button>
+            <button type="button" class="map-context-item" data-context-action="add-stop"><i class="fa-solid fa-location-dot" style="color: #ffb300;"></i> Add stop here</button>
+            <button type="button" class="map-context-item hidden" id="map-context-via-btn" data-context-action="add-via"><i class="fa-regular fa-circle-dot" style="color: var(--accent-color);"></i> Route via here</button>
+            <button type="button" class="map-context-item" data-context-action="end"><i class="fa-solid fa-square route-point-dot end"></i> Directions to here</button>
         </div>
 
         <!-- Welcome / Geolocation Request Modal -->

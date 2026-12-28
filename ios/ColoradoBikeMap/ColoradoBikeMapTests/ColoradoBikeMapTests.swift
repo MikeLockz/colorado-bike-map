@@ -408,7 +408,7 @@ struct ColoradoBikeMapTests {
           "end_lon": -105.234,
           "start_point_name": "Home",
           "end_point_name": "Valmont Bike Park",
-          "waypoints": [[40.021, -105.252]],
+          "waypoints": [{"lat": 40.021, "lon": -105.252, "name": "Creek Path", "kind": "stop"}],
           "region": "boulder",
           "total_length_meters": 4828.02,
           "notes": ""
@@ -471,7 +471,7 @@ struct ColoradoBikeMapTests {
             endLon: -105.234,
             startPointName: "Pearl St",
             endPointName: "Valmont Bike Park",
-            waypoints: [[40.021, -105.252]],
+            waypoints: [RouteWaypoint(lat: 40.021, lon: -105.252, name: "Creek Path", kind: .stop)],
             region: "boulder"
         ))
         #expect(url.absoluteString.contains("start=40.015000,-105.270000"))
@@ -494,9 +494,9 @@ struct ColoradoBikeMapTests {
             start: [39.93577, -105.05090],
             end: [39.93577, -105.05090],
             waypoints: [
-                [39.93486, -105.03598],
-                [39.92907, -105.04047],
-                [39.93046, -105.05112]
+                RouteWaypoint(lat: 39.93486, lon: -105.03598, kind: .via),
+                RouteWaypoint(lat: 39.92907, lon: -105.04047, kind: .via),
+                RouteWaypoint(lat: 39.93046, lon: -105.05112, kind: .via)
             ],
             routeType: "broomfield_loop",
             region: "broomfield"

@@ -146,6 +146,7 @@ impl PyRoutingGraph {
                         vec![seg.coords[0][0], seg.coords[0][1]],
                         vec![seg.coords[1][0], seg.coords[1][1]],
                     ];
+                    s.set_item("leg_index", seg.leg_index)?;
                     s.set_item("coords", coords)?;
                     s.set_item("type", seg.infra_type)?;
                     s.set_item("name", seg.name)?;
@@ -171,8 +172,21 @@ impl PyRoutingGraph {
                     }
                     seg_list.append(s)?;
                 }
+                let legs_list = PyList::empty(py);
+                for leg in res.legs {
+                    let l = PyDict::new(py);
+                    l.set_item("leg_index", leg.leg_index)?;
+                    l.set_item("segment_start", leg.segment_start)?;
+                    l.set_item("segment_end", leg.segment_end)?;
+                    l.set_item("distance_meters", leg.distance_meters)?;
+                    l.set_item("total_weight", leg.total_weight)?;
+                    l.set_item("start_snap_dist_meters", leg.start_snap_dist_meters)?;
+                    l.set_item("end_snap_dist_meters", leg.end_snap_dist_meters)?;
+                    legs_list.append(l)?;
+                }
                 dict.set_item("ok", true)?;
                 dict.set_item("segments", seg_list)?;
+                dict.set_item("legs", legs_list)?;
                 dict.set_item("total_length_meters", res.total_length_meters)?;
                 dict.set_item("total_weight", res.total_weight)?;
                 dict.set_item("start_node_dist_meters", res.start_node_dist_meters)?;

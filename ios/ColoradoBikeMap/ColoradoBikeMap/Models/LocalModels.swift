@@ -266,7 +266,7 @@ class LocalSavedRoute {
         endLon: Double,
         startPointName: String = "",
         endPointName: String = "",
-        waypoints: [[Double]] = [],
+        waypoints: [RouteWaypoint] = [],
         region: String = "",
         totalLengthMeters: Double? = nil,
         notes: String = "",
@@ -294,15 +294,22 @@ class LocalSavedRoute {
         self.updatedAt = updatedAt
     }
 
-    var decodedWaypoints: [[Double]] {
-        guard let data = waypointsData,
-              let decoded = try? JSONDecoder().decode([[Double]].self, from: data) else {
-            return []
+    var decodedWaypoints: [RouteWaypoint] {
+        guard let data = waypointsData else { return [] }
+        if let decoded = try? JSONDecoder().decode([RouteWaypoint].self, from: data) {
+            return decoded
         }
-        return decoded
+        // One-time read upgrade for rows persisted locally before canonical RouteWaypoint migration
+        if let legacy = try? JSONDecoder().decode([[Double]].self, from: data) {
+            return legacy.compactMap { pair in
+                guard pair.count >= 2 else { return nil }
+                return RouteWaypoint(lat: pair[0], lon: pair[1])
+            }
+        }
+        return []
     }
 
-    func setWaypoints(_ waypoints: [[Double]]) {
+    func setWaypoints(_ waypoints: [RouteWaypoint]) {
         waypointsData = try? JSONEncoder().encode(waypoints)
     }
 

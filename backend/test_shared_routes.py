@@ -30,7 +30,7 @@ class RoutePreviewRendererTests(unittest.TestCase):
             end_lon=-105.2341,
             start_point_name="Pearl St Mall",
             end_point_name="Valmont Bike Park",
-            waypoints=[[40.0215, -105.2560]],
+            waypoints=[{"lat": 40.0215, "lon": -105.2560, "name": "Creek Path", "kind": "stop"}],
             segments=[
                 {
                     "coords": [[40.0176, -105.2797], [40.0215, -105.2560]],

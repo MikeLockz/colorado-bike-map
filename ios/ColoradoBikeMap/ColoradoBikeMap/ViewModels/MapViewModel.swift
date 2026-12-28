@@ -54,7 +54,10 @@ class MapViewModel {
     var startLocation: CLLocationCoordinate2D?
     var endLocation: CLLocationCoordinate2D?
     var currentLocation: CLLocationCoordinate2D?
-    var waypoints: [CLLocationCoordinate2D] = []
+    var waypoints: [RouteWaypoint] = []
+    var waypointCoordinates: [CLLocationCoordinate2D] {
+        waypoints.map(\.coordinate)
+    }
     private var routeRequestSeq: Int = 0
     var routeResponse: RouteResponse?
     var isLoadingRoute: Bool = false
@@ -526,7 +529,7 @@ class MapViewModel {
 
         startLocation = preset.startCoordinate
         endLocation = preset.endCoordinate
-        waypoints = preset.waypointCoordinates
+        waypoints = preset.waypoints
 
         // Lock/unlock sliders based on preset type (like official routes B180/B360)
         if preset.routeType != nil {
@@ -1302,7 +1305,6 @@ class MapViewModel {
 
         let startLabel = selectedStartName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let endLabel = (selectedDestinationName ?? selectedPlayground?.name)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let waypointPairs = waypoints.map { [$0.latitude, $0.longitude] }
         let localId = UUID().uuidString
         let userId = AuthSessionStore.shared.userId
 
@@ -1317,7 +1319,7 @@ class MapViewModel {
                 endLon: end.longitude,
                 startPointName: startLabel.isEmpty ? String(format: "%.4f, %.4f", start.latitude, start.longitude) : startLabel,
                 endPointName: endLabel.isEmpty ? String(format: "%.4f, %.4f", end.latitude, end.longitude) : endLabel,
-                waypoints: waypointPairs,
+                waypoints: waypoints,
                 region: activeRegionId,
                 totalLengthMeters: routeResponse?.totalLengthMeters,
                 notes: "",
@@ -1427,7 +1429,7 @@ class MapViewModel {
             : route.endPointName
         startLocation = route.startCoordinate
         endLocation = route.endCoordinate
-        waypoints = route.waypointCoordinates
+        waypoints = route.waypoints
 
         Task {
             await fetchRoute()
@@ -1458,7 +1460,7 @@ class MapViewModel {
         endLon: Double,
         startPointName: String,
         endPointName: String,
-        waypoints: [[Double]],
+        waypoints: [RouteWaypoint],
         region: String
     ) -> URL? {
         guard var components = URLComponents(string: sharePublicOrigin() + "/") else { return nil }
@@ -1479,9 +1481,8 @@ class MapViewModel {
             items.append(URLQueryItem(name: "en", value: String(trimmedEnd.prefix(200))))
         }
         if !waypoints.isEmpty {
-            let encodedWaypoints = waypoints.prefix(25).compactMap { wp -> String? in
-                guard wp.count >= 2 else { return nil }
-                return String(format: "%.6f,%.6f", wp[0], wp[1])
+            let encodedWaypoints = waypoints.prefix(25).map { wp in
+                String(format: "%.6f,%.6f", wp.lat, wp.lon)
             }.joined(separator: ";")
             if !encodedWaypoints.isEmpty {
                 items.append(URLQueryItem(name: "wp", value: encodedWaypoints))
@@ -1499,7 +1500,6 @@ class MapViewModel {
         guard let start = startLocation, let end = endLocation else { return nil }
         let startLabel = selectedStartName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let endLabel = (selectedDestinationName ?? selectedPlayground?.name)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let waypointPairs = waypoints.map { [$0.latitude, $0.longitude] }
         let routeName = suggestedSavedRouteName()
         let activeWeights = activeSharedWeightsOverride ?? weights
         let activeOffsets = activeSharedOffsetsOverride ?? routeOffsets
@@ -1513,7 +1513,7 @@ class MapViewModel {
                 endLon: end.longitude,
                 startPointName: startLabel,
                 endPointName: endLabel,
-                waypoints: waypointPairs,
+                waypoints: waypoints,
                 region: activeRegionId,
                 weights: activeWeights.isEmpty ? nil : activeWeights,
                 offsets: activeOffsets.isEmpty ? nil : activeOffsets,
@@ -1600,7 +1600,7 @@ class MapViewModel {
                     end: shared.endCoordinate,
                     startName: shared.startPointName,
                     endName: shared.endPointName,
-                    waypoints: shared.waypointCoordinates,
+                    waypoints: shared.waypoints,
                     region: shared.region,
                     weights: shared.weights,
                     offsets: shared.offsets
@@ -1616,10 +1616,11 @@ class MapViewModel {
            let endRaw = lookup["end"],
            let startCoord = parseCoordinateText(startRaw),
            let endCoord = parseCoordinateText(endRaw) {
-            let wpCoords: [CLLocationCoordinate2D] = (lookup["wp"] ?? "")
+            let wpItems: [RouteWaypoint] = (lookup["wp"] ?? "")
                 .split(separator: ";")
                 .prefix(25)
                 .compactMap { parseCoordinateText(String($0)) }
+                .map { RouteWaypoint(coordinate: $0) }
             var parsedWeights: [String: Double]? = nil
             if let rawW = lookup["w"], !rawW.isEmpty {
                 var merged = defaultRouteWeights()
@@ -1639,7 +1640,7 @@ class MapViewModel {
                 end: endCoord,
                 startName: lookup["sn"] ?? "",
                 endName: lookup["en"] ?? "",
-                waypoints: wpCoords,
+                waypoints: wpItems,
                 region: lookup["region"] ?? "",
                 weights: parsedWeights,
                 offsets: nil
@@ -1657,7 +1658,7 @@ class MapViewModel {
         end: CLLocationCoordinate2D,
         startName: String,
         endName: String,
-        waypoints: [CLLocationCoordinate2D],
+        waypoints: [RouteWaypoint],
         region: String,
         weights: [String: Double]?,
         offsets: [String: Double]?
@@ -1876,8 +1877,6 @@ class MapViewModel {
             return
         }
         
-        // Build waypoints coordinate array
-        let wpsArray = waypoints.map { [$0.latitude, $0.longitude] }
         let effectiveWeights = activeSharedWeightsOverride ?? weights
         let effectiveOffsets = activeSharedOffsetsOverride ?? routeOffsets
         
@@ -1887,7 +1886,7 @@ class MapViewModel {
             startLon: start.longitude,
             endLat: end.latitude,
             endLon: end.longitude,
-            waypoints: wpsArray,
+            waypoints: waypoints,
             weights: effectiveWeights,
             offsets: effectiveOffsets
         )
@@ -1903,7 +1902,7 @@ class MapViewModel {
                 startLon: start.longitude,
                 endLat: end.latitude,
                 endLon: end.longitude,
-                waypointCount: wpsArray.count,
+                waypointCount: waypoints.count,
                 totalLengthMeters: response.totalLengthMeters,
                 totalWeight: response.totalWeight,
                 segmentCount: response.segments.count,
@@ -1989,8 +1988,33 @@ class MapViewModel {
         ]
         self.defaultRegionId = "boulder"
         self.presets = [
-            PresetConfig(name: "Boulder Loops B-180", desc: "12 mi scenic loop (Valmont Park)", start: [40.030, -105.234], end: [40.030, -105.234], waypoints: [[40.033,-105.253],[40.038,-105.263],[40.028,-105.281],[40.028,-105.283],[40.021,-105.291],[40.015,-105.292],[40.014,-105.275],[40.015,-105.253]], routeType: "b180"),
-            PresetConfig(name: "Boulder Loops B-360", desc: "24 mi grand loop (Valmont Park)", start: [40.030, -105.234], end: [40.030, -105.234], waypoints: [[40.034,-105.225],[40.052,-105.207],[40.054,-105.228],[40.040,-105.249],[40.046,-105.265],[40.060,-105.275],[40.039,-105.289],[40.028,-105.289],[40.015,-105.292],[39.998,-105.283],[39.991,-105.263],[39.986,-105.238],[39.981,-105.233],[39.998,-105.228],[40.030,-105.210]], routeType: "b360")
+            PresetConfig(name: "Boulder Loops B-180", desc: "12 mi scenic loop (Valmont Park)", start: [40.030, -105.234], end: [40.030, -105.234], waypoints: [
+                RouteWaypoint(lat: 40.033, lon: -105.253, kind: .via),
+                RouteWaypoint(lat: 40.038, lon: -105.263, kind: .via),
+                RouteWaypoint(lat: 40.028, lon: -105.281, kind: .via),
+                RouteWaypoint(lat: 40.028, lon: -105.283, kind: .via),
+                RouteWaypoint(lat: 40.021, lon: -105.291, kind: .via),
+                RouteWaypoint(lat: 40.015, lon: -105.292, kind: .via),
+                RouteWaypoint(lat: 40.014, lon: -105.275, kind: .via),
+                RouteWaypoint(lat: 40.015, lon: -105.253, kind: .via)
+            ], routeType: "b180"),
+            PresetConfig(name: "Boulder Loops B-360", desc: "24 mi grand loop (Valmont Park)", start: [40.030, -105.234], end: [40.030, -105.234], waypoints: [
+                RouteWaypoint(lat: 40.034, lon: -105.225, kind: .via),
+                RouteWaypoint(lat: 40.052, lon: -105.207, kind: .via),
+                RouteWaypoint(lat: 40.054, lon: -105.228, kind: .via),
+                RouteWaypoint(lat: 40.040, lon: -105.249, kind: .via),
+                RouteWaypoint(lat: 40.046, lon: -105.265, kind: .via),
+                RouteWaypoint(lat: 40.060, lon: -105.275, kind: .via),
+                RouteWaypoint(lat: 40.039, lon: -105.289, kind: .via),
+                RouteWaypoint(lat: 40.028, lon: -105.289, kind: .via),
+                RouteWaypoint(lat: 40.015, lon: -105.292, kind: .via),
+                RouteWaypoint(lat: 39.998, lon: -105.283, kind: .via),
+                RouteWaypoint(lat: 39.991, lon: -105.263, kind: .via),
+                RouteWaypoint(lat: 39.986, lon: -105.238, kind: .via),
+                RouteWaypoint(lat: 39.981, lon: -105.233, kind: .via),
+                RouteWaypoint(lat: 39.998, lon: -105.228, kind: .via),
+                RouteWaypoint(lat: 40.030, lon: -105.210, kind: .via)
+            ], routeType: "b360")
         ]
         
         self.weightsMetadata = [
