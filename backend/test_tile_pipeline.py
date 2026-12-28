@@ -1025,6 +1025,44 @@ class OsmConflationTests(unittest.TestCase):
         total_len = sum(polyline_length_m(f["geometry"]["coordinates"]) for f in paths)
         self.assertAlmostEqual(total_len, 180.0, delta=2.0)
 
+    def test_divided_median_split_expands_partial_opposing_carriageway_stub(self):
+        # Reproduces Spader Way median split:
+        # - South of y=0 is undivided two-way (cycleway:both=lane)
+        # - North of y=0 splits into NB (x=+4, y=0..60) and SB (x=-4, y=60..0) oneway=yes carriageways
+        # - A single GIS centerline runs straight up x=0, which brushes the southern 12 m tail of SB
+        #   near the split nose while pairing NB+SB across the median. Both NB and SB must get full
+        #   ~60 m coverage instead of leaving SB truncated to a short bottom stub.
+        osm = _make_osm(
+            {
+                1: (0, -60),
+                2: (0, 0),
+                3: (5, 15),
+                4: (5, 60),
+                5: (-5, 60),
+                6: (-5, 15),
+            },
+            [
+                (10, [1, 2], {"highway": "residential", "cycleway:both": "lane", "name": "Spader Way"}),
+                (11, [2, 3, 4], {"highway": "residential", "oneway": "yes", "cycleway:right": "lane", "name": "Spader Way"}),
+                (12, [5, 6, 2], {"highway": "residential", "oneway": "yes", "cycleway:right": "lane", "name": "Spader Way"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, -60), (0, 0), (0, 60)], route_category="lanes", name="SPADER WY"),
+            ],
+        }
+        out, _ = osm_conflation.run(fc, {"osm_data": osm})
+        oneway_lanes = [
+            f for f in out["features"]
+            if f["properties"].get("route_category") == "lanes" and f["properties"].get("is_oneway")
+        ]
+        # Both NB and SB carriageways must be covered over ~55-65 m (no 11 m stub!)
+        self.assertEqual(len(oneway_lanes), 2)
+        for feat in oneway_lanes:
+            self.assertGreater(polyline_length_m(feat["geometry"]["coordinates"]), 50.0)
+
 
 if __name__ == "__main__":
     unittest.main()

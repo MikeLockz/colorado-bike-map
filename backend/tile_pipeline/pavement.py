@@ -475,75 +475,449 @@ def snap_polyline_to_curb(
     return snapped, used_pavement
 
 
+def _node_key(pt: list[float]) -> tuple[int, int]:
+    """Quantize (lon, lat) to ~1 m grid key for matching shared OSM centerline endpoints."""
+    return (int(round(float(pt[0]) * 1e5)), int(round(float(pt[1]) * 1e5)))
+
+
+def _polyline_length_m(coords: list[list[float]]) -> float:
+    if len(coords) < 2:
+        return 0.0
+    mx, my = _meters_per_deg(float(coords[len(coords) // 2][1]))
+    total = 0.0
+    for i in range(len(coords) - 1):
+        total += math.hypot(
+            (float(coords[i + 1][0]) - float(coords[i][0])) * mx,
+            (float(coords[i + 1][1]) - float(coords[i][1])) * my,
+        )
+    return total
+
+
+def _end_tangent_unit(coords: list[list[float]], at_start: bool) -> tuple[float, float] | None:
+    if len(coords) < 2:
+        return None
+    mx, my = _meters_per_deg(float(coords[0 if at_start else -1][1]))
+    if at_start:
+        p0 = coords[0]
+        for p1 in coords[1:]:
+            dx = (float(p1[0]) - float(p0[0])) * mx
+            dy = (float(p1[1]) - float(p0[1])) * my
+            d = math.hypot(dx, dy)
+            if d > 1e-3:
+                return (dx / d, dy / d)
+    else:
+        p1 = coords[-1]
+        for p0 in reversed(coords[:-1]):
+            dx = (float(p1[0]) - float(p0[0])) * mx
+            dy = (float(p1[1]) - float(p0[1])) * my
+            d = math.hypot(dx, dy)
+            if d > 1e-3:
+                return (dx / d, dy / d)
+    return None
+
+
+def _chain_directed_curb_pieces(
+    pieces: list[dict],
+    *,
+    min_cos: float = 0.65,
+    max_chain_len_m: float = 1500.0,
+) -> tuple[list[dict], int]:
+    """Weld collinear head-to-tail directed curb pieces BEFORE ray-casting curbs.
+
+    Eliminates stair-step curb offsets at mid-block intersections and at
+    undivided <-> divided median splits where two segments share a centerline node.
+    """
+    n = len(pieces)
+    if n <= 1:
+        for pc in pieces:
+            pc.setdefault("orig_start_key", _node_key(pc["coords"][0]))
+            pc.setdefault("orig_end_key", _node_key(pc["coords"][-1]))
+        return pieces, 0
+
+    starts_at: dict[tuple[tuple, tuple[int, int]], list[int]] = defaultdict(list)
+    ends_at: dict[tuple[tuple, tuple[int, int]], list[int]] = defaultdict(list)
+    start_t: list[tuple[float, float] | None] = []
+    end_t: list[tuple[float, float] | None] = []
+    lengths: list[float] = []
+
+    for idx, pc in enumerate(pieces):
+        coords = pc["coords"]
+        key = pc["chain_key"]
+        starts_at[(key, _node_key(coords[0]))].append(idx)
+        ends_at[(key, _node_key(coords[-1]))].append(idx)
+        start_t.append(_end_tangent_unit(coords, at_start=True))
+        end_t.append(_end_tangent_unit(coords, at_start=False))
+        lengths.append(_polyline_length_m(coords))
+
+    # Mutual best-alignment pairing at every shared node so 4-way intersections
+    # chain straight-through without cross-linking perpendicular streets.
+    best_next: dict[int, tuple[int, float]] = {}
+    best_prev: dict[int, tuple[int, float]] = {}
+
+    for (key, nkey), inc_list in ends_at.items():
+        out_list = starts_at.get((key, nkey))
+        if not out_list:
+            continue
+        for i in inc_list:
+            ti = end_t[i]
+            if ti is None:
+                continue
+            for j in out_list:
+                if i == j:
+                    continue
+                # Avoid merging immediate U-turns back onto the exact same corridor
+                if _node_key(pieces[i]["coords"][0]) == _node_key(pieces[j]["coords"][-1]):
+                    continue
+                tj = start_t[j]
+                if tj is None:
+                    continue
+                dot = ti[0] * tj[0] + ti[1] * tj[1]
+                if dot < min_cos:
+                    continue
+                if i not in best_next or dot > best_next[i][1]:
+                    best_next[i] = (j, dot)
+                if j not in best_prev or dot > best_prev[j][1]:
+                    best_prev[j] = (i, dot)
+
+    next_idx: dict[int, int] = {}
+    has_prev: set[int] = set()
+    for i, (j, _d) in best_next.items():
+        if best_prev.get(j, (None, 0.0))[0] == i:
+            next_idx[i] = j
+            has_prev.add(j)
+
+    used = [False] * n
+    chained: list[dict] = []
+    merges = 0
+
+    for pass_cycles in (False, True):
+        for i0 in range(n):
+            if used[i0]:
+                continue
+            if not pass_cycles and i0 in has_prev:
+                continue
+            used[i0] = True
+            group = [i0]
+            total_len = lengths[i0]
+            cur = i0
+            while cur in next_idx:
+                nxt = next_idx[cur]
+                if used[nxt] or total_len + lengths[nxt] > max_chain_len_m:
+                    break
+                used[nxt] = True
+                group.append(nxt)
+                total_len += lengths[nxt]
+                cur = nxt
+                merges += 1
+
+            merged_coords = list(pieces[group[0]]["coords"])
+            for gi in group[1:]:
+                merged_coords.extend(pieces[gi]["coords"][1:])
+
+            # Keep metadata from the longest piece in the chain
+            best_pc = max(group, key=lambda gi: lengths[gi])
+            chained.append({
+                "coords": merged_coords,
+                "props": dict(pieces[best_pc]["props"]),
+                "tip": dict(pieces[best_pc]["tip"]),
+                "orig_minzoom": min(pieces[gi]["orig_minzoom"] for gi in group),
+                "orig_start_key": _node_key(merged_coords[0]),
+                "orig_end_key": _node_key(merged_coords[-1]),
+                "chain_key": pieces[i0]["chain_key"],
+            })
+
+    return chained, merges
+
+
+def _weld_shared_node_endpoints(snapped_records: list[dict], max_weld_m: float = 6.0) -> int:
+    """Snap remaining curb-snapped endpoints that shared an original centerline node."""
+    by_start: dict[tuple[str, str, tuple[int, int]], list[int]] = defaultdict(list)
+    for idx, rec in enumerate(snapped_records):
+        p = rec["feature"]["properties"]
+        key = (str(p.get("route_category") or ""), str(p.get("onroad_subtype") or ""), rec["orig_start_key"])
+        by_start[key].append(idx)
+
+    welds = 0
+    for idx, rec in enumerate(snapped_records):
+        p = rec["feature"]["properties"]
+        key = (str(p.get("route_category") or ""), str(p.get("onroad_subtype") or ""), rec["orig_end_key"])
+        cands = by_start.get(key)
+        if not cands:
+            continue
+        c_a = rec["feature"]["geometry"]["coordinates"]
+        ta = _end_tangent_unit(c_a, at_start=False)
+        if ta is None:
+            continue
+        mx, my = _meters_per_deg(float(c_a[-1][1]))
+        best_j = None
+        best_dist = max_weld_m + 1.0
+        for j in cands:
+            if j == idx:
+                continue
+            c_b = snapped_records[j]["feature"]["geometry"]["coordinates"]
+            tb = _end_tangent_unit(c_b, at_start=True)
+            if tb is None or (ta[0] * tb[0] + ta[1] * tb[1]) < 0.5:
+                continue
+            d = math.hypot(
+                (float(c_b[0][0]) - float(c_a[-1][0])) * mx,
+                (float(c_b[0][1]) - float(c_a[-1][1])) * my,
+            )
+            if 0.05 < d <= max_weld_m and d < best_dist:
+                best_dist = d
+                best_j = j
+        if best_j is not None:
+            c_b = snapped_records[best_j]["feature"]["geometry"]["coordinates"]
+            mid = [
+                round((float(c_a[-1][0]) + float(c_b[0][0])) * 0.5, 6),
+                round((float(c_a[-1][1]) + float(c_b[0][1])) * 0.5, 6),
+            ]
+            c_a[-1] = mid
+            c_b[0] = list(mid)
+            welds += 1
+    return welds
+
+
+def _trim_t_intersection_overshoots(
+    snapped_records: list[dict],
+    *,
+    max_overshoot_m: float = 20.0,
+    min_remaining_m: float = 6.0,
+    max_abs_dot: float = 0.75,
+) -> int:
+    """Trim dangling curb-snapped tips that overshoot past a transverse curb bike lane.
+
+    For example, a side-street oneway carriageway ending at a divided arterial's
+    centerline will otherwise poke ~8-12 m into the intersection past the arterial's
+    near curb bike lane. Trimming at the exact crossing forms a crisp T-junction.
+    """
+    n = len(snapped_records)
+    if n < 2:
+        return 0
+
+    # Index endpoints to identify which tips are dangling (no nearby continuation endpoint)
+    ep_grid: dict[tuple[int, int], list[tuple[int, float, float]]] = defaultdict(list)
+    seg_grid: dict[tuple[int, int], list[tuple[int, float, float, float, float]]] = defaultdict(list)
+
+    for idx, rec in enumerate(snapped_records):
+        coords = rec["feature"]["geometry"]["coordinates"]
+        if len(coords) < 2:
+            continue
+        for ep in (coords[0], coords[-1]):
+            ex, ey = float(ep[0]), float(ep[1])
+            for cell in _grid_cells_for_bbox(ex, ey, ex, ey, _FINE_CELL_DEG):
+                ep_grid[cell].append((idx, ex, ey))
+        for k in range(len(coords) - 1):
+            x1, y1 = float(coords[k][0]), float(coords[k][1])
+            x2, y2 = float(coords[k + 1][0]), float(coords[k + 1][1])
+            for cell in _grid_cells_for_bbox(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2), _FINE_CELL_DEG):
+                seg_grid[cell].append((idx, x1, y1, x2, y2))
+
+    def _is_dangling(idx: int, pt: list[float]) -> bool:
+        ex, ey = float(pt[0]), float(pt[1])
+        mx, my = _meters_per_deg(ey)
+        for cell in _grid_cells_for_bbox(ex, ey, ex, ey, _FINE_CELL_DEG, pad_cells=1):
+            for oidx, ox, oy in ep_grid.get(cell, ()):
+                if oidx == idx:
+                    continue
+                if math.hypot((ox - ex) * mx, (oy - ey) * my) <= 3.5:
+                    return False
+        return True
+
+    def _trim_tail(idx: int, coords: list[list[float]]) -> tuple[list[list[float]], bool]:
+        total_len = _polyline_length_m(coords)
+        if total_len < min_remaining_m + 2.0 or not _is_dangling(idx, coords[-1]):
+            return coords, False
+
+        lat0 = float(coords[-1][1])
+        lon0 = float(coords[-1][0])
+        mx, my = _meters_per_deg(lat0)
+
+        # Walk backward from the dangling end up to max_overshoot_m
+        walked = 0.0
+        best_hit: tuple[float, int, list[float]] | None = None  # (dist_from_tip, seg_idx, hit_pt)
+
+        for k in range(len(coords) - 2, -1, -1):
+            p1 = coords[k]
+            p2 = coords[k + 1]
+            ax = (float(p1[0]) - lon0) * mx
+            ay = (float(p1[1]) - lat0) * my
+            bx = (float(p2[0]) - lon0) * mx
+            by = (float(p2[1]) - lat0) * my
+            sx, sy = bx - ax, by - ay
+            slen = math.hypot(sx, sy)
+            if slen < 1e-4:
+                continue
+            tx, ty = sx / slen, sy / slen
+
+            min_lon = min(float(p1[0]), float(p2[0]))
+            max_lon = max(float(p1[0]), float(p2[0]))
+            min_lat = min(float(p1[1]), float(p2[1]))
+            max_lat = max(float(p1[1]), float(p2[1]))
+            seen = set()
+            for cell in _grid_cells_for_bbox(min_lon, min_lat, max_lon, max_lat, _FINE_CELL_DEG):
+                for item in seg_grid.get(cell, ()):
+                    if item[0] == idx or item in seen:
+                        continue
+                    seen.add(item)
+                    _oidx, ox1, oy1, ox2, oy2 = item
+                    cx = (ox1 - lon0) * mx
+                    cy = (oy1 - lat0) * my
+                    dx = (ox2 - lon0) * mx
+                    dy = (oy2 - lat0) * my
+                    ux, uy = dx - cx, dy - cy
+                    ulen = math.hypot(ux, uy)
+                    if ulen < 1e-4:
+                        continue
+                    # Transverse crossing check
+                    if abs((ux * tx + uy * ty) / ulen) > max_abs_dot:
+                        continue
+                    denom = sx * uy - sy * ux
+                    if abs(denom) < 1e-6:
+                        continue
+                    rx, ry = cx - ax, cy - ay
+                    t = (rx * uy - ry * ux) / denom
+                    u = (rx * sy - ry * sx) / denom
+                    if 0.0 <= t <= 1.0 and -0.02 <= u <= 1.02:
+                        dist_from_tip = walked + (1.0 - t) * slen
+                        if 0.4 <= dist_from_tip <= max_overshoot_m and (total_len - dist_from_tip) >= min_remaining_m:
+                            hx = ax + t * sx
+                            hy = ay + t * sy
+                            hit_pt = [round(lon0 + hx / mx, 6), round(lat0 + hy / my, 6)]
+                            # Prefer the crossing furthest back within max_overshoot_m?
+                            # No: prefer the NEAREST crossing to the dangling tip so a road crossing
+                            # both carriageways trims cleanly at the first curb it overshot past,
+                            # wait — on a T-intersection, NB Spader starts south of EB Midway and
+                            # crosses EB Midway once; nearest to tip IS EB Midway!
+                            if best_hit is None or dist_from_tip < best_hit[0]:
+                                best_hit = (dist_from_tip, k, hit_pt)
+
+            walked += slen
+            if walked > max_overshoot_m:
+                break
+
+        if best_hit is None:
+            return coords, False
+        _d, seg_k, hit_pt = best_hit
+        trimmed = list(coords[: seg_k + 1])
+        if trimmed[-1] != hit_pt:
+            trimmed.append(hit_pt)
+        return trimmed, True
+
+    trims = 0
+    for idx, rec in enumerate(snapped_records):
+        coords = rec["feature"]["geometry"]["coordinates"]
+        if len(coords) < 2:
+            continue
+        # Trim dangling tail
+        coords, did_tail = _trim_tail(idx, coords)
+        if did_tail:
+            trims += 1
+        # Trim dangling head by reversing, trimming tail, reversing back
+        rev_coords, did_head = _trim_tail(idx, list(reversed(coords)))
+        if did_head:
+            coords = list(reversed(rev_coords))
+            trims += 1
+        rec["feature"]["geometry"]["coordinates"] = coords
+    return trims
+
+
 def prepare_curb_snapped_bike_features(
     bike_features: list[dict],
     pavement_features: list[dict],
 ) -> tuple[list[dict], dict]:
     """Emit curb-snapped z15+ dedicated/protected bike lanes while keeping z8-z14 centerlines intact."""
     curb_grid = _build_curb_segment_index(pavement_features, bike_features)
-    out: list[dict] = []
-    stats = {
-        "curb_snapped_features": 0,
-        "curb_snapped_from_pavement": 0,
-        "curb_snapped_fallback": 0,
-        "indexed_curb_cells": len(curb_grid),
-    }
+    passthrough: list[dict] = []
+    directed_pieces: list[dict] = []
 
     for feat in bike_features:
         if not _is_curb_snap_candidate(feat):
-            out.append(feat)
+            passthrough.append(feat)
             continue
 
         props = feat.get("properties") or {}
         tip = dict(feat.get("tippecanoe") or {})
         orig_minzoom = int(tip.get("minzoom", 10))
         lane_side = str(props.get("lane_side") or "").strip().lower()
-        sides = ("right", "left") if lane_side == "both" else (lane_side,)
         lines = _extract_linestrings(feat["geometry"])
         if not lines:
-            out.append(feat)
+            passthrough.append(feat)
             continue
 
         # Keep z8-z14 overview centerline untouched when feature spans below z15
         if orig_minzoom < 15:
-            ov_feat = {
+            passthrough.append({
                 "type": "Feature",
                 "properties": dict(props),
                 "geometry": feat["geometry"],
                 "tippecanoe": {**tip, "minzoom": orig_minzoom, "maxzoom": 14},
-            }
-            out.append(ov_feat)
+            })
 
-        for side in sides:
-            snapped_lines: list[list[list[float]]] = []
-            any_pave = False
-            for line in lines:
-                s_line, used_pave = snap_polyline_to_curb(line, side, props, curb_grid)
-                if len(s_line) >= 2:
-                    snapped_lines.append(s_line)
-                    any_pave = any_pave or used_pave
-            if not snapped_lines:
-                continue
-            new_props = dict(props)
-            new_props["lane_side"] = side
-            new_props["curb_snapped"] = True
-            new_tip = {**tip, "minzoom": max(15, orig_minzoom)}
-            new_tip.pop("maxzoom", None)
-            new_geom = (
-                {"type": "LineString", "coordinates": snapped_lines[0]}
-                if len(snapped_lines) == 1
-                else {"type": "MultiLineString", "coordinates": snapped_lines}
-            )
-            out.append({
+        chain_key = (
+            str(props.get("route_category") or ""),
+            str(props.get("onroad_subtype") or ""),
+            int(props.get("bike_tier") or 4),
+        )
+        # Decompose into uniform right-hand directed curb edges so undivided ("both")
+        # smoothly chains into divided oneway ("right") across median splits.
+        for line in lines:
+            if lane_side in ("right", "both"):
+                directed_pieces.append({
+                    "coords": [list(pt[:2]) for pt in line],
+                    "props": dict(props),
+                    "tip": dict(tip),
+                    "orig_minzoom": orig_minzoom,
+                    "chain_key": chain_key,
+                })
+            if lane_side in ("left", "both"):
+                directed_pieces.append({
+                    "coords": [list(pt[:2]) for pt in reversed(line)],
+                    "props": dict(props),
+                    "tip": dict(tip),
+                    "orig_minzoom": orig_minzoom,
+                    "chain_key": chain_key,
+                })
+
+    chained_pieces, pre_merges = _chain_directed_curb_pieces(directed_pieces)
+
+    snapped_records: list[dict] = []
+    from_pavement = 0
+    from_fallback = 0
+    for pc in chained_pieces:
+        s_line, used_pave = snap_polyline_to_curb(pc["coords"], "right", pc["props"], curb_grid)
+        if len(s_line) < 2:
+            continue
+        new_props = dict(pc["props"])
+        new_props["lane_side"] = "right"
+        new_props["curb_snapped"] = True
+        new_tip = {**pc["tip"], "minzoom": max(15, int(pc["orig_minzoom"]))}
+        new_tip.pop("maxzoom", None)
+        snapped_records.append({
+            "feature": {
                 "type": "Feature",
                 "properties": new_props,
-                "geometry": new_geom,
+                "geometry": {"type": "LineString", "coordinates": s_line},
                 "tippecanoe": new_tip,
-            })
-            stats["curb_snapped_features"] += 1
-            if any_pave:
-                stats["curb_snapped_from_pavement"] += 1
-            else:
-                stats["curb_snapped_fallback"] += 1
+            },
+            "orig_start_key": pc["orig_start_key"],
+            "orig_end_key": pc["orig_end_key"],
+        })
+        if used_pave:
+            from_pavement += 1
+        else:
+            from_fallback += 1
 
+    post_welds = _weld_shared_node_endpoints(snapped_records)
+    t_trims = _trim_t_intersection_overshoots(snapped_records)
+
+    out = passthrough + [rec["feature"] for rec in snapped_records]
+    stats = {
+        "curb_snapped_features": len(snapped_records),
+        "curb_snapped_from_pavement": from_pavement,
+        "curb_snapped_fallback": from_fallback,
+        "curb_chains_merged": pre_merges,
+        "curb_endpoints_welded": post_welds,
+        "curb_t_overshoots_trimmed": t_trims,
+        "indexed_curb_cells": len(curb_grid),
+    }
     return out, stats
