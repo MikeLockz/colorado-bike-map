@@ -650,6 +650,166 @@ class OsmConflationTests(unittest.TestCase):
         total_len = sum(polyline_length_m(f["geometry"]["coordinates"]) for f in out_exc["features"])
         self.assertGreater(total_len, 320.0)
 
+    def test_connected_sidepath_intersection_box_never_starbursts_to_road_center(self):
+        # Reproduces East 10th Ave & Ash St (Broomfield): 6 connected off-street sidepath
+        # segments forming a crosswalk perimeter box around an unmarked road intersection
+        # (node 1 at (0, 0)), plus a separate short crosswalk near a bike-lane intersection.
+        osm = _make_osm(
+            {
+                1: (0, 0),
+                2: (-100, 0),
+                3: (100, 0),
+                4: (0, -100),
+                5: (0, 100),
+            },
+            [
+                (10, [2, 1, 3], {"highway": "residential", "name": "East 10th Avenue"}),
+                (11, [4, 1, 5], {"highway": "residential", "name": "Ash Street"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(-80, 7), (-8, 7)], route_category="paths", path_subtype="sidepath"),
+                _make_feature([(-8, 7), (6, 9)], route_category="paths", path_subtype="sidepath"),
+                _make_feature([(6, 9), (7, -4)], route_category="paths", path_subtype="sidepath"),
+                _make_feature([(7, -4), (7, -7), (5, -7)], route_category="paths", path_subtype="sidepath"),
+                _make_feature([(5, -7), (-7, -7)], route_category="paths", path_subtype="sidepath"),
+                _make_feature([(-7, -7), (-66, -16)], route_category="paths", path_subtype="sidepath"),
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(stats.get("fallback_endpoints_snapped", 0), 0)
+        center = _pt(0, 0)
+        for feat in out["features"]:
+            coords = feat["geometry"]["coordinates"]
+            # No vertex should be dragged into the (0, 0) street center
+            for lon, lat in coords:
+                self.assertGreater(point_distance_m(lon, lat, center[0], center[1]), 5.0)
+            # No open crosswalk segment should be closed into a triangle
+            self.assertGreater(
+                point_distance_m(coords[0][0], coords[0][1], coords[-1][0], coords[-1][1]),
+                2.0,
+            )
+
+        # Even when the crossroad HAS a bike lane at (0, 0), already-connected crosswalk corners
+        # must NOT starburst into (0, 0) and a single short unattached segment must NOT snap both
+        # ends onto (0, 0).
+        fc_with_lane = {
+            "type": "FeatureCollection",
+            "features": fc["features"]
+            + [
+                _make_feature([(-100, 0), (100, 0)], route_category="lanes"),
+                _make_feature([(-5, 6), (5, 6)], route_category="paths", path_subtype="sidepath"),
+            ],
+        }
+        out2, _stats2 = osm_conflation.run(fc_with_lane, {"osm_data": osm})
+        for feat in out2["features"]:
+            if feat["properties"]["route_category"] != "paths":
+                continue
+            coords = feat["geometry"]["coordinates"]
+            self.assertGreater(
+                point_distance_m(coords[0][0], coords[0][1], coords[-1][0], coords[-1][1]),
+                2.0,
+            )
+
+    def test_offstreet_trail_never_fabricates_crossing_across_unmarked_road(self):
+        # Reproduces The Field Trail x East 10th Ave (Broomfield):
+        # - South trail runs north and ends at y=0 (south sidewalk) in official GIS
+        # - OSM path way extends 8 m further north to touch unmarked residential road at y=8
+        # - North sidepath runs east-west at y=16 (no crosswalk exists in GIS or OSM)
+        # Conflation must NOT extend the trail into the road at y=8 and must NOT draw a
+        # synthetic T-junction crossing across East 10th Ave to y=16.
+        osm = _make_osm(
+            {
+                1: (-100, 8),
+                2: (0, 8),
+                3: (100, 8),
+                10: (0, -80),
+                11: (0, 0),
+            },
+            [
+                (10, [1, 2, 3], {"highway": "residential", "name": "East 10th Avenue"}),
+                (20, [10, 11, 2], {"highway": "path"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, -80), (0, 0)], route_category="paths", path_subtype="soft", name="The Field Trail"),
+                _make_feature([(-60, 16), (60, 16)], route_category="paths", path_subtype="sidepath", name="North Sidepath"),
+            ],
+        }
+        out, _stats = osm_conflation.run(fc, {"osm_data": osm})
+        field_feats = [f for f in out["features"] if f["properties"].get("name") == "The Field Trail"]
+        self.assertEqual(len(field_feats), 1)
+        max_y_m = max((p[1] - LAT0) * M_PER_DEG_LAT for p in field_feats[0]["geometry"]["coordinates"])
+        # Trail must stop honestly near the south sidewalk (y ≈ 0), well south of the road (y=8) and north sidepath (y=16)
+        self.assertLess(max_y_m, 2.0)
+
+        # Mixed non-LineString passthrough features (Point) + >1 km crossing segments must not crash or skip indexing
+        pt_feat = {"type": "Feature", "properties": {"name": "POI"}, "geometry": {"type": "Point", "coordinates": _pt(0, 0)}}
+        long_cross = _make_feature([(-1200, 0), (1200, 0)], route_category="paths", path_subtype="sidepath", name="Long Corridor")
+        fc_mixed = {"type": "FeatureCollection", "features": [pt_feat, long_cross] + fc["features"]}
+        out_mixed, _ = osm_conflation.run(fc_mixed, {"osm_data": osm})
+        self.assertTrue(any((f.get("geometry") or {}).get("type") == "Point" for f in out_mixed["features"]))
+
+    def test_distinct_parallel_osm_paths_8m_apart_never_collapse_via_claim_gravity(self):
+        # Reproduces US 36 Bikeway (y=0, featured, local GIS) + Pond Trail (y=-8, DRCOG)
+        # sitting on two distinct parallel OSM cycleways 8 m apart with a short connector spur.
+        osm = _make_osm(
+            {
+                1: (0, 0), 2: (100, 0), 3: (200, 0),
+                4: (0, -8), 5: (100, -8), 6: (200, -8),
+            },
+            [
+                (10, [1, 2, 3], {"highway": "cycleway", "name": "US 36 Bikeway"}),
+                (11, [4, 5, 6], {"highway": "cycleway", "name": "Pond Trail"}),
+                (12, [2, 5], {"highway": "cycleway"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature(
+                    [(0, 0), (200, 0)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    featured_route="us36_bikeway",
+                    source_region="broomfield",
+                    name="US 36 Bikeway",
+                    label_name="US 36 Bikeway",
+                    bike_tier=1,
+                ),
+                _make_feature(
+                    [(0, -10.5), (200, -10.5)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    source_region="drcog",
+                    name="DRCOG Bikeway",
+                    label_name="US 36 Bikeway Access / Pond Trail",
+                    bike_tier=3,
+                ),
+                _make_feature(
+                    [(100, 0), (100, -8)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    source_region="broomfield",
+                    name="Trail Access Spur",
+                ),
+            ],
+        }
+        out, _stats = osm_conflation.run(fc, {"osm_data": osm})
+        pond_feats = [f for f in out["features"] if "Pond Trail" in (f["properties"].get("label_name") or "")]
+        # Split cleanly at the T-junction node 5 where the connector spur joins Pond Trail
+        self.assertEqual(len(pond_feats), 2)
+        total_pond_len = sum(polyline_length_m(f["geometry"]["coordinates"]) for f in pond_feats)
+        self.assertAlmostEqual(total_pond_len, 200.0, delta=1.0)
+        # Pond Trail stays on its own OSM way at y = -8 m rather than collapsing onto US 36 at y = 0
+        for pf in pond_feats:
+            for _lon, lat in pf["geometry"]["coordinates"]:
+                self.assertAlmostEqual((lat - LAT0) * M_PER_DEG_LAT, -8.0, delta=0.5)
+
     def test_divided_boulevard_splits_to_z15_dual_carriageways_and_caps_median_at_z14(self):
         # Divided boulevard: EB oneway at y=-8m (west->east), WB oneway at y=+8m (east->west),
         # with GIS single median centerline at y=0m.
