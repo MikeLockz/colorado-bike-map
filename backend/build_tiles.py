@@ -1,55 +1,54 @@
 #!/usr/bin/env python3
-"""Export unsimplified official bike-routes GeoJSON and compile backend/bike-routes.pmtiles via tippecanoe."""
+"""Export official bike-routes GeoJSON through the modular tile_pipeline and compile backend/bike-routes.pmtiles."""
 
 import argparse
 import json
 import os
-import shutil
-import subprocess
 import sys
-import tempfile
 
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-from tile_generalization import apply_multiscale_corridor_generalization
-
-DEFAULT_OUTPUT_PATH = os.path.join(BACKEND_DIR, "bike-routes.pmtiles")
-DEFAULT_LAYER_NAME = "bike_routes"
-DEFAULT_MIN_ZOOM = 8
-DEFAULT_MAX_ZOOM = 15
-
-DEFAULT_TIER_MIN_ZOOM = {
-    1: 8,
-    2: 10,
-    3: 12,
-    4: 13,
-    5: 15,
-}
+from tile_pipeline.common import (
+    DEFAULT_LAYER_NAME,
+    DEFAULT_MAX_ZOOM,
+    DEFAULT_MIN_ZOOM,
+    DEFAULT_TIER_MIN_ZOOM,
+)
+from tile_pipeline.compile_pmtiles import (
+    DEFAULT_OUTPUT_PATH,
+    compile_geojson_file_to_pmtiles,
+)
+from tile_pipeline.ingest_gis import attach_base_tippecanoe_zooms
+from tile_pipeline.runner import STAGE_ORDER, VALID_SOURCES, run_pipeline
 
 
 def attach_tippecanoe_zooms(geojson, layer_name=DEFAULT_LAYER_NAME, min_zoom=DEFAULT_MIN_ZOOM):
     """Attach per-feature tippecanoe minzoom from bike_tier for road-map progressive disclosure."""
-    try:
-        from app import BIKE_TIER_MIN_ZOOM
-        tier_zooms = BIKE_TIER_MIN_ZOOM
-    except Exception:
-        tier_zooms = DEFAULT_TIER_MIN_ZOOM
+    return attach_base_tippecanoe_zooms(
+        geojson,
+        layer_name=layer_name,
+        min_zoom=min_zoom,
+    )
 
-    floor_zoom = int(min_zoom)
-    for feat in geojson.get("features") or []:
-        props = feat.get("properties") or {}
-        try:
-            tier = int(props.get("bike_tier") or 4)
-        except (TypeError, ValueError):
-            tier = 4
-        feat_min_zoom = max(floor_zoom, int(tier_zooms.get(tier, 13)))
-        tip_meta = dict(feat.get("tippecanoe") or {})
-        tip_meta["minzoom"] = feat_min_zoom
-        tip_meta["layer"] = layer_name
-        feat["tippecanoe"] = tip_meta
-    return geojson
+
+def _print_pipeline_summary(summary):
+    parts = []
+    for rec in summary.get("stages") or []:
+        name = rec["stage"]
+        if rec["status"] == "skipped":
+            parts.append(f"{name}=skipped")
+        else:
+            parts.append(
+                f"{name}:{rec.get('input_features', 0)}->{rec.get('output_features', 0)}"
+                f"({rec.get('elapsed_seconds', 0.0):.2f}s)"
+            )
+    print(
+        f"Tile pipeline [{summary.get('source')}] finished in "
+        f"{summary.get('total_elapsed_seconds', 0.0):.2f}s "
+        f"({summary.get('final_feature_count', 0)} features): " + " | ".join(parts)
+    )
 
 
 def export_bike_routes_geojson(
@@ -59,37 +58,47 @@ def export_bike_routes_geojson(
     min_zoom=DEFAULT_MIN_ZOOM,
     max_zoom=DEFAULT_MAX_ZOOM,
     generalize_corridors=True,
+    *,
+    source="osm_conflated",
+    skip_stages=None,
+    only_stages=None,
+    input_geojson=None,
+    dump_stages_dir=None,
+    stage_configs=None,
+    return_summary=False,
 ):
-    """Build unsimplified official bike-routes GeoJSON with per-tier & corridor zoom metadata."""
-    from app import UNIFIED_GRAPH_ID, build_bike_routes_geojson
+    """Run the modular tile pipeline (without compile_pmtiles) and return the GeoJSON."""
+    skips = list(skip_stages or [])
+    if "compile_pmtiles" not in skips:
+        skips.append("compile_pmtiles")
+    if not generalize_corridors:
+        for st in ("overview_select", "overview_optimize"):
+            if st not in skips:
+                skips.append(st)
 
-    target_region = region_id or UNIFIED_GRAPH_ID
-    geojson = build_bike_routes_geojson(target_region, simplify=False, store=False)
-    attach_tippecanoe_zooms(geojson, layer_name=layer_name, min_zoom=min_zoom)
-    if generalize_corridors:
-        before_count = len(geojson.get("features") or [])
-        geojson, gen_stats = apply_multiscale_corridor_generalization(
-            geojson,
-            layer_name=layer_name,
-            min_zoom=min_zoom,
-            max_zoom=max_zoom,
-            return_stats=True,
-        )
-        deferred_total = sum(
-            v
-            for k, v in gen_stats.items()
-            if k.startswith("deferred_") or k in ("stub_deferred_z15", "orphan_deferred_z15")
-        )
-        deduped_total = sum(v for k, v in gen_stats.items() if k.startswith("deduped_"))
-        print(
-            f"Multi-scale corridor generalization: {before_count} -> {len(geojson.get('features') or [])} "
-            f"features ({deferred_total} parallel/stub/orphan runs deferred to higher zooms"
-            + (f", {deduped_total} permanently deduped" if deduped_total else ", zero permanent data loss")
-            + ")."
-        )
+    global_cfg = {
+        "region_id": region_id,
+        "input_geojson": input_geojson,
+        "layer_name": layer_name,
+        "min_zoom": int(min_zoom),
+        "max_zoom": int(max_zoom),
+    }
+    geojson, summary = run_pipeline(
+        source=source,
+        skip_stages=skips,
+        only_stages=only_stages,
+        global_config=global_cfg,
+        stage_configs=stage_configs,
+        dump_stages_dir=dump_stages_dir,
+    )
+    _print_pipeline_summary(summary)
+
     if output_path:
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         with open(output_path, "w", encoding="utf-8") as handle:
             json.dump(geojson, handle, separators=(",", ":"))
+    if return_summary:
+        return geojson, summary
     return geojson
 
 
@@ -100,47 +109,15 @@ def compile_geojson_to_pmtiles(
     min_zoom=DEFAULT_MIN_ZOOM,
     max_zoom=DEFAULT_MAX_ZOOM,
 ):
-    """Compile a GeoJSON FeatureCollection into a PMTiles v3 archive via tippecanoe."""
-    tippecanoe_bin = shutil.which("tippecanoe")
-    if not tippecanoe_bin:
-        raise RuntimeError(
-            "`tippecanoe` CLI is required to build bike-routes.pmtiles "
-            "(install via `brew install tippecanoe`)."
-        )
-
-    output_path = os.path.abspath(output_path)
-    out_dir = os.path.dirname(output_path)
-    os.makedirs(out_dir, exist_ok=True)
-
-    fd, tmp_path = tempfile.mkstemp(prefix=".bike-routes.", suffix=".pmtiles", dir=out_dir)
-    os.close(fd)
-    try:
-        cmd = [
-            tippecanoe_bin,
-            "--force",
-            "-o",
-            tmp_path,
-            f"-Z{int(min_zoom)}",
-            f"-z{int(max_zoom)}",
-            f"--layer={layer_name}",
-            "--name=Colorado Bike Map Official Bike Routes",
-            "--description=Official Front Range bike paths, protected lanes, bike lanes, and designated bike routes",
-            "--order-descending-by=bike_tier",
-            "--coalesce-densest-as-needed",
-            "--extend-zooms-if-still-dropping",
-            geojson_path,
-        ]
-        subprocess.run(cmd, check=True)
-        os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, output_path)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
-
-    size_kb = os.path.getsize(output_path) / 1024.0
-    print(f"Built {output_path} ({size_kb:.1f} KiB, z{min_zoom}-z{max_zoom}, layer={layer_name})")
-    return output_path
+    """Compile a GeoJSON FeatureCollection file into a PMTiles v3 archive via tippecanoe."""
+    out_path, _size_bytes = compile_geojson_file_to_pmtiles(
+        geojson_path,
+        output_path=output_path,
+        layer_name=layer_name,
+        min_zoom=min_zoom,
+        max_zoom=max_zoom,
+    )
+    return out_path
 
 
 def build_bike_routes_tiles(
@@ -150,8 +127,15 @@ def build_bike_routes_tiles(
     min_zoom=DEFAULT_MIN_ZOOM,
     max_zoom=DEFAULT_MAX_ZOOM,
     generalize_corridors=True,
+    *,
+    source="osm_conflated",
+    skip_stages=None,
+    only_stages=None,
+    input_geojson=None,
+    dump_stages_dir=None,
+    stage_configs=None,
 ):
-    """Export unsimplified bike routes (unless geojson_path is given) and compile to PMTiles."""
+    """Run the full modular tile pipeline (or compile pre-exported --geojson directly) into PMTiles."""
     if geojson_path:
         return compile_geojson_to_pmtiles(
             geojson_path,
@@ -160,43 +144,106 @@ def build_bike_routes_tiles(
             max_zoom=max_zoom,
         )
 
-    with tempfile.TemporaryDirectory(prefix="bike-routes-tiles-") as tmpdir:
-        exported_path = os.path.join(tmpdir, "bike_routes.geojson")
-        geojson = export_bike_routes_geojson(
-            region_id=region_id,
-            output_path=exported_path,
-            min_zoom=min_zoom,
-            max_zoom=max_zoom,
-            generalize_corridors=generalize_corridors,
-        )
-        feature_count = len(geojson.get("features") or [])
-        if feature_count == 0:
-            raise RuntimeError("No official bike route features available to compile into PMTiles.")
-        print(f"Exported {feature_count} full-detail bike route features for tippecanoe.")
-        return compile_geojson_to_pmtiles(
-            exported_path,
-            output_path=output_path,
-            min_zoom=min_zoom,
-            max_zoom=max_zoom,
-        )
+    skips = list(skip_stages or [])
+    if not generalize_corridors:
+        for st in ("overview_select", "overview_optimize"):
+            if st not in skips:
+                skips.append(st)
+
+    global_cfg = {
+        "region_id": region_id,
+        "input_geojson": input_geojson,
+        "output_path": output_path,
+        "layer_name": DEFAULT_LAYER_NAME,
+        "min_zoom": int(min_zoom),
+        "max_zoom": int(max_zoom),
+    }
+    _geojson, summary = run_pipeline(
+        source=source,
+        skip_stages=skips,
+        only_stages=only_stages,
+        global_config=global_cfg,
+        stage_configs=stage_configs,
+        dump_stages_dir=dump_stages_dir,
+    )
+    _print_pipeline_summary(summary)
+    compile_rec = next(
+        (
+            rec
+            for rec in (summary.get("stages") or [])
+            if rec.get("stage") == "compile_pmtiles" and rec.get("status") == "completed"
+        ),
+        None,
+    )
+    if compile_rec is None:
+        return None
+    reported_out = (compile_rec.get("stats") or {}).get("output_path") or output_path
+    return os.path.abspath(str(reported_out))
+
+
+def _parse_only_stages(raw):
+    if not raw:
+        return None
+    return [part.strip() for part in str(raw).split(",") if part.strip()]
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Build backend/bike-routes.pmtiles from official bike routes.")
+    parser = argparse.ArgumentParser(
+        description="Build backend/bike-routes.pmtiles via the modular vector-tile pipeline."
+    )
     parser.add_argument("--output", default=DEFAULT_OUTPUT_PATH, help="Output PMTiles path")
     parser.add_argument("--region", default=None, help="Region ID (defaults to unified front_range)")
-    parser.add_argument("--geojson", default=None, help="Optional pre-exported GeoJSON path to compile")
-    parser.add_argument("--export-geojson", default=None, help="Export GeoJSON to this path and exit without running tippecanoe")
+    parser.add_argument(
+        "--geojson",
+        default=None,
+        help="Optional pre-exported final GeoJSON path to compile directly via tippecanoe",
+    )
+    parser.add_argument(
+        "--input-geojson",
+        default=None,
+        help="Optional cached Stage 1 GeoJSON (e.g. 01_ingest_gis.geojson) to feed into the pipeline",
+    )
+    parser.add_argument(
+        "--export-geojson",
+        default=None,
+        help="Export final GeoJSON to this path and exit without running tippecanoe",
+    )
+    parser.add_argument(
+        "--source",
+        choices=sorted(VALID_SOURCES),
+        default="osm_conflated",
+        help="Pipeline geometry source: osm_conflated (default) or raw gis",
+    )
+    parser.add_argument(
+        "--skip-stage",
+        action="append",
+        default=[],
+        metavar="STAGE",
+        help=f"Skip a pipeline stage (repeatable; choices: {', '.join(STAGE_ORDER)})",
+    )
+    parser.add_argument(
+        "--only-stages",
+        default=None,
+        metavar="STAGES",
+        help=f"Comma-separated subset of stages to run (choices: {', '.join(STAGE_ORDER)})",
+    )
+    parser.add_argument(
+        "--dump-stages",
+        default=None,
+        metavar="DIR",
+        help="Directory to dump 01..05 stage GeoJSONs and pipeline_summary.json",
+    )
     parser.add_argument("--min-zoom", type=int, default=DEFAULT_MIN_ZOOM)
     parser.add_argument("--max-zoom", type=int, default=DEFAULT_MAX_ZOOM)
     parser.add_argument(
         "--no-generalize",
         action="store_true",
-        help="Disable multi-scale parallel corridor zoom generalization",
+        help="Disable overview selection and iterative minzoom optimization stages",
     )
     args = parser.parse_args(argv)
 
     generalize_corridors = not args.no_generalize
+    only_stages = _parse_only_stages(args.only_stages)
 
     if args.export_geojson:
         geojson = export_bike_routes_geojson(
@@ -205,6 +252,11 @@ def main(argv=None):
             min_zoom=args.min_zoom,
             max_zoom=args.max_zoom,
             generalize_corridors=generalize_corridors,
+            source=args.source,
+            skip_stages=args.skip_stage,
+            only_stages=only_stages,
+            input_geojson=args.input_geojson,
+            dump_stages_dir=args.dump_stages,
         )
         print(f"Exported {len(geojson.get('features') or [])} features to {args.export_geojson}")
         return 0
@@ -216,6 +268,11 @@ def main(argv=None):
         min_zoom=args.min_zoom,
         max_zoom=args.max_zoom,
         generalize_corridors=generalize_corridors,
+        source=args.source,
+        skip_stages=args.skip_stage,
+        only_stages=only_stages,
+        input_geojson=args.input_geojson,
+        dump_stages_dir=args.dump_stages,
     )
     return 0
 

@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-12-28 19:28:59 UTC",
-  "elapsed_seconds": 30.33,
-  "findings_count": 6805,
+  "generated_at": "2026-12-28 20:42:12 UTC",
+  "elapsed_seconds": 15.75,
+  "findings_count": 4157,
   "scorecard": {
-    "feature_count": 21838,
+    "feature_count": 20488,
     "zooms": [
       12,
       13,
@@ -11,99 +11,99 @@
       15
     ],
     "totals": {
-      "all": 6805,
-      "generalization_bug": 2685,
-      "raw_gis_gap": 4120,
+      "all": 4157,
+      "generalization_bug": 1820,
+      "raw_gis_gap": 2337,
       "tile_compile_drop": 0,
       "routing_graph_bug": 0
     },
     "by_zoom": {
       "12": {
-        "generalization_bug": 974,
-        "raw_gis_gap": 389,
+        "generalization_bug": 734,
+        "raw_gis_gap": 178,
         "tile_compile_drop": 0,
-        "total": 1363
+        "total": 912
       },
       "13": {
-        "generalization_bug": 1075,
-        "raw_gis_gap": 864,
+        "generalization_bug": 711,
+        "raw_gis_gap": 407,
         "tile_compile_drop": 0,
-        "total": 1939
+        "total": 1118
       },
       "14": {
-        "generalization_bug": 636,
-        "raw_gis_gap": 624,
+        "generalization_bug": 375,
+        "raw_gis_gap": 209,
         "tile_compile_drop": 0,
-        "total": 1260
+        "total": 584
       },
       "15": {
         "generalization_bug": 0,
-        "raw_gis_gap": 2243,
+        "raw_gis_gap": 1543,
         "tile_compile_drop": 0,
-        "total": 2243
+        "total": 1543
       }
     },
     "by_detector": {
       "zoom_component_splits": {
-        "total": 842,
-        "generalization_bug": 842,
+        "total": 672,
+        "generalization_bug": 672,
         "raw_gis_gap": 0,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "floating_islands_and_slivers": {
-        "total": 925,
-        "generalization_bug": 374,
-        "raw_gis_gap": 551,
+        "total": 635,
+        "generalization_bug": 273,
+        "raw_gis_gap": 362,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "collinear_corridor_gaps": {
-        "total": 636,
-        "generalization_bug": 268,
-        "raw_gis_gap": 368,
+        "total": 227,
+        "generalization_bug": 140,
+        "raw_gis_gap": 87,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "cross_street_side_flips": {
-        "total": 738,
-        "generalization_bug": 514,
-        "raw_gis_gap": 224,
+        "total": 465,
+        "generalization_bug": 318,
+        "raw_gis_gap": 147,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "parallel_overview_lines": {
-        "total": 14,
-        "generalization_bug": 14,
+        "total": 0,
+        "generalization_bug": 0,
         "raw_gis_gap": 0,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "category_color_flicker": {
-        "total": 124,
-        "generalization_bug": 41,
-        "raw_gis_gap": 83,
+        "total": 122,
+        "generalization_bug": 21,
+        "raw_gis_gap": 101,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "dangling_spurs_and_undershoots": {
-        "total": 2620,
-        "generalization_bug": 574,
-        "raw_gis_gap": 2046,
+        "total": 1149,
+        "generalization_bug": 360,
+        "raw_gis_gap": 789,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "jurisdiction_seam_anomalies": {
-        "total": 804,
-        "generalization_bug": 24,
-        "raw_gis_gap": 780,
+        "total": 803,
+        "generalization_bug": 12,
+        "raw_gis_gap": 791,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "featured_continuity_and_labels": {
-        "total": 102,
-        "generalization_bug": 34,
-        "raw_gis_gap": 68,
+        "total": 84,
+        "generalization_bug": 24,
+        "raw_gis_gap": 60,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
@@ -117,58 +117,58 @@
     },
     "by_detector_zoom": {
       "zoom_component_splits": {
-        "12": 350,
-        "13": 345,
-        "14": 147,
+        "12": 298,
+        "13": 274,
+        "14": 100,
         "15": 0
       },
       "floating_islands_and_slivers": {
-        "12": 355,
-        "13": 553,
+        "12": 253,
+        "13": 360,
         "14": 0,
-        "15": 17
+        "15": 22
       },
       "collinear_corridor_gaps": {
-        "12": 103,
-        "13": 168,
-        "14": 195,
-        "15": 170
+        "12": 41,
+        "13": 59,
+        "14": 71,
+        "15": 56
       },
       "cross_street_side_flips": {
-        "12": 171,
-        "13": 222,
-        "14": 239,
-        "15": 106
+        "12": 110,
+        "13": 131,
+        "14": 145,
+        "15": 79
       },
       "parallel_overview_lines": {
-        "12": 7,
-        "13": 7,
+        "12": 0,
+        "13": 0,
         "14": 0,
         "15": 0
       },
       "category_color_flicker": {
-        "12": 21,
-        "13": 21,
-        "14": 23,
-        "15": 59
+        "12": 13,
+        "13": 14,
+        "14": 18,
+        "15": 77
       },
       "dangling_spurs_and_undershoots": {
-        "12": 339,
-        "13": 581,
-        "14": 655,
-        "15": 1045
+        "12": 185,
+        "13": 256,
+        "14": 250,
+        "15": 458
       },
       "jurisdiction_seam_anomalies": {
         "12": 0,
-        "13": 24,
+        "13": 12,
         "14": 0,
-        "15": 780
+        "15": 791
       },
       "featured_continuity_and_labels": {
-        "12": 17,
-        "13": 18,
-        "14": 1,
-        "15": 66
+        "12": 12,
+        "13": 12,
+        "14": 0,
+        "15": 60
       },
       "pmtiles_sanity": {
         "12": 0,
@@ -179,46 +179,46 @@
     },
     "floating_islands_breakdown": {
       "12": {
-        "paths:paved": 221,
-        "lanes": 66,
-        "paths:sidepath": 45,
-        "paths:soft": 16,
-        "designated": 7
+        "paths:paved": 157,
+        "lanes": 43,
+        "paths:sidepath": 37,
+        "paths:soft": 15,
+        "designated": 1
       },
       "13": {
-        "paths:paved": 376,
-        "paths:soft": 86,
-        "lanes": 59,
-        "paths:sidepath": 26,
-        "designated": 6
+        "paths:paved": 249,
+        "paths:soft": 55,
+        "lanes": 37,
+        "paths:sidepath": 16,
+        "designated": 3
       }
     },
     "by_region": {
-      "broomfield": 1889,
-      "corridor": 3519,
-      "boulder": 1397
+      "broomfield": 1274,
+      "corridor": 2240,
+      "boulder": 643
     },
     "by_subregion": {
-      "broomfield": 1889,
-      "superior": 447,
-      "louisville_lafayette": 739,
-      "front_range": 1119,
-      "westminster": 671,
-      "boulder": 1397,
-      "erie": 543
+      "broomfield": 1274,
+      "superior": 266,
+      "westminster": 519,
+      "louisville_lafayette": 368,
+      "front_range": 732,
+      "boulder": 643,
+      "erie": 355
     },
     "pmtiles_summary": {
-      "path": "/app/backend/bike-routes.pmtiles",
+      "path": "bike-routes.pmtiles",
       "available": true,
-      "checked_tiles": 164,
-      "non_empty_tiles": 164,
-      "max_tile_gzip_bytes": 37605,
+      "checked_tiles": 167,
+      "non_empty_tiles": 167,
+      "max_tile_gzip_bytes": 32003,
       "max_tile_zxy": "12/850/1550",
       "approaching_limit": 0,
       "missing_backbone_drops": 0,
       "min_zoom": 8,
       "max_zoom": 15,
-      "file_size_bytes": 2389647,
+      "file_size_bytes": 2319312,
       "vector_layers": [
         "bike_routes"
       ]
@@ -226,24 +226,23 @@
     "routing_summary": null,
     "visibility_coverage": {
       "visible_km_by_zoom": {
-        "12": 1360.563,
-        "13": 2180.516,
-        "14": 2378.292,
-        "15": 3109.683
+        "12": 1368.746,
+        "13": 2199.772,
+        "14": 2386.557,
+        "15": 2846.874
       },
       "featured_km_by_zoom": {
-        "12": 263.126,
-        "13": 263.188,
-        "14": 268.714,
-        "15": 319.27
+        "12": 264.35,
+        "13": 264.365,
+        "14": 268.444,
+        "15": 275.232
       },
       "tier12_km_by_zoom": {
-        "12": 588.547,
-        "13": 588.992,
-        "14": 646.237,
-        "15": 873.479
+        "12": 590.249,
+        "13": 590.706,
+        "14": 643.245,
+        "15": 768.964
       }
     }
-  },
-  "baseline_comparison": null
+  }
 }
