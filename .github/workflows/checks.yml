@@ -15,6 +15,7 @@ jobs:
     outputs:
       ios: ${{ steps.filter.outputs.ios }}
       docker_images: ${{ steps.filter.outputs.docker_images }}
+      routing: ${{ steps.filter.outputs.routing }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -31,12 +32,13 @@ jobs:
           emit() {
             echo "ios=$1" >> "$GITHUB_OUTPUT"
             echo "docker_images=$2" >> "$GITHUB_OUTPUT"
-            echo "Path filter result: ios=$1 docker_images=$2"
+            echo "routing=$3" >> "$GITHUB_OUTPUT"
+            echo "Path filter result: ios=$1 docker_images=$2 routing=$3"
           }
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "workflow_dispatch: running all jobs"
-            emit true true
+            emit true true true
             exit 0
           fi
 
@@ -49,13 +51,13 @@ jobs:
 
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             echo "Missing or zero base SHA ($BASE_SHA); running all jobs"
-            emit true true
+            emit true true true
             exit 0
           fi
 
           if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             echo "Base commit $BASE_SHA not in history; running all jobs"
-            emit true true
+            emit true true true
             exit 0
           fi
 
@@ -73,7 +75,12 @@ jobs:
             DOCKER_CHANGED=true
           fi
 
-          emit "$IOS_CHANGED" "$DOCKER_CHANGED"
+          ROUTING_CHANGED=false
+          if printf '%s\n' "$CHANGED_FILES" | grep -Ev '^(backend/map_styles/|backend/test_[^/]+\.py$)' | grep -Eq '^(backend/|rust/|Dockerfile\.production$|requirements.*\.txt$|\.github/workflows/(checks|release)\.yml$|tools/(data_bundle|test_production_compose|test_corridor_routes)\.py$)'; then
+            ROUTING_CHANGED=true
+          fi
+
+          emit "$IOS_CHANGED" "$DOCKER_CHANGED" "$ROUTING_CHANGED"
   application-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -181,15 +188,29 @@ jobs:
           tags: colorado-bike-map-compose-check:pocketbase
           cache-from: type=gha,scope=pocketbase
           cache-to: type=gha,mode=max,scope=pocketbase
-      - name: Start the real production Compose with disposable data
+      - name: Run production Compose and isolated PocketBase OIDC checks in parallel
         if: needs.changes.outputs.docker_images == 'true'
         env:
           COLORADO_BIKE_MAP_USE_PREBUILT_IMAGES: '1'
           COLORADO_BIKE_MAP_GRAPH_CACHE_SEED: ${{ runner.temp }}/ci-graph-cache
-        run: python3 tools/test_production_compose.py
-      - name: Exercise real PocketBase OIDC against an isolated TLS provider
-        if: needs.changes.outputs.docker_images == 'true'
-        run: python3 tools/test_household_oidc_runtime.py
+          COLORADO_BIKE_MAP_SKIP_CORRIDOR_ROUTES: ${{ needs.changes.outputs.routing != 'true' && '1' || '0' }}
+        run: |
+          set -u
+          COMPOSE_LOG="$RUNNER_TEMP/compose-check.log"
+          OIDC_LOG="$RUNNER_TEMP/oidc-check.log"
+          python3 tools/test_production_compose.py >"$COMPOSE_LOG" 2>&1 &
+          PID_COMPOSE=$!
+          python3 tools/test_household_oidc_runtime.py >"$OIDC_LOG" 2>&1 &
+          PID_OIDC=$!
+          RC_COMPOSE=0
+          RC_OIDC=0
+          wait "$PID_COMPOSE" || RC_COMPOSE=$?
+          wait "$PID_OIDC" || RC_OIDC=$?
+          echo "=== test_production_compose.py (exit=$RC_COMPOSE) ==="
+          cat "$COMPOSE_LOG"
+          echo "=== test_household_oidc_runtime.py (exit=$RC_OIDC) ==="
+          cat "$OIDC_LOG"
+          test "$RC_COMPOSE" -eq 0 && test "$RC_OIDC" -eq 0
   ios-auth-tests-xcode:
     needs: [changes]
     if: needs.changes.outputs.ios == 'true'
