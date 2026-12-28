@@ -3902,6 +3902,7 @@ def _load_official_loop_candidates(config):
                         "featured_route": spec["slug"],
                         "featured_tier": spec["tier"],
                         "featured_color": spec["color"],
+                        "source_region": "official_loop",
                         "line": [[float(pt[0]), float(pt[1])] for pt in line if len(pt) >= 2],
                     })
         except Exception as exc:
@@ -3982,6 +3983,7 @@ def build_bike_routes_geojson(
                             "featured_tier": "",
                             "featured_color": "",
                             "width_ft": width_ft,
+                            "source_region": source_region,
                             "line": line,
                         })
         except Exception as e:
@@ -4088,6 +4090,7 @@ def build_bike_routes_geojson(
                             "featured_tier": featured["tier"] if featured else "",
                             "featured_color": featured["color"] if featured else "",
                             "width_ft": width_ft,
+                            "source_region": source_region,
                             "line": line,
                         })
         except Exception as e:
@@ -4269,6 +4272,7 @@ def build_bike_routes_geojson(
             "osm_network": item["_osm_network"],
             "daily_bikes": int(round(item["_daily_bikes"])),
             "width_ft": round(width_ft, 1),
+            "source_region": item.get("source_region", ""),
         }
         features.append({
             "type": "Feature",

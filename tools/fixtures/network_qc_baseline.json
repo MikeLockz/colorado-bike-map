@@ -1,0 +1,230 @@
+{
+  "generated_at": "2026-12-28 17:17:44 UTC",
+  "elapsed_seconds": 34.26,
+  "findings_count": 13713,
+  "scorecard": {
+    "feature_count": 23305,
+    "zooms": [
+      12,
+      13,
+      14,
+      15
+    ],
+    "totals": {
+      "all": 13713,
+      "generalization_bug": 7713,
+      "raw_gis_gap": 6000,
+      "tile_compile_drop": 0,
+      "routing_graph_bug": 0
+    },
+    "by_zoom": {
+      "12": {
+        "generalization_bug": 2280,
+        "raw_gis_gap": 530,
+        "tile_compile_drop": 0,
+        "total": 2810
+      },
+      "13": {
+        "generalization_bug": 3196,
+        "raw_gis_gap": 1050,
+        "tile_compile_drop": 0,
+        "total": 4246
+      },
+      "14": {
+        "generalization_bug": 2237,
+        "raw_gis_gap": 770,
+        "tile_compile_drop": 0,
+        "total": 3007
+      },
+      "15": {
+        "generalization_bug": 0,
+        "raw_gis_gap": 3649,
+        "tile_compile_drop": 0,
+        "total": 3649
+      }
+    },
+    "by_detector": {
+      "zoom_component_splits": {
+        "total": 2605,
+        "generalization_bug": 2605,
+        "raw_gis_gap": 0,
+        "tile_compile_drop": 0,
+        "routing_graph_bug": 0
+      },
+      "floating_islands_and_slivers": {
+        "total": 2379,
+        "generalization_bug": 1640,
+        "raw_gis_gap": 739,
+        "tile_compile_drop": 0,
+        "routing_graph_bug": 0
+      },
+      "collinear_corridor_gaps": {
+        "total": 1373,
+        "generalization_bug": 698,
+        "raw_gis_gap": 675,
+        "tile_compile_drop": 0,
+        "routing_graph_bug": 0
+      },
+      "cross_street_side_flips": {
+        "total": 1439,
+        "generalization_bug": 1183,
+        "raw_gis_gap": 256,
+        "tile_compile_drop": 0,
+        "routing_graph_bug": 0
+      },
+      "parallel_overview_lines": {
+        "total": 42,
+        "generalization_bug": 42,
+        "raw_gis_gap": 0,
+        "tile_compile_drop": 0,
+        "routing_graph_bug": 0
+      },
+      "category_color_flicker": {
+        "total": 195,
+        "generalization_bug": 70,
+        "raw_gis_gap": 125,
+        "tile_compile_drop": 0,
+        "routing_graph_bug": 0
+      },
+      "dangling_spurs_and_undershoots": {
+        "total": 3434,
+        "generalization_bug": 1304,
+        "raw_gis_gap": 2130,
+        "tile_compile_drop": 0,
+        "routing_graph_bug": 0
+      },
+      "jurisdiction_seam_anomalies": {
+        "total": 2070,
+        "generalization_bug": 59,
+        "raw_gis_gap": 2011,
+        "tile_compile_drop": 0,
+        "routing_graph_bug": 0
+      },
+      "featured_continuity_and_labels": {
+        "total": 176,
+        "generalization_bug": 112,
+        "raw_gis_gap": 64,
+        "tile_compile_drop": 0,
+        "routing_graph_bug": 0
+      },
+      "pmtiles_sanity": {
+        "total": 0,
+        "generalization_bug": 0,
+        "raw_gis_gap": 0,
+        "tile_compile_drop": 0,
+        "routing_graph_bug": 0
+      }
+    },
+    "by_detector_zoom": {
+      "zoom_component_splits": {
+        "12": 752,
+        "13": 1003,
+        "14": 850,
+        "15": 0
+      },
+      "floating_islands_and_slivers": {
+        "12": 872,
+        "13": 1373,
+        "14": 0,
+        "15": 133
+      },
+      "collinear_corridor_gaps": {
+        "12": 261,
+        "13": 384,
+        "14": 449,
+        "15": 279
+      },
+      "cross_street_side_flips": {
+        "12": 326,
+        "13": 475,
+        "14": 519,
+        "15": 119
+      },
+      "parallel_overview_lines": {
+        "12": 17,
+        "13": 25,
+        "14": 0,
+        "15": 0
+      },
+      "category_color_flicker": {
+        "12": 34,
+        "13": 42,
+        "14": 50,
+        "15": 69
+      },
+      "dangling_spurs_and_undershoots": {
+        "12": 505,
+        "13": 841,
+        "14": 1111,
+        "15": 977
+      },
+      "jurisdiction_seam_anomalies": {
+        "12": 0,
+        "13": 59,
+        "14": 0,
+        "15": 2011
+      },
+      "featured_continuity_and_labels": {
+        "12": 43,
+        "13": 44,
+        "14": 28,
+        "15": 61
+      },
+      "pmtiles_sanity": {
+        "12": 0,
+        "13": 0,
+        "14": 0,
+        "15": 0
+      }
+    },
+    "floating_islands_breakdown": {
+      "12": {
+        "paths:paved": 504,
+        "lanes": 191,
+        "paths:sidepath": 118,
+        "paths:soft": 34,
+        "designated": 17,
+        "protected": 5
+      },
+      "13": {
+        "paths:paved": 851,
+        "paths:soft": 237,
+        "lanes": 168,
+        "paths:sidepath": 84,
+        "designated": 24,
+        "protected": 5
+      }
+    },
+    "by_region": {
+      "corridor": 7091,
+      "broomfield": 3447,
+      "boulder": 3175
+    },
+    "by_subregion": {
+      "westminster": 1381,
+      "broomfield": 3447,
+      "superior": 964,
+      "louisville_lafayette": 1373,
+      "front_range": 2345,
+      "boulder": 3175,
+      "erie": 1028
+    },
+    "pmtiles_summary": {
+      "path": "/Users/mbp/Development/colorado-bike-map/backend/bike-routes.pmtiles",
+      "available": true,
+      "checked_tiles": 164,
+      "non_empty_tiles": 164,
+      "max_tile_gzip_bytes": 36467,
+      "max_tile_zxy": "12/850/1550",
+      "approaching_limit": 0,
+      "missing_backbone_drops": 0,
+      "min_zoom": 8,
+      "max_zoom": 15,
+      "file_size_bytes": 2387931,
+      "vector_layers": [
+        "bike_routes"
+      ]
+    },
+    "routing_summary": null
+  }
+}
