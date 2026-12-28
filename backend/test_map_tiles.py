@@ -727,7 +727,7 @@ class MultiscaleCorridorGeneralizationTests(unittest.TestCase):
         )
         self.assertEqual([f["tippecanoe"]["minzoom"] for f in out["features"]], [8, 8])
 
-    def test_ridge_parkway_four_track_corridor_permanently_dedupes_to_single_lane_and_unique_branch(self):
+    def test_ridge_parkway_four_track_corridor_collapses_until_z15_without_losing_geometry(self):
         # Dual curb-edge Broomfield bike lanes (~16 m apart) + generic detached sidewalks (~5 m outside each curb)
         west_lane = self._feat(
             [[-105.15300, 39.9090], [-105.15300, 39.9130]],
@@ -762,23 +762,36 @@ class MultiscaleCorridorGeneralizationTests(unittest.TestCase):
             name="Broomfield Trail Links",
             label_name="",
         )
-        out = tile_generalization.apply_multiscale_corridor_generalization(
-            {
-                "type": "FeatureCollection",
-                "features": [west_sidepath, west_lane, east_lane, east_sidepath_with_branch],
-            }
+        input_features = [west_sidepath, west_lane, east_lane, east_sidepath_with_branch]
+        orig_total_len = sum(
+            tile_generalization.polyline_length_m(f["geometry"]["coordinates"]) for f in input_features
         )
-        lanes = [f for f in out["features"] if f["properties"]["route_category"] == "lanes"]
-        sidepaths = [f for f in out["features"] if f["properties"]["path_subtype"] == "sidepath"]
-        # Dual curb-edge lanes collapse permanently into 1 single lane
-        self.assertEqual(len(lanes), 1)
-        # West roadside sidewalk is completely dropped; east sidewalk keeps ONLY the unique eastbound branch
-        self.assertEqual(len(sidepaths), 1)
-        branch_coords = sidepaths[0]["geometry"]["coordinates"]
+        out = tile_generalization.apply_multiscale_corridor_generalization(
+            {"type": "FeatureCollection", "features": input_features}
+        )
+        lanes_z14 = [
+            f
+            for f in out["features"]
+            if f["properties"]["route_category"] == "lanes" and f["tippecanoe"]["minzoom"] <= 14
+        ]
+        sidepaths_z14 = [
+            f
+            for f in out["features"]
+            if f["properties"]["path_subtype"] == "sidepath" and f["tippecanoe"]["minzoom"] <= 14
+        ]
+        # At z<=14: dual curb-edge lanes collapse to 1 single lane and ONLY the unique eastbound branch renders
+        self.assertEqual(len(lanes_z14), 1)
+        self.assertEqual(len(sidepaths_z14), 1)
+        branch_coords = sidepaths_z14[0]["geometry"]["coordinates"]
         self.assertGreater(tile_generalization.polyline_length_m(branch_coords), 150.0)
         self.assertAlmostEqual(branch_coords[-1][0], -105.15060, places=4)
+        # At z15+: 100% of original geometry is preserved (zero permanently deleted tracks)
+        out_total_len = sum(
+            tile_generalization.polyline_length_m(f["geometry"]["coordinates"]) for f in out["features"]
+        )
+        self.assertAlmostEqual(out_total_len, orig_total_len, delta=1.0)
 
-    def test_opposite_side_sidepaths_prefer_through_connector_and_drop_dead_end_and_orphan_tail(self):
+    def test_opposite_side_sidepaths_prefer_through_connector_at_z14_and_preserve_both_sides_at_z15(self):
         # Road bike lane anchor on west end + named trail anchor on northeast end
         west_road = self._feat(
             [[-105.15280, 39.9095], [-105.15280, 39.9120]],
@@ -839,26 +852,268 @@ class MultiscaleCorridorGeneralizationTests(unittest.TestCase):
             label_name="",
         )
 
+        input_features = [
+            west_road,
+            east_trail,
+            north_seg1,
+            north_tiny_conn,
+            north_seg2,
+            south_parallel,
+            south_dead_end_tail,
+        ]
+        orig_total_len = sum(
+            tile_generalization.polyline_length_m(f["geometry"]["coordinates"]) for f in input_features
+        )
+        out = tile_generalization.apply_multiscale_corridor_generalization(
+            {"type": "FeatureCollection", "features": input_features}
+        )
+        surviving_sp_z14 = [
+            f
+            for f in out["features"]
+            if f["properties"]["path_subtype"] == "sidepath" and f["tippecanoe"]["minzoom"] <= 14
+        ]
+        # At z<=14: all 3 collinear north through-segments stay visible; both south dead-end pieces defer to z15
+        self.assertEqual(len(surviving_sp_z14), 3)
+        lats = [round(pt[1], 5) for f in surviving_sp_z14 for pt in f["geometry"]["coordinates"]]
+        self.assertTrue(all(lat >= 39.91080 for lat in lats))
+        # At z15+: 100% of both sides' geometry is preserved
+        out_total_len = sum(
+            tile_generalization.polyline_length_m(f["geometry"]["coordinates"]) for f in out["features"]
+        )
+        self.assertAlmostEqual(out_total_len, orig_total_len, delta=1.0)
+
+    def test_east_10th_ave_sidepath_continuity_avoids_cross_street_zigzag_and_preserves_both_sides_at_z15(self):
+        # Models East 10th Ave (Main St -> Ash St, Broomfield):
+        # - Main St N-S bike lane on the west
+        # - North side: one continuous 838 m generic detached sidewalk
+        # - South side: west generic sidepath -> named Field Open Space Trail (paved) -> east generic sidepath
+        # - 20 m perpendicular crosswalk at Main St connecting north & south sidewalks
+        main_st = self._feat(
+            [[-105.07188, 39.92786], [-105.07188, 39.93100]],
+            cat="lanes",
+            sub="",
+            tier=3,
+            name="MAIN ST",
+            label_name="Main St",
+        )
+        north_sidepath = self._feat(
+            [[-105.07177, 39.92896], [-105.06198, 39.92896]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="Broomfield Trail Links",
+            label_name="",
+        )
+        south_west_sidepath = self._feat(
+            [[-105.07172, 39.92881], [-105.06736, 39.92881]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="Unnamed Broomfield Trail",
+            label_name="",
+        )
+        south_field_trail = self._feat(
+            [[-105.06736, 39.92881], [-105.06266, 39.92881]],
+            cat="paths",
+            sub="paved",
+            tier=3,
+            name="Field Open Space Trail",
+            label_name="Field Open Space Trail",
+        )
+        south_east_sidepath = self._feat(
+            [[-105.06266, 39.92881], [-105.06197, 39.92881]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="Neighborhood Trail",
+            label_name="",
+        )
+        main_crosswalk = self._feat(
+            [[-105.07175, 39.92881], [-105.07175, 39.92896]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="Broomfield Trail Links",
+            label_name="",
+        )
+        input_features = [
+            main_st,
+            north_sidepath,
+            south_west_sidepath,
+            south_field_trail,
+            south_east_sidepath,
+            main_crosswalk,
+        ]
+        orig_total_len = sum(
+            tile_generalization.polyline_length_m(f["geometry"]["coordinates"]) for f in input_features
+        )
+        out = tile_generalization.apply_multiscale_corridor_generalization(
+            {"type": "FeatureCollection", "features": input_features}
+        )
+        ew_z14 = [
+            f
+            for f in out["features"]
+            if f["properties"]["name"] != "MAIN ST" and f["tippecanoe"]["minzoom"] <= 14
+        ]
+        # At z<=14: ONLY the unbroken south chain renders (zero cross-street zigzag!)
+        self.assertEqual(
+            [f["properties"]["name"] for f in ew_z14],
+            ["Unnamed Broomfield Trail", "Field Open Space Trail", "Neighborhood Trail"],
+        )
+        self.assertTrue(
+            all(abs(pt[1] - 39.92881) < 1e-5 for f in ew_z14 for pt in f["geometry"]["coordinates"])
+        )
+        # North sidepath stays completely intact as ONE unbroken feature deferred to z15+
+        north_pieces = [
+            f
+            for f in out["features"]
+            if f["properties"]["name"] == "Broomfield Trail Links"
+            and tile_generalization.polyline_length_m(f["geometry"]["coordinates"]) > 500.0
+        ]
+        self.assertEqual(len(north_pieces), 1)
+        self.assertEqual(north_pieces[0]["tippecanoe"]["minzoom"], 15)
+        self.assertAlmostEqual(
+            tile_generalization.polyline_length_m(north_pieces[0]["geometry"]["coordinates"]),
+            tile_generalization.polyline_length_m(north_sidepath["geometry"]["coordinates"]),
+            delta=1.0,
+        )
+        # At z15+: 100% of original geometry is preserved
+        out_total_len = sum(
+            tile_generalization.polyline_length_m(f["geometry"]["coordinates"]) for f in out["features"]
+        )
+        self.assertAlmostEqual(out_total_len, orig_total_len, delta=1.0)
+
+    def test_short_sidepath_crossing_primary_interior_is_not_deferred_as_orphan(self):
+        # Primary N-S corridor crosses the interior midpoint of a 140 m E-W generic sidepath
+        # whose endpoints are each ~70 m away (> 32 m anchor radius).
+        primary_ns = self._feat(
+            [[-105.08000, 39.9200], [-105.08000, 39.9240]],
+            cat="lanes",
+            sub="",
+            tier=2,
+            name="Arterial Bike Lane",
+            label_name="Arterial Bike Lane",
+        )
+        crossing_sidepath = self._feat(
+            [[-105.08080, 39.9220], [-105.07920, 39.9220]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="Broomfield Trail Links",
+            label_name="",
+        )
+        out = tile_generalization.apply_multiscale_corridor_generalization(
+            {"type": "FeatureCollection", "features": [primary_ns, crossing_sidepath]}
+        )
+        sp = [f for f in out["features"] if f["properties"]["path_subtype"] == "sidepath"][0]
+        self.assertEqual(sp["tippecanoe"]["minzoom"], 12)
+
+    def test_preexisting_short_orphan_sidepath_cannot_hide_longer_parallel_sidewalk(self):
+        # Unrelated distant anchor enables orphan pass
+        distant_anchor = self._feat(
+            [[-105.09000, 39.9300], [-105.09000, 39.9320]],
+            cat="lanes",
+            sub="",
+            tier=2,
+            name="Distant Lane",
+            label_name="Distant Lane",
+        )
+        # Short disconnected 90 m north orphan (north side_key would normally sort ahead of south)
+        short_north_orphan = self._feat(
+            [[-105.07000, 39.92015], [-105.06895, 39.92015]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="North Orphan",
+            label_name="",
+        )
+        # Longer 350 m south sidewalk running parallel 16 m south
+        long_south_sidewalk = self._feat(
+            [[-105.07150, 39.92000], [-105.06740, 39.92000]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="Long South Sidewalk",
+            label_name="",
+        )
         out = tile_generalization.apply_multiscale_corridor_generalization(
             {
                 "type": "FeatureCollection",
-                "features": [
-                    west_road,
-                    east_trail,
-                    north_seg1,
-                    north_tiny_conn,
-                    north_seg2,
-                    south_parallel,
-                    south_dead_end_tail,
-                ],
+                "features": [distant_anchor, short_north_orphan, long_south_sidewalk],
             }
         )
-        surviving_sp = [f for f in out["features"] if f["properties"]["path_subtype"] == "sidepath"]
-        # All 3 collinear north through-segments (including the 10 m tiny connector!) survive intact;
-        # both the south parallel sidewalk and its orphaned dead-end tail are permanently dropped.
-        self.assertEqual(len(surviving_sp), 3)
-        lats = [round(pt[1], 5) for f in surviving_sp for pt in f["geometry"]["coordinates"]]
-        self.assertTrue(all(lat >= 39.91080 for lat in lats))
+        north = [f for f in out["features"] if f["properties"]["name"] == "North Orphan"]
+        south = [f for f in out["features"] if f["properties"]["name"] == "Long South Sidewalk"]
+        # North orphan defers to z15; entire long south sidewalk stays unbroken at z12
+        self.assertTrue(all(f["tippecanoe"]["minzoom"] == 15 for f in north))
+        self.assertEqual(len(south), 1)
+        self.assertEqual(south[0]["tippecanoe"]["minzoom"], 12)
+
+    def test_snapped_node_anchor_is_independent_of_feature_order(self):
+        # Anchor lane at lon -105.08000; two connecting sidepaths snap at a shared node ~20 m east:
+        # seg_a ends at 21.5 m (> 20 m), seg_b starts at 18.0 m (< 20 m, within 5 m of seg_a).
+        west_lane = self._feat(
+            [[-105.08000, 39.9180], [-105.08000, 39.9220]],
+            cat="lanes",
+            sub="",
+            tier=2,
+            name="West Lane",
+            label_name="West Lane",
+        )
+        east_lane = self._feat(
+            [[-105.07500, 39.9180], [-105.07500, 39.9220]],
+            cat="lanes",
+            sub="",
+            tier=2,
+            name="East Lane",
+            label_name="East Lane",
+        )
+        south_a = self._feat(
+            [[-105.07975, 39.92000], [-105.07750, 39.92000]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="South A",
+            label_name="",
+        )
+        south_b = self._feat(
+            [[-105.07979, 39.92000], [-105.07750, 39.92000]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="South B",
+            label_name="",
+        )
+        # Continuation to east_lane so south chain is through-connected whenever west node is anchored
+        south_east = self._feat(
+            [[-105.07750, 39.92000], [-105.07510, 39.92000]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="South East",
+            label_name="",
+        )
+        north_dead_end = self._feat(
+            [[-105.07979, 39.92016], [-105.07700, 39.92016]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="North Dead End",
+            label_name="",
+        )
+        for pair in ([south_a, south_b], [south_b, south_a]):
+            out = tile_generalization.apply_multiscale_corridor_generalization(
+                {
+                    "type": "FeatureCollection",
+                    "features": [west_lane, east_lane, *pair, south_east, north_dead_end],
+                }
+            )
+            north_z14 = [
+                f
+                for f in out["features"]
+                if f["properties"]["name"] == "North Dead End" and f["tippecanoe"]["minzoom"] <= 14
+            ]
+            self.assertEqual(north_z14, [])
 
     def test_named_and_featured_sidepaths_next_to_bike_lanes_are_preserved(self):
         lane = self._feat(
