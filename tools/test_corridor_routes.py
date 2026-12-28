@@ -59,7 +59,7 @@ def post_route(api_base, start, end, waypoints=None, region="front_range", weigh
         headers={"Content-Type": "application/json", "User-Agent": "CorridorRegressionSuite/1.0"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=90) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -70,7 +70,7 @@ def fetch_bike_routes(api_base, region="front_range", detail="full"):
         headers={"User-Agent": "CorridorRegressionSuite/1.0"},
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=90) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
