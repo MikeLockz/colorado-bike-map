@@ -7,6 +7,7 @@ import OSLog
 @MainActor
 @Observable
 class MapViewModel {
+    static let maxWaypoints = 25
     private static let officialRoutesLayerPreferenceKey = "show_official_bike_routes_layer"
     private let logger = Logger(subsystem: "com.lockdev.ColoradoBikeMap", category: "MapViewModel")
 
@@ -44,20 +45,41 @@ class MapViewModel {
     var endPlaceSearchCompleted: Bool = false
     var startPlaceSearchQuery: String = ""
     var endPlaceSearchQuery: String = ""
+    var activeWaypointAutocompleteSlotId: UUID? = nil
+    var waypointPlaceSuggestions: [PlaceSuggestion] = []
+    var waypointPlaceSearchCompleted: Bool = false
+    var waypointPlaceSearchQuery: String = ""
     var placeAutocompleteError: String?
 
     private var startGeocodeTask: Task<Void, Never>?
     private var endGeocodeTask: Task<Void, Never>?
+    private var waypointGeocodeTasks: [UUID: Task<Void, Never>] = [:]
+    private var liveRerouteTask: Task<Void, Never>?
+    private var lastLiveRerouteAt: Date = .distantPast
+    @ObservationIgnored private var isSyncingWaypoints: Bool = false
     @ObservationIgnored private var sessionRefreshTask: Task<Void, Never>?
 
     // Map markers and route state
     var startLocation: CLLocationCoordinate2D?
     var endLocation: CLLocationCoordinate2D?
     var currentLocation: CLLocationCoordinate2D?
-    var waypoints: [RouteWaypoint] = []
+    var plannerWaypoints: [PlannerWaypointSlot] = []
+    var waypoints: [RouteWaypoint] = [] {
+        didSet {
+            guard !isSyncingWaypoints else { return }
+            isSyncingWaypoints = true
+            plannerWaypoints = waypoints.prefix(Self.maxWaypoints).map { PlannerWaypointSlot(waypoint: $0) }
+            isSyncingWaypoints = false
+        }
+    }
     var waypointCoordinates: [CLLocationCoordinate2D] {
         waypoints.map(\.coordinate)
     }
+    var hasPendingEmptyWaypointSlot: Bool {
+        plannerWaypoints.contains { !$0.isResolved }
+    }
+    var lastRouteWasLiveDrag: Bool = false
+    var lastRouteWasWaypointEdit: Bool = false
     private var routeRequestSeq: Int = 0
     var routeResponse: RouteResponse?
     var isLoadingRoute: Bool = false
@@ -513,6 +535,8 @@ class MapViewModel {
     }
 
     func selectPreset(_ preset: PresetConfig) {
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = false
         selectedPresetName = preset.name
         activeSavedRouteId = nil
         activeSavedRouteName = nil
@@ -566,16 +590,16 @@ class MapViewModel {
             routingError = "Set a start location before routing to a playground."
             return
         }
+        detachPresetIfNeeded()
         selectedPlayground = playground
         selectedDestinationName = playground.name
         endLocation = playground.coordinate
-        waypoints = []
-        selectedPresetName = nil // clear preset selection
-        isWeightsLocked = false
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
-        
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = false
+
         // Trigger routing
         Task {
             await fetchRoute()
@@ -587,11 +611,45 @@ class MapViewModel {
             .distance(from: CLLocation(latitude: b.latitude, longitude: b.longitude))
     }
 
+    private func detachPresetIfNeeded() {
+        let wasPreset = selectedPresetName != nil || isWeightsLocked
+        selectedPresetName = nil
+        isWeightsLocked = false
+        if wasPreset {
+            replacePlannerWaypoints([])
+        }
+    }
+
+    private func syncResolvedWaypointsFromPlanner() {
+        isSyncingWaypoints = true
+        waypoints = plannerWaypoints.compactMap(\.asRouteWaypoint).prefix(Self.maxWaypoints).map { $0 }
+        isSyncingWaypoints = false
+    }
+
+    private func replacePlannerWaypoints(_ slots: [PlannerWaypointSlot]) {
+        isSyncingWaypoints = true
+        plannerWaypoints = Array(slots.prefix(Self.maxWaypoints))
+        waypoints = plannerWaypoints.compactMap(\.asRouteWaypoint)
+        isSyncingWaypoints = false
+    }
+
+    private func scheduleLiveReroute() {
+        guard startLocation != nil, endLocation != nil else { return }
+        liveRerouteTask?.cancel()
+        let elapsed = Date().timeIntervalSince(lastLiveRerouteAt)
+        let delayNs: UInt64 = elapsed >= 0.25 ? 40_000_000 : UInt64((0.25 - elapsed) * 1_000_000_000)
+        liveRerouteTask = Task {
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled else { return }
+            self.lastLiveRerouteAt = Date()
+            self.lastRouteWasLiveDrag = true
+            await self.fetchRoute()
+        }
+    }
+
     func dragStartLocation(to coordinate: CLLocationCoordinate2D) {
         startGeocodeTask?.cancel()
-        selectedPresetName = nil
-        waypoints = []
-        isWeightsLocked = false
+        detachPresetIfNeeded()
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -627,13 +685,12 @@ class MapViewModel {
                 }
             }
         }
+        scheduleLiveReroute()
     }
 
     func dragEndLocation(to coordinate: CLLocationCoordinate2D) {
         endGeocodeTask?.cancel()
-        selectedPresetName = nil
-        waypoints = []
-        isWeightsLocked = false
+        detachPresetIfNeeded()
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -670,16 +727,16 @@ class MapViewModel {
                 }
             }
         }
+        scheduleLiveReroute()
     }
 
     func clearStartLocation() {
         routeRequestSeq += 1
+        liveRerouteTask?.cancel()
         startGeocodeTask?.cancel()
         startLocation = nil
         selectedStartName = nil
-        waypoints = []
-        selectedPresetName = nil
-        isWeightsLocked = false
+        detachPresetIfNeeded()
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -690,13 +747,12 @@ class MapViewModel {
 
     func clearEndLocation() {
         routeRequestSeq += 1
+        liveRerouteTask?.cancel()
         endGeocodeTask?.cancel()
         endLocation = nil
         selectedDestinationName = nil
         selectedPlayground = nil
-        waypoints = []
-        selectedPresetName = nil
-        isWeightsLocked = false
+        detachPresetIfNeeded()
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -711,10 +767,11 @@ class MapViewModel {
         preserveWaypoints: Bool = false
     ) {
         startGeocodeTask?.cancel()
+        liveRerouteTask?.cancel()
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = false
         if !preserveWaypoints {
-            selectedPresetName = nil
-            waypoints = []
-            isWeightsLocked = false
+            detachPresetIfNeeded()
         }
         activeSavedRouteId = nil
         activeSavedRouteName = nil
@@ -767,10 +824,11 @@ class MapViewModel {
         preserveWaypoints: Bool = false
     ) {
         endGeocodeTask?.cancel()
+        liveRerouteTask?.cancel()
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = false
         if !preserveWaypoints {
-            selectedPresetName = nil
-            waypoints = []
-            isWeightsLocked = false
+            detachPresetIfNeeded()
         }
         activeSavedRouteId = nil
         activeSavedRouteName = nil
@@ -817,6 +875,538 @@ class MapViewModel {
                 await fetchRoute()
             }
         }
+    }
+
+    // MARK: - Waypoints Management
+
+    var canAddWaypoint: Bool {
+        plannerWaypoints.count < Self.maxWaypoints
+    }
+
+    var namedStopCount: Int {
+        waypoints.filter { $0.kind == .stop }.count
+    }
+
+    var viaWaypointCount: Int {
+        waypoints.filter { $0.kind == .via }.count
+    }
+
+    /// Inserts an empty stop slot right before the final destination (after any prior waypoints).
+    @discardableResult
+    func addEmptyStopBeforeDestination() -> UUID? {
+        guard canAddWaypoint else {
+            routingError = "Maximum of \(Self.maxWaypoints) waypoints reached."
+            return nil
+        }
+        selectedPresetName = nil
+        isWeightsLocked = false
+        let slot = PlannerWaypointSlot(kind: .stop)
+        plannerWaypoints.append(slot)
+        return slot.id
+    }
+
+    /// Adds a resolved waypoint (`.stop` appended before destination by default, or `.via` inserted on closest leg).
+    @discardableResult
+    func addWaypoint(
+        at coordinate: CLLocationCoordinate2D,
+        name: String? = nil,
+        kind: WaypointKind = .stop,
+        insertAt index: Int? = nil
+    ) -> UUID? {
+        guard canAddWaypoint else {
+            routingError = "Maximum of \(Self.maxWaypoints) waypoints reached."
+            return nil
+        }
+        detachPresetIfNeeded()
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = true
+
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let initialName: String
+        if !trimmed.isEmpty {
+            initialName = trimmed
+        } else if kind == .stop,
+                  let home = homeLocation,
+                  coordinateDistance(coordinate, to: home.coordinate) <= 50 {
+            initialName = "Home"
+        } else if kind == .stop {
+            initialName = String(format: "near %.5f, %.5f", coordinate.latitude, coordinate.longitude)
+        } else {
+            initialName = ""
+        }
+
+        let slot = PlannerWaypointSlot(
+            lat: coordinate.latitude,
+            lon: coordinate.longitude,
+            name: initialName,
+            kind: kind
+        )
+
+        let insertionIdx: Int
+        if let index {
+            insertionIdx = max(0, min(index, plannerWaypoints.count))
+        } else if kind == .via {
+            insertionIdx = max(0, min(closestLegIndex(for: coordinate), plannerWaypoints.count))
+        } else {
+            insertionIdx = plannerWaypoints.count
+        }
+
+        plannerWaypoints.insert(slot, at: insertionIdx)
+        syncResolvedWaypointsFromPlanner()
+
+        if kind == .stop && trimmed.isEmpty && initialName != "Home" {
+            geocodeWaypointSlot(id: slot.id, coordinate: coordinate)
+        }
+
+        if startLocation != nil && endLocation != nil {
+            Task { await fetchRoute() }
+        }
+        return slot.id
+    }
+
+    func setWaypointSlot(
+        id: UUID,
+        coordinate: CLLocationCoordinate2D,
+        name: String? = nil
+    ) {
+        guard let idx = plannerWaypoints.firstIndex(where: { $0.id == id }) else { return }
+        waypointGeocodeTasks[id]?.cancel()
+        detachPresetIfNeeded()
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = true
+
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        plannerWaypoints[idx].lat = coordinate.latitude
+        plannerWaypoints[idx].lon = coordinate.longitude
+        if !trimmed.isEmpty {
+            plannerWaypoints[idx].name = trimmed
+        } else if let home = homeLocation, coordinateDistance(coordinate, to: home.coordinate) <= 50 {
+            plannerWaypoints[idx].name = "Home"
+        } else if plannerWaypoints[idx].kind == .stop {
+            plannerWaypoints[idx].name = String(format: "near %.5f, %.5f", coordinate.latitude, coordinate.longitude)
+            geocodeWaypointSlot(id: id, coordinate: coordinate)
+        }
+
+        syncResolvedWaypointsFromPlanner()
+        if startLocation != nil && endLocation != nil {
+            Task { await fetchRoute() }
+        }
+    }
+
+    func updateWaypointSlotName(id: UUID, name: String) {
+        guard let idx = plannerWaypoints.firstIndex(where: { $0.id == id }) else { return }
+        plannerWaypoints[idx].name = name
+        if plannerWaypoints[idx].isResolved {
+            syncResolvedWaypointsFromPlanner()
+        }
+    }
+
+    private func plannerSlotIndex(forResolvedWaypointIndex resolvedIndex: Int) -> Int? {
+        var current = 0
+        for (slotIdx, slot) in plannerWaypoints.enumerated() where slot.isResolved {
+            if current == resolvedIndex {
+                return slotIdx
+            }
+            current += 1
+        }
+        return nil
+    }
+
+    func dragWaypoint(at resolvedIndex: Int, to coordinate: CLLocationCoordinate2D) {
+        guard let slotIdx = plannerSlotIndex(forResolvedWaypointIndex: resolvedIndex) else { return }
+        let slotId = plannerWaypoints[slotIdx].id
+        waypointGeocodeTasks[slotId]?.cancel()
+        selectedPresetName = nil
+        isWeightsLocked = false
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+
+        plannerWaypoints[slotIdx].lat = coordinate.latitude
+        plannerWaypoints[slotIdx].lon = coordinate.longitude
+        if plannerWaypoints[slotIdx].kind == .stop {
+            if let home = homeLocation, coordinateDistance(coordinate, to: home.coordinate) <= 50 {
+                plannerWaypoints[slotIdx].name = "Home"
+            } else {
+                plannerWaypoints[slotIdx].name = String(format: "near %.5f, %.5f", coordinate.latitude, coordinate.longitude)
+            }
+        }
+        syncResolvedWaypointsFromPlanner()
+        scheduleLiveReroute()
+    }
+
+    func finishDragWaypoint(at resolvedIndex: Int, to coordinate: CLLocationCoordinate2D) {
+        guard let slotIdx = plannerSlotIndex(forResolvedWaypointIndex: resolvedIndex) else { return }
+        let slotId = plannerWaypoints[slotIdx].id
+        liveRerouteTask?.cancel()
+        waypointGeocodeTasks[slotId]?.cancel()
+        selectedPresetName = nil
+        isWeightsLocked = false
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+
+        plannerWaypoints[slotIdx].lat = coordinate.latitude
+        plannerWaypoints[slotIdx].lon = coordinate.longitude
+        if plannerWaypoints[slotIdx].kind == .stop {
+            if let home = homeLocation, coordinateDistance(coordinate, to: home.coordinate) <= 50 {
+                plannerWaypoints[slotIdx].name = "Home"
+            } else {
+                plannerWaypoints[slotIdx].name = String(format: "near %.5f, %.5f", coordinate.latitude, coordinate.longitude)
+                geocodeWaypointSlot(id: slotId, coordinate: coordinate)
+            }
+        }
+        syncResolvedWaypointsFromPlanner()
+        lastRouteWasLiveDrag = true
+        lastRouteWasWaypointEdit = true
+        if startLocation != nil && endLocation != nil {
+            Task { await fetchRoute() }
+        }
+    }
+
+    func removeWaypointSlot(id: UUID) {
+        waypointGeocodeTasks[id]?.cancel()
+        waypointGeocodeTasks[id] = nil
+        guard let idx = plannerWaypoints.firstIndex(where: { $0.id == id }) else { return }
+        let wasResolved = plannerWaypoints[idx].isResolved
+        plannerWaypoints.remove(at: idx)
+        if activeWaypointAutocompleteSlotId == id {
+            clearWaypointPlaceSuggestions()
+        }
+        selectedPresetName = nil
+        isWeightsLocked = false
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+        syncResolvedWaypointsFromPlanner()
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = true
+        if wasResolved && startLocation != nil && endLocation != nil {
+            Task { await fetchRoute() }
+        }
+    }
+
+    func removeWaypoint(at resolvedIndex: Int) {
+        guard let slotIdx = plannerSlotIndex(forResolvedWaypointIndex: resolvedIndex) else { return }
+        removeWaypointSlot(id: plannerWaypoints[slotIdx].id)
+    }
+
+    func toggleWaypointSlotKind(id: UUID) {
+        guard let idx = plannerWaypoints.firstIndex(where: { $0.id == id }) else { return }
+        let newKind: WaypointKind = plannerWaypoints[idx].kind == .stop ? .via : .stop
+        plannerWaypoints[idx].kind = newKind
+        if newKind == .stop,
+           plannerWaypoints[idx].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let coord = plannerWaypoints[idx].coordinate {
+            plannerWaypoints[idx].name = String(format: "near %.5f, %.5f", coord.latitude, coord.longitude)
+            geocodeWaypointSlot(id: id, coordinate: coord)
+        }
+        syncResolvedWaypointsFromPlanner()
+    }
+
+    func toggleWaypointKind(at resolvedIndex: Int) {
+        guard let slotIdx = plannerSlotIndex(forResolvedWaypointIndex: resolvedIndex) else { return }
+        toggleWaypointSlotKind(id: plannerWaypoints[slotIdx].id)
+    }
+
+    /// Reorders the unified visible stop list `[Start, Stop 1, ..., Stop N, Destination]`.
+    /// Automatically clears all `.via` shaping points (Google Maps behavior).
+    func reorderAllEndpointsAndStops(fromIndex: Int, toIndex: Int) {
+        struct UnifiedStop {
+            var coord: CLLocationCoordinate2D?
+            var name: String?
+            var slotId: UUID?
+        }
+
+        let namedSlots = plannerWaypoints.filter { $0.kind == .stop }
+        var unified: [UnifiedStop] = []
+        unified.append(UnifiedStop(coord: startLocation, name: selectedStartName, slotId: nil))
+        for slot in namedSlots {
+            unified.append(UnifiedStop(coord: slot.coordinate, name: slot.name.isEmpty ? nil : slot.name, slotId: slot.id))
+        }
+        unified.append(UnifiedStop(coord: endLocation, name: selectedDestinationName, slotId: nil))
+
+        guard fromIndex != toIndex,
+              unified.indices.contains(fromIndex),
+              unified.indices.contains(toIndex) else { return }
+
+        let moved = unified.remove(at: fromIndex)
+        unified.insert(moved, at: toIndex)
+
+        selectedPresetName = nil
+        isWeightsLocked = false
+        selectedPlayground = nil
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = true
+
+        let newStart = unified.first
+        let newEnd = unified.last
+        let middle = unified.count > 2 ? Array(unified[1..<(unified.count - 1)]) : []
+
+        startLocation = newStart?.coord
+        selectedStartName = newStart?.name
+        endLocation = newEnd?.coord
+        selectedDestinationName = newEnd?.name
+
+        let newSlots = middle.map { item in
+            PlannerWaypointSlot(
+                id: item.slotId ?? UUID(),
+                lat: item.coord?.latitude,
+                lon: item.coord?.longitude,
+                name: item.name ?? "",
+                kind: .stop
+            )
+        }
+        replacePlannerWaypoints(newSlots)
+
+        if startLocation != nil && endLocation != nil {
+            Task { await fetchRoute() }
+        }
+    }
+
+    /// Moves a named stop slot up (`delta = -1`) or down (`delta = +1`) across the unified `[Start, Stops..., Destination]` sequence.
+    func moveNamedStopSlot(id: UUID, delta: Int) {
+        let namedSlots = plannerWaypoints.filter { $0.kind == .stop }
+        guard let namedIdx = namedSlots.firstIndex(where: { $0.id == id }) else { return }
+        let unifiedFrom = namedIdx + 1
+        let unifiedTo = unifiedFrom + delta
+        reorderAllEndpointsAndStops(fromIndex: unifiedFrom, toIndex: unifiedTo)
+    }
+
+    /// Swaps Start <-> Destination, reverses named stops, and clears `.via` shaping points.
+    func reverseRoute() {
+        guard startLocation != nil || endLocation != nil else { return }
+        selectedPresetName = nil
+        isWeightsLocked = false
+        selectedPlayground = nil
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = true
+
+        let oldStart = startLocation
+        let oldStartName = selectedStartName
+        startLocation = endLocation
+        selectedStartName = selectedDestinationName
+        endLocation = oldStart
+        selectedDestinationName = oldStartName
+
+        let reversedStops = plannerWaypoints
+            .filter { $0.kind == .stop }
+            .reversed()
+            .map { $0 }
+        replacePlannerWaypoints(reversedStops)
+
+        if startLocation != nil && endLocation != nil {
+            Task { await fetchRoute() }
+        }
+    }
+
+    /// Turns current destination into a named stop and sets destination back to Start.
+    func makeLoopRoute() {
+        guard let start = startLocation,
+              let end = endLocation,
+              canAddWaypoint else { return }
+        // Don't double-loop if already returning to start
+        if coordinateDistance(start, to: end) <= 25 { return }
+
+        selectedPresetName = nil
+        isWeightsLocked = false
+        selectedPlayground = nil
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = true
+
+        let stopName = selectedDestinationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stopSlot = PlannerWaypointSlot(
+            lat: end.latitude,
+            lon: end.longitude,
+            name: stopName.isEmpty ? String(format: "near %.5f, %.5f", end.latitude, end.longitude) : stopName,
+            kind: .stop
+        )
+        plannerWaypoints.append(stopSlot)
+        endLocation = start
+        selectedDestinationName = selectedStartName
+        syncResolvedWaypointsFromPlanner()
+
+        Task { await fetchRoute() }
+    }
+
+    /// Computes which leg (`0...waypoints.count`) a coordinate is closest to, for inserting a `via` shaping point.
+    func closestLegIndex(for coordinate: CLLocationCoordinate2D) -> Int {
+        let target = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        if let segments = routeResponse?.segments, !segments.isEmpty {
+            var bestDist = Double.infinity
+            var bestLeg = 0
+            for seg in segments {
+                let leg = seg.legIndex ?? 0
+                for coord in seg.clCoordinates {
+                    let d = target.distance(from: CLLocation(latitude: coord.latitude, longitude: coord.longitude))
+                    if d < bestDist {
+                        bestDist = d
+                        bestLeg = leg
+                    }
+                }
+            }
+            return max(0, min(bestLeg, waypoints.count))
+        }
+
+        // Fallback: distance to segment midpoints between anchors
+        var anchors: [CLLocationCoordinate2D] = []
+        if let start = startLocation { anchors.append(start) }
+        anchors.append(contentsOf: waypoints.map(\.coordinate))
+        if let end = endLocation { anchors.append(end) }
+        guard anchors.count >= 2 else { return waypoints.count }
+
+        var bestDist = Double.infinity
+        var bestLeg = 0
+        for idx in 0..<(anchors.count - 1) {
+            let midLat = (anchors[idx].latitude + anchors[idx + 1].latitude) / 2.0
+            let midLon = (anchors[idx].longitude + anchors[idx + 1].longitude) / 2.0
+            let d = target.distance(from: CLLocation(latitude: midLat, longitude: midLon))
+            if d < bestDist {
+                bestDist = d
+                bestLeg = idx
+            }
+        }
+        return max(0, min(bestLeg, waypoints.count))
+    }
+
+    /// Groups backend legs (which split on every stop + via) into visible stop-to-stop legs.
+    var visibleLegSummaries: [VisibleRouteLegSummary] {
+        guard let route = routeResponse else { return [] }
+        let namedStopsExist = waypoints.contains { $0.kind == .stop }
+        guard namedStopsExist else { return [] }
+
+        let backendLegs: [(distance: Double, ascent: Double?)]
+        if let legs = route.legs, !legs.isEmpty {
+            backendLegs = legs.sorted { $0.legIndex < $1.legIndex }.map {
+                ($0.distanceMeters, $0.elevationSummary?.totalAscentMeters)
+            }
+        } else {
+            // Reconstruct from segment legIndex if legs array wasn't populated
+            let expectedCount = waypoints.count + 1
+            var dists = Array(repeating: 0.0, count: expectedCount)
+            var ascents = Array(repeating: 0.0, count: expectedCount)
+            var hasAscent = false
+            for seg in route.segments {
+                let idx = max(0, min(seg.legIndex ?? 0, expectedCount - 1))
+                dists[idx] += seg.length
+                if let gain = seg.elevationGainM, gain > 0 {
+                    ascents[idx] += gain
+                    hasAscent = true
+                }
+            }
+            backendLegs = (0..<expectedCount).map { (dists[$0], hasAscent ? ascents[$0] : nil) }
+        }
+
+        let startLabel = shortEndpointTitle(selectedStartName, fallback: "Start")
+        let endLabel = shortEndpointTitle(selectedDestinationName ?? selectedPlayground?.name, fallback: "Destination")
+
+        var summaries: [VisibleRouteLegSummary] = []
+        var currentFrom = startLabel
+        var accumDistance = 0.0
+        var accumAscent = 0.0
+        var hasAscentData = false
+        var stopCounter = 0
+
+        for legIdx in 0..<backendLegs.count {
+            accumDistance += backendLegs[legIdx].distance
+            if let a = backendLegs[legIdx].ascent {
+                accumAscent += a
+                hasAscentData = true
+            }
+
+            if legIdx < waypoints.count {
+                let wp = waypoints[legIdx]
+                if wp.kind == .via {
+                    continue
+                }
+                stopCounter += 1
+                let stopLabel = shortEndpointTitle(wp.name, fallback: "Stop \(stopCounter)")
+                summaries.append(VisibleRouteLegSummary(
+                    id: summaries.count,
+                    fromLabel: currentFrom,
+                    toLabel: stopLabel,
+                    distanceMeters: accumDistance,
+                    ascentMeters: hasAscentData ? accumAscent : nil
+                ))
+                currentFrom = stopLabel
+                accumDistance = 0.0
+                accumAscent = 0.0
+                hasAscentData = false
+            } else {
+                summaries.append(VisibleRouteLegSummary(
+                    id: summaries.count,
+                    fromLabel: currentFrom,
+                    toLabel: endLabel,
+                    distanceMeters: accumDistance,
+                    ascentMeters: hasAscentData ? accumAscent : nil
+                ))
+            }
+        }
+        return summaries
+    }
+
+    private func shortEndpointTitle(_ raw: String?, fallback: String) -> String {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return fallback
+        }
+        return trimmed
+    }
+
+    private func geocodeWaypointSlot(id: UUID, coordinate: CLLocationCoordinate2D) {
+        waypointGeocodeTasks[id]?.cancel()
+        waypointGeocodeTasks[id] = Task {
+            var resolvedName = String(format: "near %.5f, %.5f", coordinate.latitude, coordinate.longitude)
+            do {
+                let response = try await apiService.fetchNearestPlace(coordinate: coordinate)
+                resolvedName = response.displayName
+            } catch {
+                print("Waypoint geocoding failed: \(error.localizedDescription)")
+            }
+            if let home = self.homeLocation, self.coordinateDistance(coordinate, to: home.coordinate) <= 50 {
+                resolvedName = "Home"
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if let idx = self.plannerWaypoints.firstIndex(where: { $0.id == id }) {
+                    self.plannerWaypoints[idx].name = resolvedName
+                    self.syncResolvedWaypointsFromPlanner()
+                }
+            }
+        }
+    }
+
+    /// Applies route updates triggered from active navigation (e.g. adding/skipping/reordering stops mid-ride).
+    func applyNavigationRouteUpdate(
+        response: RouteResponse,
+        waypoints updatedWaypoints: [RouteWaypoint],
+        destination: CLLocationCoordinate2D?,
+        destinationName: String?
+    ) {
+        lastRouteWasLiveDrag = true
+        lastRouteWasWaypointEdit = true
+        if let destination {
+            endLocation = destination
+        }
+        if let destinationName, !destinationName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            selectedDestinationName = destinationName
+        }
+        self.waypoints = updatedWaypoints
+        self.routeResponse = response
     }
 
 
@@ -909,6 +1499,82 @@ class MapViewModel {
             setEndLocation(suggestion.coordinate, destinationName: suggestion.name)
         }
         clearPlaceSuggestions(target: target)
+    }
+
+    func searchPlacesForWaypoint(slotId: UUID, query: String) async {
+        let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalized.count >= 2, parseCoordinateText(normalized) == nil else {
+            await MainActor.run {
+                if self.activeWaypointAutocompleteSlotId == slotId {
+                    self.clearWaypointPlaceSuggestions()
+                }
+            }
+            return
+        }
+
+        let nearCoord: CLLocationCoordinate2D? = mapViewportCenter
+            ?? currentLocation
+            ?? routingRegions.first(where: { $0.id == activeRegionId }).map { region in
+                CLLocationCoordinate2D(latitude: region.center[0], longitude: region.center[1])
+            }
+
+        do {
+            let suggestions = try await apiService.fetchPlaceSuggestions(
+                query: normalized,
+                target: "waypoint",
+                near: nearCoord,
+                region: activeRegionId
+            )
+            await MainActor.run {
+                self.activeWaypointAutocompleteSlotId = slotId
+                self.waypointPlaceSuggestions = suggestions
+                self.waypointPlaceSearchCompleted = true
+                self.waypointPlaceSearchQuery = normalized
+                self.placeAutocompleteError = nil
+            }
+        } catch {
+            await MainActor.run {
+                self.clearWaypointPlaceSuggestions()
+                self.placeAutocompleteError = error.localizedDescription
+            }
+        }
+    }
+
+    @MainActor
+    func clearWaypointPlaceSuggestions() {
+        activeWaypointAutocompleteSlotId = nil
+        waypointPlaceSuggestions = []
+        waypointPlaceSearchCompleted = false
+        waypointPlaceSearchQuery = ""
+    }
+
+    @MainActor
+    func selectPlaceSuggestionForWaypoint(_ suggestion: PlaceSuggestion, slotId: UUID) {
+        setWaypointSlot(id: slotId, coordinate: suggestion.coordinate, name: suggestion.name)
+        clearWaypointPlaceSuggestions()
+    }
+
+    func searchPlacesForNavStop(query: String, near: CLLocationCoordinate2D?) async -> [PlaceSuggestion] {
+        let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalized.count >= 2, parseCoordinateText(normalized) == nil else {
+            return []
+        }
+        let nearCoord = near
+            ?? currentLocation
+            ?? mapViewportCenter
+            ?? routingRegions.first(where: { $0.id == activeRegionId }).map {
+                CLLocationCoordinate2D(latitude: $0.center[0], longitude: $0.center[1])
+            }
+        do {
+            return try await apiService.fetchPlaceSuggestions(
+                query: normalized,
+                target: "nav_stop",
+                near: nearCoord,
+                region: activeRegionId
+            )
+        } catch {
+            return []
+        }
     }
 
     func routeToHome(from currentCoordinate: CLLocationCoordinate2D?) {
@@ -1408,6 +2074,8 @@ class MapViewModel {
     }
 
     func selectSavedRoute(_ route: SavedRoute) {
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = false
         clearSharedRouteViewState()
         if !unifiedRoutingEnabled && !route.region.isEmpty && activeRegionId != route.region {
             setActiveRegion(route.region, manual: true)
@@ -1676,6 +2344,8 @@ class MapViewModel {
         routingError = nil
 
         isViewingSharedRoute = true
+        lastRouteWasLiveDrag = false
+        lastRouteWasWaypointEdit = false
         activeSharedWeightsOverride = (weights?.isEmpty == false) ? weights : nil
         activeSharedOffsetsOverride = (offsets?.isEmpty == false) ? offsets : nil
         activeSavedRouteName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Shared Bike Route" : name

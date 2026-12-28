@@ -541,4 +541,202 @@ struct ColoradoBikeMapTests {
         #expect(viewModel.isWeightsLocked == false)
     }
 
+    @MainActor @Test func mapViewModelManagesMultiStopWaypointsAndPreservesUserStops() {
+        let viewModel = MapViewModel()
+        let startCoord = CLLocationCoordinate2D(latitude: 40.015, longitude: -105.270)
+        let stop1Coord = CLLocationCoordinate2D(latitude: 40.020, longitude: -105.260)
+        let stop2Coord = CLLocationCoordinate2D(latitude: 40.025, longitude: -105.250)
+        let viaCoord = CLLocationCoordinate2D(latitude: 40.022, longitude: -105.255)
+        let endCoord = CLLocationCoordinate2D(latitude: 40.030, longitude: -105.234)
+
+        viewModel.startLocation = startCoord
+        viewModel.selectedStartName = "Pearl St"
+        viewModel.endLocation = endCoord
+        viewModel.selectedDestinationName = "Valmont Bike Park"
+
+        // + Add stop inserts before destination (after previous waypoints)
+        let id1 = viewModel.addWaypoint(at: stop1Coord, name: "Coffee Shop", kind: .stop)
+        #expect(id1 != nil)
+        let id2 = viewModel.addEmptyStopBeforeDestination()
+        #expect(id2 != nil)
+        if let id2 {
+            viewModel.setWaypointSlot(id: id2, coordinate: stop2Coord, name: "Bakery")
+        }
+        #expect(viewModel.waypoints.map(\.name) == ["Coffee Shop", "Bakery"])
+
+        // User-added stops are preserved when changing custom start/end endpoints
+        let newStart = CLLocationCoordinate2D(latitude: 40.014, longitude: -105.272)
+        viewModel.setStartLocation(newStart, startName: "New Start")
+        #expect(viewModel.waypoints.map(\.name) == ["Coffee Shop", "Bakery"])
+
+        // Add a via shaping point and verify reorder clears via points (Google Maps behavior)
+        _ = viewModel.addWaypoint(at: viaCoord, name: "", kind: .via, insertAt: 1)
+        #expect(viewModel.waypoints.count == 3)
+        #expect(viewModel.viaWaypointCount == 1)
+
+        // Move Stop 1 ("Coffee Shop", unified index 1) to Start (unified index 0)
+        viewModel.reorderAllEndpointsAndStops(fromIndex: 1, toIndex: 0)
+        #expect(viewModel.selectedStartName == "Coffee Shop")
+        #expect(viewModel.viaWaypointCount == 0)
+        #expect(viewModel.waypoints.map(\.name) == ["New Start", "Bakery"])
+
+        // Reverse route swaps Start <-> End and reverses named stops
+        viewModel.reverseRoute()
+        #expect(viewModel.selectedStartName == "Valmont Bike Park")
+        #expect(viewModel.selectedDestinationName == "Coffee Shop")
+        #expect(viewModel.waypoints.map(\.name) == ["Bakery", "New Start"])
+
+        // Make loop turns current Destination into a named stop and loops back to Start
+        viewModel.makeLoopRoute()
+        #expect(viewModel.selectedDestinationName == "Valmont Bike Park")
+        #expect(viewModel.waypoints.map(\.name) == ["Bakery", "New Start", "Coffee Shop"])
+
+        // Visible leg summaries group consecutive via-split legs between visible stops
+        viewModel.waypoints = [
+            RouteWaypoint(lat: 40.020, lon: -105.260, name: "Coffee Shop", kind: .stop),
+            RouteWaypoint(lat: 40.022, lon: -105.255, name: "", kind: .via)
+        ]
+        viewModel.selectedStartName = "Start"
+        viewModel.selectedDestinationName = "End"
+        viewModel.routeResponse = RouteResponse(
+            region: "boulder",
+            segments: [],
+            legs: [
+                RouteLeg(legIndex: 0, segmentStart: 0, segmentEnd: 1, distanceMeters: 1000, totalWeight: 500, elevationSummary: ElevationSummary(totalAscentMeters: 10, totalDescentMeters: 0, minElevationMeters: 1600, maxElevationMeters: 1610, maxGradePct: 2)),
+                RouteLeg(legIndex: 1, segmentStart: 1, segmentEnd: 2, distanceMeters: 800, totalWeight: 400, elevationSummary: ElevationSummary(totalAscentMeters: 15, totalDescentMeters: 0, minElevationMeters: 1610, maxElevationMeters: 1625, maxGradePct: 3)),
+                RouteLeg(legIndex: 2, segmentStart: 2, segmentEnd: 3, distanceMeters: 700, totalWeight: 350, elevationSummary: ElevationSummary(totalAscentMeters: 5, totalDescentMeters: 0, minElevationMeters: 1625, maxElevationMeters: 1630, maxGradePct: 1))
+            ],
+            totalLengthMeters: 2500,
+            totalWeight: 1250,
+            error: nil
+        )
+        let summaries = viewModel.visibleLegSummaries
+        #expect(summaries.count == 2)
+        #expect(summaries[0].fromLabel == "Start")
+        #expect(summaries[0].toLabel == "Coffee Shop")
+        #expect(summaries[0].distanceMeters == 1000)
+        #expect(summaries[1].fromLabel == "Coffee Shop")
+        #expect(summaries[1].toLabel == "End")
+        #expect(summaries[1].distanceMeters == 1500)
+        #expect(summaries[1].ascentMeters == 20)
+
+        // Enforce 25-waypoint cap
+        let capViewModel = MapViewModel()
+        for i in 0..<25 {
+            let added = capViewModel.addWaypoint(
+                at: CLLocationCoordinate2D(latitude: 40.0 + Double(i) * 0.001, longitude: -105.27),
+                name: "Stop \(i + 1)",
+                kind: .stop
+            )
+            #expect(added != nil)
+        }
+        #expect(capViewModel.canAddWaypoint == false)
+        #expect(capViewModel.addEmptyStopBeforeDestination() == nil)
+        #expect(capViewModel.addWaypoint(at: CLLocationCoordinate2D(latitude: 40.05, longitude: -105.27), name: "Overflow") == nil)
+    }
+
+    @MainActor @Test func navigationManagerHandlesMultiStopManeuversAndActiveNavMutations() async throws {
+        let manager = NavigationManager()
+        let config = ModelConfiguration(isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: LocalRoute.self, LocalNavigationTick.self, LocalRouteTuningProfile.self, configurations: config)
+        let modelContext = ModelContext(container)
+
+        let seg0 = RouteSegment(
+            legIndex: 0,
+            coords: [[40.000, -105.270], [40.002, -105.270]],
+            type: "separated_path",
+            name: "Creek Path",
+            length: 222.0,
+            multiplier: 1.0,
+            bikestress: nil,
+            offstreetType: nil,
+            bicyclesAllowed: nil,
+            ebikeAllowed: nil
+        )
+        let seg1 = RouteSegment(
+            legIndex: 1,
+            coords: [[40.002, -105.270], [40.004, -105.270]],
+            type: "residential",
+            name: "Pearl St",
+            length: 222.0,
+            multiplier: 1.0,
+            bikestress: nil,
+            offstreetType: nil,
+            bicyclesAllowed: nil,
+            ebikeAllowed: nil
+        )
+        let seg2 = RouteSegment(
+            legIndex: 2,
+            coords: [[40.004, -105.270], [40.006, -105.270]],
+            type: "residential",
+            name: "Spruce St",
+            length: 222.0,
+            multiplier: 1.0,
+            bikestress: nil,
+            offstreetType: nil,
+            bicyclesAllowed: nil,
+            ebikeAllowed: nil
+        )
+
+        let stopCoffee = RouteWaypoint(lat: 40.002, lon: -105.270, name: "Coffee Shop", kind: .stop)
+        let viaBend = RouteWaypoint(lat: 40.004, lon: -105.270, name: "", kind: .via)
+        let destCoord = CLLocationCoordinate2D(latitude: 40.006, longitude: -105.270)
+
+        var capturedRequests: [RouteRequest] = []
+        manager.routeFetcher = { request in
+            capturedRequests.append(request)
+            return RouteResponse(
+                region: request.region,
+                segments: [seg0, seg1, seg2],
+                legs: [
+                    RouteLeg(legIndex: 0, segmentStart: 0, segmentEnd: 1, distanceMeters: 222.0, totalWeight: 100),
+                    RouteLeg(legIndex: 1, segmentStart: 1, segmentEnd: 2, distanceMeters: 222.0, totalWeight: 100),
+                    RouteLeg(legIndex: 2, segmentStart: 2, segmentEnd: 3, distanceMeters: 222.0, totalWeight: 100)
+                ],
+                totalLengthMeters: 666.0,
+                totalWeight: 300.0,
+                error: nil
+            )
+        }
+
+        manager.start(
+            segments: [seg0, seg1, seg2],
+            modelContext: modelContext,
+            destinationName: "Valmont Bike Park",
+            waypoints: [stopCoffee, viaBend],
+            destinationCoordinate: destCoord
+        )
+
+        // Named stop gets an arrival maneuver; via point passes through silently
+        let stopManeuvers = manager.maneuvers.filter(\.isStopArrival)
+        #expect(stopManeuvers.count == 1)
+        #expect(stopManeuvers.first?.instruction == "Arrive at Stop 1: Coffee Shop")
+        #expect(manager.maneuvers.last?.instruction == "Arrive at destination")
+        #expect(manager.nextStopSummary?.name == "Coffee Shop")
+        #expect(manager.remainingStopItems.map(\.name) == ["Coffee Shop", "Valmont Bike Park"])
+
+        // Adding a stop mid-ride inserts as NEXT immediate stop (index 0, Google Maps behavior)
+        let bakery = RouteWaypoint(lat: 40.001, lon: -105.269, name: "Bakery", kind: .stop)
+        let added = await manager.addNextStop(bakery, from: CLLocation(latitude: 40.000, longitude: -105.270))
+        #expect(added == true)
+        #expect(capturedRequests.last?.waypoints.map(\.name) == ["Bakery", "Coffee Shop", ""])
+        #expect(manager.nextStopSummary?.name == "Bakery")
+
+        // Reordering remaining stops clears via shaping points and can promote a stop to final destination
+        let reordered = await manager.reorderRemainingStops(
+            fromVisibleIndex: 0, // Bakery
+            toVisibleIndex: 2,   // after Valmont Bike Park
+            from: CLLocation(latitude: 40.000, longitude: -105.270)
+        )
+        #expect(reordered == true)
+        #expect(manager.remainingViaCount == 0)
+        #expect(manager.destinationName == "Bakery")
+        #expect(capturedRequests.last?.waypoints.map(\.name) == ["Coffee Shop", "Valmont Bike Park"])
+
+        // Removing a remaining stop reroutes cleanly
+        let removed = await manager.removeRemainingWaypoint(at: 0, from: CLLocation(latitude: 40.000, longitude: -105.270))
+        #expect(removed == true)
+        #expect(capturedRequests.last?.waypoints.map(\.name) == ["Valmont Bike Park"])
+    }
+
 }

@@ -2,9 +2,11 @@ import SwiftUI
 import MapKit
 import SwiftData
 
-enum MapSelectionTarget {
+enum MapSelectionTarget: Equatable {
     case start
     case end
+    case waypoint(UUID)
+    case navNextStop
 }
 
 struct MainMapView: View {
@@ -31,9 +33,13 @@ struct MainMapView: View {
     @State private var endLocationText: String = ""
     @State private var startAutocompleteTask: Task<Void, Never>? = nil
     @State private var endAutocompleteTask: Task<Void, Never>? = nil
+    @State private var waypointAutocompleteTask: Task<Void, Never>? = nil
     @State private var suppressNextStartAutocomplete: Bool = false
     @State private var suppressNextEndAutocomplete: Bool = false
+    @State private var suppressAutocompleteSlotIds: Set<UUID> = []
+    @State private var waypointSearchTexts: [UUID: String] = [:]
     @State private var showPlaygroundList: Bool = false
+    @State private var activePlaygroundSlotId: UUID? = nil
     @State private var keyboardHeight: CGFloat = 0
     @State private var endRowBottomY: CGFloat = 0
     @State private var inspectedBikeRoute: InspectedBikeRoute? = nil
@@ -41,6 +47,12 @@ struct MainMapView: View {
     @State private var showSaveRouteAlert: Bool = false
     @State private var saveRouteNameInput: String = ""
     @State private var shareSheetItem: ShareURLItem? = nil
+    @State private var longPressedCoordinate: CLLocationCoordinate2D? = nil
+    @State private var showLongPressDialog: Bool = false
+    @State private var tappedWaypointIndex: Int? = nil
+    @State private var showWaypointActionDialog: Bool = false
+    @State private var showNavStopsSheet: Bool = false
+    @State private var showLegBreakdown: Bool = false
     @FocusState private var focusedField: SearchField?
 
     private var listMaxHeight: CGFloat {
@@ -49,7 +61,11 @@ struct MainMapView: View {
         return max(80, available)
     }
 
-    private enum SearchField { case start, destination }
+    private enum SearchField: Hashable {
+        case start
+        case destination
+        case waypoint(UUID)
+    }
 
     private var hudLayoutState: MapHUDLayoutState {
         MapHUDLayoutState(
@@ -127,6 +143,24 @@ struct MainMapView: View {
                     eta: navigationManager.etaString,
                     isMuted: navigationManager.isMuted,
                     isSimulating: locationManager.isSimulating,
+                    nextStop: navigationManager.nextStopSummary,
+                    remainingStopsCount: navigationManager.remainingNamedStopCount,
+                    isUpdatingStops: navigationManager.isUpdatingStops,
+                    isPickingStopOnMap: mapSelectionMode == .navNextStop,
+                    onSkipNextStop: {
+                        Task {
+                            _ = await navigationManager.skipNextNamedStop(from: locationManager.currentLocation)
+                        }
+                    },
+                    onOpenStopsSheet: {
+                        mapSelectionMode = nil
+                        showNavStopsSheet = true
+                    },
+                    onCancelMapStopPick: {
+                        withAnimation {
+                            mapSelectionMode = nil
+                        }
+                    },
                     onMuteToggle: { navigationManager.toggleMute() },
                     onExit: stopNavigation
                 )
@@ -176,6 +210,7 @@ struct MainMapView: View {
                     endLocationText = String(format: "%.4f, %.4f", end.latitude, end.longitude)
                 }
             }
+            syncWaypointSearchTexts()
             seedHomeSelectionFromCurrentLocation()
             // MainMapView is recreated on every tab switch, so onChange won't fire for
             // state that was already set before this view appeared (e.g. navigating from
@@ -210,7 +245,7 @@ struct MainMapView: View {
                     
                     if navigationManager.isActive {
                         navigationManager.updateLocation(loc)
-                        if scenePhase == .active {
+                        if scenePhase == .active && mapSelectionMode != .navNextStop {
                             updateCameraHeading(loc)
                         }
                     }
@@ -293,13 +328,22 @@ struct MainMapView: View {
                 }
             }
         }
+        .onChange(of: viewModel.plannerWaypoints) { _, _ in
+            DispatchQueue.main.async {
+                syncWaypointSearchTexts()
+            }
+        }
         .onChange(of: viewModel.routeResponse) { _, newResponse in
             if newResponse != nil {
                 DispatchQueue.main.async {
-                    withAnimation {
-                        isSearchExpanded = false
+                    if !navigationManager.isActive && !viewModel.lastRouteWasLiveDrag {
+                        if !viewModel.hasPendingEmptyWaypointSlot && !viewModel.lastRouteWasWaypointEdit {
+                            withAnimation {
+                                isSearchExpanded = false
+                            }
+                        }
+                        fitMap(to: routeFitCoordinates(for: newResponse), insets: .routeCard)
                     }
-                    fitMap(to: routeFitCoordinates(for: newResponse), insets: .routeCard)
                 }
             }
         }
@@ -363,6 +407,88 @@ struct MainMapView: View {
             RouteShareSheet(items: [item.url])
                 .presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $showNavStopsSheet) {
+            NavigationStopsSheetView(
+                navigationManager: navigationManager,
+                viewModel: viewModel,
+                currentLocation: locationManager.currentLocation,
+                onPickOnMap: {
+                    showNavStopsSheet = false
+                    withAnimation {
+                        mapSelectionMode = .navNextStop
+                    }
+                },
+                onDismiss: {
+                    showNavStopsSheet = false
+                }
+            )
+            .presentationDetents([.medium, .large])
+        }
+        .confirmationDialog(
+            longPressedCoordinate.map { String(format: "%.5f, %.5f", $0.latitude, $0.longitude) } ?? "Map Location",
+            isPresented: $showLongPressDialog,
+            titleVisibility: .visible
+        ) {
+            if let coord = longPressedCoordinate {
+                Button("Directions from here") {
+                    viewModel.setStartLocation(coord)
+                }
+                if viewModel.canAddWaypoint {
+                    Button("Add stop here") {
+                        viewModel.addWaypoint(at: coord, kind: .stop)
+                    }
+                    if viewModel.routeResponse != nil {
+                        Button("Route via here") {
+                            viewModel.addWaypoint(at: coord, kind: .via)
+                        }
+                    }
+                }
+                Button("Directions to here") {
+                    viewModel.setEndLocation(coord)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(
+            waypointDialogTitle,
+            isPresented: $showWaypointActionDialog,
+            titleVisibility: .visible
+        ) {
+            if let idx = tappedWaypointIndex, viewModel.waypoints.indices.contains(idx) {
+                let wp = viewModel.waypoints[idx]
+                Button(wp.kind == .via ? "Make named stop" : "Make via shaping point") {
+                    viewModel.toggleWaypointKind(at: idx)
+                }
+                Button("Remove", role: .destructive) {
+                    viewModel.removeWaypoint(at: idx)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var waypointDialogTitle: String {
+        guard let idx = tappedWaypointIndex, viewModel.waypoints.indices.contains(idx) else {
+            return "Waypoint"
+        }
+        let wp = viewModel.waypoints[idx]
+        let trimmed = wp.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        return wp.kind == .via ? "Via shaping point" : "Stop"
+    }
+
+    private func syncWaypointSearchTexts() {
+        let validIds = Set(viewModel.plannerWaypoints.map(\.id))
+        waypointSearchTexts = waypointSearchTexts.filter { validIds.contains($0.key) }
+        for slot in viewModel.plannerWaypoints {
+            let current = waypointSearchTexts[slot.id] ?? ""
+            if focusedField != .waypoint(slot.id) && current != slot.name {
+                suppressAutocompleteSlotIds.insert(slot.id)
+                waypointSearchTexts[slot.id] = slot.name
+            }
+        }
     }
 
     // MARK: - Actions
@@ -375,6 +501,17 @@ struct MainMapView: View {
                 viewModel.setStartLocation(coordinate)
             case .end:
                 viewModel.setEndLocation(coordinate)
+            case .waypoint(let slotId):
+                viewModel.setWaypointSlot(id: slotId, coordinate: coordinate)
+            case .navNextStop:
+                let stop = RouteWaypoint(
+                    coordinate: coordinate,
+                    name: String(format: "near %.5f, %.5f", coordinate.latitude, coordinate.longitude),
+                    kind: .stop
+                )
+                Task {
+                    _ = await navigationManager.addNextStop(stop, from: locationManager.currentLocation)
+                }
             }
             mapSelectionMode = nil
         }
@@ -486,7 +623,21 @@ struct MainMapView: View {
             endNearName: viewModel.selectedDestinationName,
             destinationName: navigationDestinationName,
             weights: viewModel.effectiveRoutingWeights,
-            offsets: viewModel.effectiveRoutingOffsets.isEmpty ? nil : viewModel.effectiveRoutingOffsets
+            offsets: viewModel.effectiveRoutingOffsets.isEmpty ? nil : viewModel.effectiveRoutingOffsets,
+            waypoints: viewModel.waypoints,
+            legs: route.legs ?? [],
+            destinationCoordinate: viewModel.endLocation,
+            onRouteModified: { updatedResponse, updatedWaypoints, updatedDestination, updatedDestName in
+                viewModel.applyNavigationRouteUpdate(
+                    response: updatedResponse,
+                    waypoints: updatedWaypoints,
+                    destination: updatedDestination,
+                    destinationName: updatedDestName
+                )
+                if locationManager.isSimulating {
+                    locationManager.setSimulationRoute(updatedResponse.continuousCoordinates)
+                }
+            }
         )
         isNavigationActive = navigationManager.isActive
         cameraThrottle.reset()
@@ -499,7 +650,11 @@ struct MainMapView: View {
     private func stopNavigation() {
         // Record route in history list
         viewModel.recordCompletedRoute()
-        
+
+        showNavStopsSheet = false
+        if mapSelectionMode == .navNextStop {
+            mapSelectionMode = nil
+        }
         navigationManager.stop()
         cameraThrottle.reset()
         isNavigationActive = navigationManager.isActive
@@ -827,6 +982,11 @@ struct MainMapView: View {
                     searchCompleted: viewModel.startPlaceSearchCompleted,
                     query: viewModel.startPlaceSearchQuery
                 )
+
+                // Intermediate Waypoints (Named Stops & Via Shaping Points)
+                if !viewModel.plannerWaypoints.isEmpty {
+                    plannerWaypointsSection
+                }
                 
                 // End Location Input Row
                 HStack(spacing: 10) {
@@ -876,12 +1036,13 @@ struct MainMapView: View {
 
                     Button(action: {
                         focusedField = nil
+                        activePlaygroundSlotId = nil
                         withAnimation {
                             showPlaygroundList.toggle()
                         }
                     }) {
                         Image(systemName: "figure.play")
-                            .foregroundColor(showPlaygroundList ? .mintGlow : .primaryMint)
+                            .foregroundColor(showPlaygroundList && activePlaygroundSlotId == nil ? .mintGlow : .primaryMint)
                     }
                     .accessibilityLabel("Choose playground destination")
 
@@ -916,8 +1077,8 @@ struct MainMapView: View {
                     }
                 )
 
-                if showPlaygroundList {
-                    playgroundSelectionList
+                if showPlaygroundList && activePlaygroundSlotId == nil {
+                    playgroundSelectionList(forSlotId: nil)
                 } else {
                     placeSuggestionList(
                         viewModel.endPlaceSuggestions,
@@ -927,7 +1088,10 @@ struct MainMapView: View {
                     )
                 }
 
-                if viewModel.canSaveCurrentRoute && !showPlaygroundList && viewModel.startPlaceSuggestions.isEmpty && viewModel.endPlaceSuggestions.isEmpty {
+                // Multi-stop action toolbar (+ Add stop, Reverse, Loop)
+                waypointPlannerToolbar
+
+                if viewModel.canSaveCurrentRoute && !showPlaygroundList && viewModel.startPlaceSuggestions.isEmpty && viewModel.endPlaceSuggestions.isEmpty && viewModel.waypointPlaceSuggestions.isEmpty {
                     let isAlreadySaved = viewModel.matchingSavedRoute != nil
                     HStack(spacing: 8) {
                         Button(action: presentSaveRouteAlert) {
@@ -1037,7 +1201,389 @@ struct MainMapView: View {
     }
 
     @ViewBuilder
-    private var playgroundSelectionList: some View {
+    private var plannerWaypointsSection: some View {
+        let slots = viewModel.plannerWaypoints
+        let namedSlots = slots.filter { $0.kind == .stop }
+        let totalUnified = namedSlots.count + 2 // Start + named stops + Destination
+        let needsScroll = slots.count > 3
+
+        let content = VStack(spacing: 8) {
+            ForEach(slots) { slot in
+                if slot.kind == .stop {
+                    let displayNum = (namedSlots.firstIndex(where: { $0.id == slot.id }) ?? 0) + 1
+                    let unifiedIdx = displayNum // 0 is Start, 1..namedSlots.count are Stops, last is End
+                    namedStopPlannerRow(
+                        slot: slot,
+                        displayNumber: displayNum,
+                        canMoveUp: unifiedIdx > 0,
+                        canMoveDown: unifiedIdx < totalUnified - 1
+                    )
+                } else {
+                    viaPointPlannerRow(slot: slot)
+                }
+            }
+        }
+
+        if needsScroll {
+            ScrollView {
+                content
+            }
+            .frame(maxHeight: 190)
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
+    private func namedStopPlannerRow(
+        slot: PlannerWaypointSlot,
+        displayNumber: Int,
+        canMoveUp: Bool,
+        canMoveDown: Bool
+    ) -> some View {
+        let textBinding = Binding<String>(
+            get: { waypointSearchTexts[slot.id] ?? slot.name },
+            set: { newValue in
+                waypointSearchTexts[slot.id] = newValue
+                viewModel.updateWaypointSlotName(id: slot.id, name: newValue)
+                if suppressAutocompleteSlotIds.contains(slot.id) {
+                    suppressAutocompleteSlotIds.remove(slot.id)
+                    waypointAutocompleteTask?.cancel()
+                    return
+                }
+                if activePlaygroundSlotId == slot.id {
+                    activePlaygroundSlotId = nil
+                    showPlaygroundList = false
+                }
+                scheduleWaypointAutocomplete(slotId: slot.id, query: newValue)
+            }
+        )
+
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Text("\(displayNumber)")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 20, height: 20)
+                    .background(Color(red: 0.96, green: 0.62, blue: 0.04))
+                    .clipShape(Circle())
+
+                TextField("Add stop \(displayNumber)", text: textBinding, onCommit: {
+                    let currentText = waypointSearchTexts[slot.id] ?? slot.name
+                    if let coord = parseCoordinate(from: currentText) {
+                        focusedField = nil
+                        viewModel.setWaypointSlot(id: slot.id, coordinate: coord)
+                    }
+                })
+                .focused($focusedField, equals: .waypoint(slot.id))
+                .textFieldStyle(PlainTextFieldStyle())
+                .font(.system(size: 14))
+                .foregroundColor(.onSurface)
+
+                Button(action: {
+                    focusedField = nil
+                    withAnimation {
+                        mapSelectionMode = .waypoint(slot.id)
+                    }
+                }) {
+                    Image(systemName: "mappin.and.ellipse")
+                        .font(.system(size: 14))
+                        .foregroundColor(mapSelectionMode == .waypoint(slot.id) ? .mintGlow : .onSurfaceVariant)
+                }
+                .accessibilityLabel("Choose stop \(displayNumber) on map")
+
+                Menu {
+                    if canMoveUp {
+                        Button {
+                            viewModel.moveNamedStopSlot(id: slot.id, delta: -1)
+                        } label: {
+                            Label("Move Up", systemImage: "arrow.up")
+                        }
+                    }
+                    if canMoveDown {
+                        Button {
+                            viewModel.moveNamedStopSlot(id: slot.id, delta: 1)
+                        } label: {
+                            Label("Move Down", systemImage: "arrow.down")
+                        }
+                    }
+                    Button {
+                        focusedField = nil
+                        withAnimation {
+                            if activePlaygroundSlotId == slot.id && showPlaygroundList {
+                                activePlaygroundSlotId = nil
+                                showPlaygroundList = false
+                            } else {
+                                activePlaygroundSlotId = slot.id
+                                showPlaygroundList = true
+                            }
+                        }
+                    } label: {
+                        Label("Choose Playground", systemImage: "figure.play")
+                    }
+                    if let home = viewModel.homeLocation {
+                        Button {
+                            focusedField = nil
+                            viewModel.setWaypointSlot(id: slot.id, coordinate: home.coordinate, name: "Home")
+                        } label: {
+                            Label("Set as Home", systemImage: "house.fill")
+                        }
+                    }
+                    if slot.isResolved {
+                        Button {
+                            viewModel.toggleWaypointSlotKind(id: slot.id)
+                        } label: {
+                            Label("Convert to Via Point", systemImage: "smallcircle.filled.circle")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 15))
+                        .foregroundColor(.onSurfaceVariant)
+                }
+                .accessibilityLabel("Stop \(displayNumber) options")
+
+                Button(action: {
+                    if focusedField == .waypoint(slot.id) { focusedField = nil }
+                    if activePlaygroundSlotId == slot.id {
+                        activePlaygroundSlotId = nil
+                        showPlaygroundList = false
+                    }
+                    viewModel.removeWaypointSlot(id: slot.id)
+                }) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundColor(.onSurfaceVariant)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove stop \(displayNumber)")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.forestDeep.opacity(0.45))
+            .cornerRadius(8)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(red: 0.96, green: 0.62, blue: 0.04).opacity(0.35), lineWidth: 1))
+
+            if activePlaygroundSlotId == slot.id && showPlaygroundList {
+                playgroundSelectionList(forSlotId: slot.id)
+            } else if viewModel.activeWaypointAutocompleteSlotId == slot.id {
+                waypointPlaceSuggestionList(slotId: slot.id)
+            }
+        }
+    }
+
+    private func viaPointPlannerRow(slot: PlannerWaypointSlot) -> some View {
+        let subtitle: String = {
+            let trimmed = slot.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            if let coord = slot.coordinate {
+                return String(format: "%.4f, %.4f", coord.latitude, coord.longitude)
+            }
+            return "Route shaping point"
+        }()
+
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(Color.white)
+                .frame(width: 10, height: 10)
+                .overlay(Circle().stroke(Color.primaryMint, lineWidth: 2))
+
+            Text("Via · \(subtitle)")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.onSurfaceVariant)
+                .lineLimit(1)
+
+            Spacer()
+
+            Button("Make stop") {
+                viewModel.toggleWaypointSlotKind(id: slot.id)
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundColor(.primaryMint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.primaryMint.opacity(0.12))
+            .clipShape(Capsule())
+
+            Button(action: {
+                viewModel.removeWaypointSlot(id: slot.id)
+            }) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.onSurfaceVariant)
+                    .padding(4)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.forestDeep.opacity(0.28))
+        .cornerRadius(8)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                .foregroundColor(Color.primaryMint.opacity(0.35))
+        )
+    }
+
+    private var waypointPlannerToolbar: some View {
+        let count = viewModel.plannerWaypoints.count
+        let canReverse = viewModel.startLocation != nil && viewModel.endLocation != nil
+        let canLoop: Bool = {
+            guard let s = viewModel.startLocation, let e = viewModel.endLocation else { return false }
+            return viewModel.canAddWaypoint && coordinateDistance(s, to: e) > 25
+        }()
+
+        return HStack(spacing: 8) {
+            Button {
+                if let newId = viewModel.addEmptyStopBeforeDestination() {
+                    waypointSearchTexts[newId] = ""
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        focusedField = .waypoint(newId)
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: 12))
+                    Text("Add stop")
+                        .font(.system(size: 12, weight: .semibold))
+                    if count > 0 {
+                        Text("\(count)/\(MapViewModel.maxWaypoints)")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(viewModel.canAddWaypoint ? .onSurfaceVariant : .errorRose)
+                    }
+                }
+                .foregroundColor(viewModel.canAddWaypoint ? .primaryMint : .onSurfaceVariant)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.primaryMint.opacity(viewModel.canAddWaypoint ? 0.12 : 0.05))
+                .cornerRadius(8)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primaryMint.opacity(0.28), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(!viewModel.canAddWaypoint)
+
+            Spacer()
+
+            Button {
+                focusedField = nil
+                viewModel.reverseRoute()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Reverse")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundColor(canReverse ? .onSurface : .onSurfaceVariant.opacity(0.45))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.white.opacity(0.06))
+                .cornerRadius(8)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.onSurfaceVariant.opacity(0.2), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(!canReverse)
+
+            Button {
+                focusedField = nil
+                viewModel.makeLoopRoute()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Loop")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundColor(canLoop ? .onSurface : .onSurfaceVariant.opacity(0.45))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.white.opacity(0.06))
+                .cornerRadius(8)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.onSurfaceVariant.opacity(0.2), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(!canLoop)
+        }
+    }
+
+    @ViewBuilder
+    private func waypointPlaceSuggestionList(slotId: UUID) -> some View {
+        let suggestions = viewModel.waypointPlaceSuggestions
+        let completed = viewModel.waypointPlaceSearchCompleted
+        let query = viewModel.waypointPlaceSearchQuery
+        if !suggestions.isEmpty || completed {
+            ScrollView {
+                VStack(spacing: 0) {
+                    if suggestions.isEmpty {
+                        Text(query.isEmpty ? "0 results found" : "0 results found for \"\(query)\"")
+                            .font(.system(size: 13))
+                            .foregroundColor(.onSurfaceVariant)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                    } else {
+                        ForEach(suggestions) { suggestion in
+                            Button(action: {
+                                focusedField = nil
+                                suppressAutocompleteSlotIds.insert(slotId)
+                                waypointSearchTexts[slotId] = suggestion.name
+                                viewModel.selectPlaceSuggestionForWaypoint(suggestion, slotId: slotId)
+                            }) {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(suggestion.name)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundColor(.onSurface)
+                                            .lineLimit(1)
+                                        Text(suggestion.formattedSubtitle)
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.onSurfaceVariant)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "mappin.circle")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(.primaryMint)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            if suggestion.id != suggestions.last?.id {
+                                Divider().background(Color.onSurfaceVariant.opacity(0.15))
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: min(200, listMaxHeight))
+            .background(Color.forestDeep.opacity(0.92))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primaryMint.opacity(0.16), lineWidth: 1))
+        }
+    }
+
+    private func scheduleWaypointAutocomplete(slotId: UUID, query: String) {
+        if let center = cameraPosition.camera?.centerCoordinate ?? cameraPosition.region?.center {
+            viewModel.mapViewportCenter = center
+        }
+        if parseCoordinate(from: query) != nil {
+            Task { @MainActor in viewModel.clearWaypointPlaceSuggestions() }
+            return
+        }
+        waypointAutocompleteTask?.cancel()
+        waypointAutocompleteTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            await viewModel.searchPlacesForWaypoint(slotId: slotId, query: query)
+        }
+    }
+
+    @ViewBuilder
+    private func playgroundSelectionList(forSlotId slotId: UUID?) -> some View {
         let activeRegionName = viewModel.routingRegions.first(where: { $0.id == viewModel.activeRegionId })?.name
         ScrollView {
             VStack(spacing: 0) {
@@ -1051,11 +1597,22 @@ struct MainMapView: View {
                 } else {
                     ForEach(viewModel.playgroundsList) { pg in
                         Button(action: {
-                            viewModel.selectPlayground(pg)
-                            viewModel.clearPlaceSuggestions(target: "end")
-                            withAnimation(.spring()) {
-                                showPlaygroundList = false
-                                isSearchExpanded = false
+                            if let slotId {
+                                suppressAutocompleteSlotIds.insert(slotId)
+                                waypointSearchTexts[slotId] = pg.name
+                                viewModel.setWaypointSlot(id: slotId, coordinate: pg.coordinate, name: pg.name)
+                                viewModel.clearWaypointPlaceSuggestions()
+                                withAnimation(.spring()) {
+                                    activePlaygroundSlotId = nil
+                                    showPlaygroundList = false
+                                }
+                            } else {
+                                viewModel.selectPlayground(pg)
+                                viewModel.clearPlaceSuggestions(target: "end")
+                                withAnimation(.spring()) {
+                                    showPlaygroundList = false
+                                    isSearchExpanded = false
+                                }
                             }
                         }) {
                             HStack(spacing: 10) {
@@ -1091,7 +1648,7 @@ struct MainMapView: View {
                 }
             }
         }
-        .frame(maxHeight: listMaxHeight)
+        .frame(maxHeight: slotId == nil ? listMaxHeight : min(200, listMaxHeight))
         .background(Color.forestDeep.opacity(0.92))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primaryMint.opacity(0.16), lineWidth: 1))
@@ -1168,12 +1725,27 @@ struct MainMapView: View {
         .padding(.top, 50)
     }
 
+    private var mapSelectionBannerText: String {
+        switch mapSelectionMode {
+        case .start:
+            return "Tap Map to Set Start Location"
+        case .end:
+            return "Tap Map to Set Destination"
+        case .waypoint:
+            return "Tap Map to Set Stop Location"
+        case .navNextStop:
+            return "Tap Map to Add Next Stop"
+        case nil:
+            return "Tap Map"
+        }
+    }
+
     private var mapSelectionBanner: some View {
         HStack(spacing: 12) {
             Image(systemName: "mappin.and.ellipse")
                 .foregroundColor(.mintGlow)
             
-            Text(mapSelectionMode == .start ? "Tap Map to Set Start Location" : "Tap Map to Set Destination")
+            Text(mapSelectionBannerText)
                 .font(.system(size: 14, weight: .bold))
                 .foregroundColor(.onSurface)
             
@@ -1388,6 +1960,78 @@ struct MainMapView: View {
                     }
                 }
 
+                let legSummaries = viewModel.visibleLegSummaries
+                if !legSummaries.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showLegBreakdown.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(Color(red: 0.96, green: 0.62, blue: 0.04))
+                                    Text("\(viewModel.namedStopCount) stop\(viewModel.namedStopCount == 1 ? "" : "s") · \(legSummaries.count) legs")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(.onSurface)
+                                    Image(systemName: showLegBreakdown ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundColor(.onSurfaceVariant)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            Spacer()
+
+                            Button {
+                                withAnimation(.spring()) {
+                                    isSearchExpanded = true
+                                }
+                            } label: {
+                                Text("Edit stops")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.primaryMint)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if showLegBreakdown {
+                            VStack(spacing: 6) {
+                                ForEach(legSummaries) { leg in
+                                    HStack(spacing: 8) {
+                                        Text("\(leg.id + 1)")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundColor(.white)
+                                            .frame(width: 18, height: 18)
+                                            .background(Color(red: 0.96, green: 0.62, blue: 0.04))
+                                            .clipShape(Circle())
+
+                                        Text("\(leg.fromLabel) → \(leg.toLabel)")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(.onSurface)
+                                            .lineLimit(1)
+
+                                        Spacer()
+
+                                        Text(String(format: "%.1f mi · %d min", leg.distanceMiles, leg.estimatedMinutes)
+                                             + (leg.ascentFeet.map { $0 > 0 ? " · +\($0) ft" : "" } ?? ""))
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundColor(.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.forestDeep.opacity(0.45))
+                    .cornerRadius(10)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.onSurfaceVariant.opacity(0.15), lineWidth: 1))
+                }
+
                 if let elevSummary = route.elevationSummary {
                     ElevationProfileChartView(
                         summary: elevSummary,
@@ -1493,7 +2137,7 @@ struct MainMapView: View {
             pendingHomeCoordinate: viewModel.pendingHomeCoordinate,
             userCoordinate: locationManager.currentLocation?.coordinate,
             routeCoordinatePaths: viewModel.routeResponse?.routeCoordinatePaths ?? [],
-            waypoints: viewModel.waypointCoordinates,
+            waypoints: viewModel.waypoints,
             showOfficialRoutes: viewModel.showOfficialRoutesLayer,
             isSelectingHomeLocation: viewModel.isSelectingHomeLocation,
             mapSelectionMode: mapSelectionMode,
@@ -1503,6 +2147,21 @@ struct MainMapView: View {
                 } else if mapSelectionMode != nil {
                     handleMapTap(at: coordinate)
                 }
+            },
+            onMapLongPress: { coordinate in
+                longPressedCoordinate = coordinate
+                showLongPressDialog = true
+            },
+            onWaypointTap: { index in
+                guard viewModel.waypoints.indices.contains(index) else { return }
+                tappedWaypointIndex = index
+                showWaypointActionDialog = true
+            },
+            onWaypointDragChanged: { index, coordinate in
+                viewModel.dragWaypoint(at: index, to: coordinate)
+            },
+            onWaypointDragEnded: { index, coordinate in
+                viewModel.finishDragWaypoint(at: index, to: coordinate)
             },
             onBikeRouteInspect: { inspected in
                 inspectedBikeRoute = inspected
