@@ -298,6 +298,7 @@ impl OffstreetSpatialIndex {
         let (cx, cy) = cell_key(mid_lat, mid_lon, self.cell_size);
 
         let mut best_seg: Option<&OffstreetSegment> = None;
+        let mut best_is_ped_only: u8 = 2;
         let mut best_prio: i32 = 999_999;
         let mut best_dist: f64 = f64::INFINITY;
         let mut checked: Vec<u32> = Vec::with_capacity(32);
@@ -321,9 +322,17 @@ impl OffstreetSpatialIndex {
                         if dist > 15.0 {
                             continue;
                         }
-                        if seg.priority < best_prio
-                            || (seg.priority == best_prio && dist < best_dist)
+                        let is_ped_only: u8 = if PEDESTRIAN_ONLY_TYPES.contains(&seg.facility.as_str()) {
+                            1
+                        } else {
+                            0
+                        };
+                        if is_ped_only < best_is_ped_only
+                            || (is_ped_only == best_is_ped_only
+                                && (seg.priority < best_prio
+                                    || (seg.priority == best_prio && dist < best_dist)))
                         {
+                            best_is_ped_only = is_ped_only;
                             best_prio = seg.priority;
                             best_dist = dist;
                             best_seg = Some(seg);

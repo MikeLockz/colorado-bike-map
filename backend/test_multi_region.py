@@ -234,7 +234,7 @@ class MultiRegionContractTests(unittest.TestCase):
 
         no_bike = {"highway": "path", "surface": "concrete", "bicycle": "no"}
         infra_type, _ = router.get_way_class_and_multiplier(no_bike, router.DEFAULT_WEIGHTS)
-        self.assertEqual(infra_type, "sidewalk")
+        self.assertEqual(infra_type, "blocked")
 
     def test_match_stress_merges_layered_stress_and_facility_features(self):
         nodes = {

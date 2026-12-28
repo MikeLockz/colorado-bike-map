@@ -2565,6 +2565,10 @@ def _node_base_id(node_id) -> str:
     s = str(node_id)
     if s.endswith("_side1") or s.endswith("_side2"):
         return s.rsplit("_", 1)[0]
+    if "_L" in s:
+        head, tail = s.rsplit("_L", 1)
+        if tail.lstrip("-").isdigit():
+            return head
     return s
 
 
@@ -4296,9 +4300,26 @@ def _load_routing_graph(region_id: str | None = None):
                 continue
             tags = el.get("tags") or {}
             hw = str(tags.get("highway") or "").strip().lower()
-            if not hw or hw in ("motorway", "motorway_link", "trunk", "trunk_link", "proposed", "construction"):
+            if not hw or hw in (
+                "motorway",
+                "motorway_link",
+                "trunk",
+                "trunk_link",
+                "steps",
+                "busway",
+                "elevator",
+                "proposed",
+                "construction",
+            ):
                 continue
             if str(tags.get("bicycle") or "").strip().lower() in ("no", "prohibited"):
+                continue
+            if router._is_golf_path_way(tags):
+                continue
+            infra, mult = router.get_way_class_and_multiplier(tags, router.DEFAULT_WEIGHTS)
+            if infra == "blocked" or mult >= 100000.0:
+                continue
+            if router._bike_edge_direction(tags, infra) != "both":
                 continue
             wn = el.get("nodes") or []
             if len(wn) < 2:

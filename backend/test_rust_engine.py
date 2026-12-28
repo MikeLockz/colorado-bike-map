@@ -373,6 +373,227 @@ class RustRoutingEngineTests(unittest.TestCase):
         self.assertEqual(rust_g.number_of_nodes(), 2)
         self.assertEqual(rust_g.number_of_edges(), 2)
 
+    def _build_both_python_and_rust(self, osm_payload, stress_features=None, offstreet_features=None, elev_path=None):
+        osm_path = os.path.join(self.tmpdir.name, "qc_fix_osm.json")
+        stress_path = os.path.join(self.tmpdir.name, "qc_fix_stress.json")
+        off_path = os.path.join(self.tmpdir.name, "qc_fix_offstreet.json")
+        _write_json(osm_path, osm_payload)
+        _write_json(stress_path, {"type": "FeatureCollection", "features": stress_features or []})
+        _write_json(off_path, {"type": "FeatureCollection", "features": offstreet_features or []})
+
+        rust_g = router._rust_routing.RustRoutingGraph.build_from_files(
+            [osm_path],
+            [stress_path],
+            [off_path],
+            dict(graph_cache.DEFAULT_WEIGHTS),
+            elev_path,
+        )
+
+        old_env = os.environ.get("USE_RUST_ROUTING")
+        old_cache = os.environ.get("GRAPH_CACHE_DIR")
+        os.environ["USE_RUST_ROUTING"] = "0"
+        os.environ["GRAPH_CACHE_DIR"] = os.path.join(self.tmpdir.name, "py_qc_cache")
+        orig_unified = dict(router.UNIFIED_GRAPH_CONFIG)
+        try:
+            router.UNIFIED_GRAPH_CONFIG.update({
+                "osm_cache_files": [osm_path],
+                "stress_cache_files": [stress_path],
+                "offstreet_cache_files": [off_path],
+                "elevation_grid_file": elev_path,
+            })
+            router.build_graph(router.UNIFIED_GRAPH_ID, dict(graph_cache.DEFAULT_WEIGHTS))
+            py_g = router.region_graphs.graph_for(router.UNIFIED_GRAPH_ID)
+        finally:
+            router.UNIFIED_GRAPH_CONFIG.clear()
+            router.UNIFIED_GRAPH_CONFIG.update(orig_unified)
+            if old_env is None:
+                os.environ.pop("USE_RUST_ROUTING", None)
+            else:
+                os.environ["USE_RUST_ROUTING"] = old_env
+            if old_cache is None:
+                os.environ.pop("GRAPH_CACHE_DIR", None)
+            else:
+                os.environ["GRAPH_CACHE_DIR"] = old_cache
+
+        return rust_g, py_g
+
+    def test_illegal_edges_blocked_and_scc_prunes_oneway_traps_in_python_and_rust(self):
+        # Main bidirectional loop (1-2-3-4-1) plus:
+        # - illegal busway (bicycle=no)
+        # - illegal stairs (highway=steps, even with bicycle=yes)
+        # - illegal path (bicycle=no)
+        # - allowed busway (bicycle=designated) -> kept
+        # - dead-end one-way sink trap (2 -> 9 -> 10) -> pruned by SCC
+        osm = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": 40.0100, "lon": -105.2700},
+                {"type": "node", "id": 2, "lat": 40.0100, "lon": -105.2680},
+                {"type": "node", "id": 3, "lat": 40.0120, "lon": -105.2680},
+                {"type": "node", "id": 4, "lat": 40.0120, "lon": -105.2700},
+                {"type": "node", "id": 5, "lat": 40.0100, "lon": -105.2660},
+                {"type": "node", "id": 6, "lat": 40.0120, "lon": -105.2660},
+                {"type": "node", "id": 7, "lat": 40.0140, "lon": -105.2680},
+                {"type": "node", "id": 8, "lat": 40.0140, "lon": -105.2700},
+                {"type": "node", "id": 9, "lat": 40.0080, "lon": -105.2680},
+                {"type": "node", "id": 10, "lat": 40.0060, "lon": -105.2680},
+                {"type": "way", "id": 100, "nodes": [1, 2, 3, 4, 1], "tags": {"highway": "residential", "name": "Main Loop"}},
+                {"type": "way", "id": 101, "nodes": [2, 5], "tags": {"highway": "busway", "bicycle": "no", "name": "No-Bike Busway"}},
+                {"type": "way", "id": 102, "nodes": [3, 6], "tags": {"highway": "steps", "bicycle": "yes", "name": "Park Stairs"}},
+                {"type": "way", "id": 103, "nodes": [3, 7], "tags": {"highway": "path", "bicycle": "no", "name": "Hiking Only"}},
+                {"type": "way", "id": 104, "nodes": [4, 8], "tags": {"highway": "busway", "bicycle": "designated", "name": "Bike-Allowed Busway"}},
+                {"type": "way", "id": 105, "nodes": [2, 9, 10], "tags": {"highway": "primary_link", "oneway": "yes", "name": "Dead-End Ramp"}},
+            ]
+        }
+        rust_g, py_g = self._build_both_python_and_rust(osm)
+        # Main Loop (4 nodes) + Bike-Allowed Busway (node 8) = 5 nodes, 10 directed edges.
+        # No-Bike Busway, Stairs, Hiking Only, and Dead-End Ramp are all excluded!
+        self.assertEqual(rust_g.number_of_nodes(), 5)
+        self.assertEqual(py_g.number_of_nodes(), 5)
+        self.assertEqual(rust_g.number_of_edges(), 10)
+        self.assertEqual(py_g.number_of_edges(), 10)
+        names = {d.get("name") for _, _, d in py_g.edges(data=True)}
+        self.assertEqual(names, {"Main Loop", "Bike-Allowed Busway"})
+
+    def test_grade_separated_underpass_isolated_from_overhead_arterial_in_python_and_rust(self):
+        # Overhead 4-lane secondary arterial (10 - 20 - 30, layer 0) shares OSM node 20
+        # with a bike underpass tunnel (40 - 20 - 50, tunnel=yes).
+        # A parallel street connects 10 -> 40 so both components remain in the single SCC,
+        # while node 20 MUST NOT allow jumping directly between tunnel and arterial!
+        osm = {
+            "elements": [
+                {"type": "node", "id": 10, "lat": 40.0100, "lon": -105.2720},
+                {"type": "node", "id": 20, "lat": 40.0100, "lon": -105.2700},
+                {"type": "node", "id": 30, "lat": 40.0100, "lon": -105.2680},
+                {"type": "node", "id": 40, "lat": 40.0080, "lon": -105.2700},
+                {"type": "node", "id": 50, "lat": 40.0120, "lon": -105.2700},
+                {
+                    "type": "way",
+                    "id": 200,
+                    "nodes": [10, 20, 30],
+                    "tags": {"highway": "secondary", "lanes": "4", "sidewalk": "both", "name": "Sheridan Pkwy"},
+                },
+                {
+                    "type": "way",
+                    "id": 201,
+                    "nodes": [40, 20, 50],
+                    "tags": {"highway": "path", "bicycle": "designated", "tunnel": "yes", "name": "Creek Underpass"},
+                },
+                {
+                    "type": "way",
+                    "id": 202,
+                    "nodes": [10, 40],
+                    "tags": {"highway": "residential", "name": "Access St"},
+                },
+            ]
+        }
+        rust_g, py_g = self._build_both_python_and_rust(osm)
+        self.assertEqual(rust_g.number_of_nodes(), py_g.number_of_nodes())
+        self.assertEqual(rust_g.number_of_edges(), py_g.number_of_edges())
+        # In Python graph, underpass must use isolated node '20_L-1', NOT '20_side1'/'20_side2'
+        self.assertIn("20_L-1", py_g.nodes())
+        underpass_neighbors = set(py_g.neighbors("20_L-1"))
+        self.assertEqual(underpass_neighbors, {40, 50})
+        # Routing from 40 to 50 goes straight through the underpass without touching Sheridan Pkwy
+        pts = [(40.0080, -105.2700), (40.0120, -105.2700)]
+        r_res = router._compute_route_for_graph(rust_g, pts, dict(graph_cache.DEFAULT_WEIGHTS), router.UNIFIED_GRAPH_ID)
+        p_res = router._compute_route_for_graph(py_g, pts, dict(graph_cache.DEFAULT_WEIGHTS), router.UNIFIED_GRAPH_ID)
+        self.assertEqual([s["name"] for s in r_res["segments"]], ["Creek Underpass", "Creek Underpass"])
+        self.assertEqual([s["name"] for s in p_res["segments"]], ["Creek Underpass", "Creek Underpass"])
+
+    def test_elevation_grade_clamping_for_bridges_and_paths_in_python_and_rust(self):
+        from array import array
+        from elevation_grid import ElevationGrid, quantize_elevation_m
+
+        # Construct a 15 m elevation cliff over a 30 m span (50% raw DEM slope!)
+        elev_path = os.path.join(self.tmpdir.name, "cliff_elev.bin")
+        rows, cols = 4, 4
+        min_lat, min_lon = 40.009, -105.271
+        dlat, dlon = 0.0003, 0.0003
+        vals = []
+        for r in range(rows):
+            for c in range(cols):
+                vals.append(quantize_elevation_m(1620.0 if c >= 2 else 1600.0))
+        ElevationGrid(rows, cols, min_lat, min_lon, dlat, dlon, 1000.0, 0.1, array("H", vals)).save(elev_path)
+
+        osm = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": 40.0093, "lon": -105.2707},
+                {"type": "node", "id": 2, "lat": 40.0093, "lon": -105.2704},  # ~25 m east across DEM cliff
+                {"type": "node", "id": 3, "lat": 40.0096, "lon": -105.2707},
+                {"type": "node", "id": 4, "lat": 40.0096, "lon": -105.2704},
+                {"type": "way", "id": 300, "nodes": [1, 2], "tags": {"highway": "cycleway", "bridge": "yes", "name": "Creek Bridge"}},
+                {"type": "way", "id": 301, "nodes": [3, 4], "tags": {"highway": "cycleway", "name": "Creek Path"}},
+                {"type": "way", "id": 302, "nodes": [1, 3], "tags": {"highway": "cycleway", "name": "West Link"}},
+                {"type": "way", "id": 303, "nodes": [2, 4], "tags": {"highway": "cycleway", "name": "East Link"}},
+            ]
+        }
+        rust_g, py_g = self._build_both_python_and_rust(osm, elev_path=elev_path)
+        self.assertEqual(rust_g.number_of_nodes(), py_g.number_of_nodes())
+        self.assertEqual(rust_g.number_of_edges(), py_g.number_of_edges())
+        # Bridge grade must be clamped to <= 5.0%, separated path grade <= 10.0%
+        self.assertLessEqual(abs(py_g[1][2]["grade_pct"]), 5.01)
+        self.assertLessEqual(abs(py_g[3][4]["grade_pct"]), 10.01)
+        # Rust matches Python grade summary on route across bridge
+        pts = [(40.0093, -105.2707), (40.0093, -105.2704)]
+        r_res = router._compute_route_for_graph(rust_g, pts, dict(graph_cache.DEFAULT_WEIGHTS), router.UNIFIED_GRAPH_ID)
+        p_res = router._compute_route_for_graph(py_g, pts, dict(graph_cache.DEFAULT_WEIGHTS), router.UNIFIED_GRAPH_ID)
+        self.assertLessEqual(r_res["segments"][0]["grade_pct"], 5.01)
+        self.assertEqual(r_res["segments"][0]["grade_pct"], p_res["segments"][0]["grade_pct"])
+
+    def test_detached_sidepath_conflates_and_sidewalk_does_not_shadow_trail_in_python_and_rust(self):
+        # Broomfield detached sidewalk + nearby city pedestrian sidewalk must NOT shadow a DRCOG Multi-Use Path
+        osm = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": 39.9500, "lon": -105.0800},
+                {"type": "node", "id": 2, "lat": 39.9500, "lon": -105.0785},
+                {"type": "node", "id": 3, "lat": 39.9500, "lon": -105.0770},
+                {"type": "way", "id": 400, "nodes": [1, 2], "tags": {"highway": "footway", "footway": "sidewalk", "name": "Broomfield Sidepath"}},
+                {"type": "way", "id": 401, "nodes": [2, 3], "tags": {"highway": "footway", "footway": "sidewalk", "name": "Shadowed Trail"}},
+            ]
+        }
+        offstreet = [
+            {
+                "type": "Feature",
+                "geometry": {"type": "LineString", "coordinates": [[-105.0800, 39.9500], [-105.0785, 39.9500]]},
+                "properties": {
+                    "FACILITYTYPE": "Sidewalk",
+                    "SOURCE_TRAIL_TYPE": "Detached Sidewalk",
+                    "SOURCE_BAT_TRAILTYPE": "Trail",
+                    "BICYCLES": "Yes",
+                    "SOURCE_PRIORITY": 10,
+                },
+            },
+            # City pedestrian-only sidewalk (priority 10) right next to a DRCOG Multi-Use Path (priority 30)
+            {
+                "type": "Feature",
+                "geometry": {"type": "LineString", "coordinates": [[-105.0785, 39.95001], [-105.0770, 39.95001]]},
+                "properties": {
+                    "FACILITYTYPE": "Sidewalk",
+                    "BICYCLES": "No",
+                    "SOURCE_PRIORITY": 10,
+                },
+            },
+            {
+                "type": "Feature",
+                "geometry": {"type": "LineString", "coordinates": [[-105.0785, 39.95002], [-105.0770, 39.95002]]},
+                "properties": {
+                    "FACILITYTYPE": "Multi-Use Path",
+                    "BICYCLES": "Yes",
+                    "SOURCE_PRIORITY": 30,
+                },
+            },
+        ]
+        rust_g, py_g = self._build_both_python_and_rust(osm, offstreet_features=offstreet)
+        self.assertEqual(py_g[1][2]["type"], "separated_path")
+        self.assertEqual(py_g[1][2]["bikestress"], "Low")
+        self.assertEqual(py_g[2][3]["type"], "separated_path")
+        self.assertEqual(py_g[2][3]["bikestress"], "Low")
+        pts = [(39.9500, -105.0800), (39.9500, -105.0770)]
+        r_res = router._compute_route_for_graph(rust_g, pts, dict(graph_cache.DEFAULT_WEIGHTS), router.UNIFIED_GRAPH_ID)
+        p_res = router._compute_route_for_graph(py_g, pts, dict(graph_cache.DEFAULT_WEIGHTS), router.UNIFIED_GRAPH_ID)
+        self.assertEqual([s["type"] for s in r_res["segments"]], ["separated_path", "separated_path"])
+        self.assertEqual([s["type"] for s in p_res["segments"]], ["separated_path", "separated_path"])
+
 
 class GolfPathAndPresetRegressionTests(unittest.TestCase):
     def test_python_classifier_blocks_golf_paths_and_allows_golf_club_drive(self):
