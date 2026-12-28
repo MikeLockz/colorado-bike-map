@@ -330,6 +330,81 @@ class RustRoutingEngineTests(unittest.TestCase):
         self.assertEqual(r_hill["elevation_summary"], p_hill["elevation_summary"])
         self.assertGreaterEqual(len(r_hill["elevation_profile"]), 2)
 
+    def test_rust_and_python_exclude_golf_cart_paths_from_graph(self):
+        osm_path = os.path.join(self.tmpdir.name, "golf_osm.json")
+        empty_gis = os.path.join(self.tmpdir.name, "golf_empty.json")
+        _write_json(empty_gis, {"type": "FeatureCollection", "features": []})
+        _write_json(
+            osm_path,
+            {
+                "elements": [
+                    {"type": "node", "id": 1, "lat": 39.9340, "lon": -105.0665},
+                    {"type": "node", "id": 2, "lat": 39.9340, "lon": -105.0675},
+                    {"type": "node", "id": 3, "lat": 39.9300, "lon": -105.0680},
+                    {
+                        "type": "way",
+                        "id": 10,
+                        "nodes": [1, 2],
+                        "tags": {"highway": "residential", "name": "Golf Club Drive"},
+                    },
+                    {
+                        "type": "way",
+                        "id": 11,
+                        "nodes": [2, 3],
+                        "tags": {
+                            "highway": "service",
+                            "golf": "cartpath",
+                            "golf_cart": "designated",
+                            "note": "Golf Cart path",
+                        },
+                    },
+                ]
+            },
+        )
+
+        rust_g = router._rust_routing.RustRoutingGraph.build_from_files(
+            [osm_path],
+            [empty_gis],
+            [empty_gis],
+            dict(graph_cache.DEFAULT_WEIGHTS),
+            None,
+        )
+        # Only Golf Club Drive (nodes 1 and 2) should be in the routing graph; cartpath node 3 is excluded.
+        self.assertEqual(rust_g.number_of_nodes(), 2)
+        self.assertEqual(rust_g.number_of_edges(), 2)
+
+
+class GolfPathAndPresetRegressionTests(unittest.TestCase):
+    def test_python_classifier_blocks_golf_paths_and_allows_golf_club_drive(self):
+        weights = dict(graph_cache.DEFAULT_WEIGHTS)
+        for tags in [
+            {"highway": "service", "golf": "cartpath", "golf_cart": "designated"},
+            {"highway": "path", "golf": "cartpath", "bicycle": "yes", "surface": "paved"},
+            {"highway": "path", "golf_cart": "designated"},
+            {"highway": "track", "note": "Golf Cart path"},
+            {"highway": "path", "golf": "path"},
+        ]:
+            infra, mult = router.get_way_class_and_multiplier(tags, weights)
+            self.assertEqual(infra, "blocked", f"Expected blocked for {tags}")
+            self.assertGreaterEqual(mult, 100000.0)
+
+        infra, _ = router.get_way_class_and_multiplier(
+            {"highway": "residential", "name": "Golf Club Drive"}, weights
+        )
+        self.assertEqual(infra, "residential")
+
+    def test_broomfield_commons_tour_preset_is_loop_in_commons_park(self):
+        preset = next(
+            p for p in router.ROUTE_PRESETS if p["name"] == "Broomfield Commons Tour"
+        )
+        # Loop starts and ends at Broomfield County Commons Park (not Eagle Trace Golf Club)
+        self.assertEqual(preset["start"], preset["end"])
+        for lat, lon in [preset["start"], *preset["waypoints"]]:
+            self.assertGreaterEqual(lat, 39.928)
+            self.assertLessEqual(lat, 39.937)
+            self.assertGreaterEqual(lon, -105.053)
+            self.assertLessEqual(lon, -105.033)
+
 
 if __name__ == "__main__":
     unittest.main()

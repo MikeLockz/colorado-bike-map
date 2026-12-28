@@ -546,8 +546,8 @@ class MapViewModel {
         } else {
             isWeightsLocked = false
             // Geocode dynamically and trigger route calculation
-            setStartLocation(preset.startCoordinate, startName: nil)
-            setEndLocation(preset.endCoordinate, destinationName: nil)
+            setStartLocation(preset.startCoordinate, startName: nil, preserveWaypoints: true)
+            setEndLocation(preset.endCoordinate, destinationName: nil, preserveWaypoints: true)
             return
         }
 
@@ -565,7 +565,9 @@ class MapViewModel {
         selectedPlayground = playground
         selectedDestinationName = playground.name
         endLocation = playground.coordinate
+        waypoints = []
         selectedPresetName = nil // clear preset selection
+        isWeightsLocked = false
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -583,6 +585,9 @@ class MapViewModel {
 
     func dragStartLocation(to coordinate: CLLocationCoordinate2D) {
         startGeocodeTask?.cancel()
+        selectedPresetName = nil
+        waypoints = []
+        isWeightsLocked = false
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -623,6 +628,8 @@ class MapViewModel {
     func dragEndLocation(to coordinate: CLLocationCoordinate2D) {
         endGeocodeTask?.cancel()
         selectedPresetName = nil
+        waypoints = []
+        isWeightsLocked = false
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -661,9 +668,46 @@ class MapViewModel {
         }
     }
 
-    func setStartLocation(_ coordinate: CLLocationCoordinate2D, startName: String? = nil) {
+    func clearStartLocation() {
         startGeocodeTask?.cancel()
+        startLocation = nil
+        selectedStartName = nil
+        waypoints = []
         selectedPresetName = nil
+        isWeightsLocked = false
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+        routeResponse = nil
+        routingError = nil
+    }
+
+    func clearEndLocation() {
+        endGeocodeTask?.cancel()
+        endLocation = nil
+        selectedDestinationName = nil
+        selectedPlayground = nil
+        waypoints = []
+        selectedPresetName = nil
+        isWeightsLocked = false
+        activeSavedRouteId = nil
+        activeSavedRouteName = nil
+        clearSharedRouteViewState()
+        routeResponse = nil
+        routingError = nil
+    }
+
+    func setStartLocation(
+        _ coordinate: CLLocationCoordinate2D,
+        startName: String? = nil,
+        preserveWaypoints: Bool = false
+    ) {
+        startGeocodeTask?.cancel()
+        if !preserveWaypoints {
+            selectedPresetName = nil
+            waypoints = []
+            isWeightsLocked = false
+        }
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -709,9 +753,17 @@ class MapViewModel {
         }
     }
 
-    func setEndLocation(_ coordinate: CLLocationCoordinate2D, destinationName: String? = nil) {
+    func setEndLocation(
+        _ coordinate: CLLocationCoordinate2D,
+        destinationName: String? = nil,
+        preserveWaypoints: Bool = false
+    ) {
         endGeocodeTask?.cancel()
-        selectedPresetName = nil
+        if !preserveWaypoints {
+            selectedPresetName = nil
+            waypoints = []
+            isWeightsLocked = false
+        }
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -2118,6 +2170,7 @@ class MapViewModel {
                     if activateSelection {
                         self.startLocation = nil
                         self.endLocation = nil
+                        self.waypoints = []
                         self.routeResponse = nil
                     }
                 }
@@ -2138,6 +2191,7 @@ class MapViewModel {
                 if activateSelection {
                     self.startLocation = nil
                     self.endLocation = nil
+                    self.waypoints = []
                     self.routeResponse = nil
                 }
             }

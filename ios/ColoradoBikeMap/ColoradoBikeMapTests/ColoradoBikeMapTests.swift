@@ -486,4 +486,59 @@ struct ColoradoBikeMapTests {
         #expect(viewModel.waypoints.count == 1)
     }
 
+    @MainActor @Test func mapViewModelClearsPresetWaypointsWhenUserChangesEndpoints() async throws {
+        let viewModel = MapViewModel()
+        let preset = PresetConfig(
+            name: "Broomfield Commons Tour",
+            desc: "2.8 mi paved trail loop around Broomfield County Commons Park",
+            start: [39.93577, -105.05090],
+            end: [39.93577, -105.05090],
+            waypoints: [
+                [39.93486, -105.03598],
+                [39.92907, -105.04047],
+                [39.93046, -105.05112]
+            ],
+            routeType: "broomfield_loop",
+            region: "broomfield"
+        )
+
+        viewModel.selectPreset(preset)
+        #expect(viewModel.waypoints.count == 3)
+        #expect(viewModel.isWeightsLocked == true)
+
+        // Setting a custom start clears preset waypoints and unlocks weights
+        viewModel.setStartLocation(
+            CLLocationCoordinate2D(latitude: 39.932, longitude: -105.059),
+            startName: "Custom Start"
+        )
+        #expect(viewModel.waypoints.isEmpty)
+        #expect(viewModel.isWeightsLocked == false)
+        #expect(viewModel.selectedPresetName == nil)
+
+        // Re-select preset, then set a custom destination
+        viewModel.selectPreset(preset)
+        #expect(viewModel.waypoints.count == 3)
+        viewModel.setEndLocation(
+            CLLocationCoordinate2D(latitude: 39.927, longitude: -105.080),
+            destinationName: "Custom End"
+        )
+        #expect(viewModel.waypoints.isEmpty)
+        #expect(viewModel.isWeightsLocked == false)
+
+        // Re-select preset, then drag start pin
+        viewModel.selectPreset(preset)
+        #expect(viewModel.waypoints.count == 3)
+        viewModel.dragStartLocation(to: CLLocationCoordinate2D(latitude: 39.933, longitude: -105.060))
+        #expect(viewModel.waypoints.isEmpty)
+        #expect(viewModel.isWeightsLocked == false)
+
+        // Re-select preset, then clear destination
+        viewModel.selectPreset(preset)
+        #expect(viewModel.waypoints.count == 3)
+        viewModel.clearEndLocation()
+        #expect(viewModel.waypoints.isEmpty)
+        #expect(viewModel.endLocation == nil)
+        #expect(viewModel.isWeightsLocked == false)
+    }
+
 }

@@ -174,6 +174,27 @@ pub fn is_busy_highway_str(highway: &str) -> bool {
     )
 }
 
+pub fn is_golf_path_way(tags: &HashMap<String, String>) -> bool {
+    let golf = tag(tags, "golf").trim().to_ascii_lowercase();
+    if matches!(golf.as_str(), "cartpath" | "path") {
+        return true;
+    }
+    let golf_cart = tag(tags, "golf_cart").trim().to_ascii_lowercase();
+    let highway = tag(tags, "highway").trim().to_ascii_lowercase();
+    if matches!(golf_cart.as_str(), "designated" | "only")
+        || (golf_cart == "yes" && matches!(highway.as_str(), "path" | "footway" | "track" | "service"))
+    {
+        return true;
+    }
+    for key in ["note", "description"] {
+        let text = tag(tags, key).trim().to_ascii_lowercase();
+        if text.contains("golf cart") || text.contains("cartpath") || text.contains("cart path") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn get_way_class_and_multiplier(
     tags: &HashMap<String, String>,
     weights: &RouteWeights,
@@ -181,6 +202,10 @@ pub fn get_way_class_and_multiplier(
     safe_crossing_nodes: &FxHashSet<i64>,
     node_busy_flags: &FxHashMap<i64, u8>,
 ) -> (InfraType, f64) {
+    if is_golf_path_way(tags) {
+        return (InfraType::Blocked, 999_999.0);
+    }
+
     let highway = tag(tags, "highway");
     let cycleway = tag(tags, "cycleway");
     let cycleway_left = tag(tags, "cycleway:left");
@@ -381,4 +406,82 @@ pub fn bike_edge_direction(
     }
 
     TravelDirection::Both
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tags_from(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn blocks_golf_cart_paths_but_allows_normal_streets() {
+        let weights = RouteWeights::default();
+        let safe_nodes = FxHashSet::default();
+        let busy_flags = FxHashMap::default();
+
+        let cartpath_tags = tags_from(&[
+            ("highway", "service"),
+            ("golf", "cartpath"),
+            ("golf_cart", "designated"),
+        ]);
+        assert!(is_golf_path_way(&cartpath_tags));
+        let (infra, _) = get_way_class_and_multiplier(
+            &cartpath_tags,
+            &weights,
+            &[1, 2],
+            &safe_nodes,
+            &busy_flags,
+        );
+        assert_eq!(infra, InfraType::Blocked);
+
+        let cartpath_bike_yes = tags_from(&[
+            ("highway", "path"),
+            ("golf", "cartpath"),
+            ("bicycle", "yes"),
+            ("surface", "paved"),
+        ]);
+        assert_eq!(
+            get_way_class_and_multiplier(
+                &cartpath_bike_yes,
+                &weights,
+                &[1, 2],
+                &safe_nodes,
+                &busy_flags,
+            )
+            .0,
+            InfraType::Blocked
+        );
+
+        let golf_cart_designated = tags_from(&[
+            ("highway", "path"),
+            ("golf_cart", "designated"),
+        ]);
+        assert!(is_golf_path_way(&golf_cart_designated));
+
+        let note_cartpath = tags_from(&[
+            ("highway", "track"),
+            ("note", "Golf Cart path"),
+        ]);
+        assert!(is_golf_path_way(&note_cartpath));
+
+        let normal_street = tags_from(&[
+            ("highway", "residential"),
+            ("name", "Golf Club Drive"),
+        ]);
+        assert!(!is_golf_path_way(&normal_street));
+        let (street_infra, _) = get_way_class_and_multiplier(
+            &normal_street,
+            &weights,
+            &[1, 2],
+            &safe_nodes,
+            &busy_flags,
+        );
+        assert_eq!(street_infra, InfraType::Residential);
+    }
 }

@@ -1394,7 +1394,11 @@ function setupMarkerEvents(target, marker) {
     });
     
     marker.on("dragend", () => {
+        document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+        clearWaypoints();
+        lockWeights(false);
         activeSavedRouteId = null;
+        activeOfficialRouteType = null;
         clearSharedRouteViewState();
         if (target === "end") {
             setCurrentRouteTitle();
@@ -1431,6 +1435,10 @@ function setRoutePoint(target, latlngLike, options = {}) {
     }
     activePlanMapSource = "planner";
     document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+    if (!options.preserveWaypoints) {
+        clearWaypoints();
+    }
+    lockWeights(false);
 
     const latlng = toLatLng(latlngLike);
     const isStart = target === "start";
@@ -1661,14 +1669,16 @@ function initEventListeners() {
             if (startInput) startInput.value = "";
             updateClearButton("start", false);
             hideAutocompleteSuggestions("start");
+            document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+            clearWaypoints();
+            lockWeights(false);
             activeSavedRouteId = null;
+            activeOfficialRouteType = null;
             clearSharedRouteViewState();
             lastRouteLengthMeters = null;
             lastRouteElevationGainMeters = null;
-            if (!endMarker) {
-                clearPolylines();
-                document.getElementById("route-info").classList.add("hidden");
-            }
+            clearPolylines();
+            document.getElementById("route-info").classList.add("hidden");
             updateSaveRouteButtonState();
         });
     }
@@ -1680,7 +1690,11 @@ function initEventListeners() {
             if (endInput) endInput.value = "";
             updateClearButton("end", false);
             hideAutocompleteSuggestions("end");
+            document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+            clearWaypoints();
+            lockWeights(false);
             activeSavedRouteId = null;
+            activeOfficialRouteType = null;
             clearSharedRouteViewState();
             lastRouteLengthMeters = null;
             lastRouteElevationGainMeters = null;
@@ -4716,6 +4730,12 @@ function onDemandLocate(isRetry = false) {
                     if (startMarker) {
                         removeMapMarker(startMarker);
                     }
+                    document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
+                    clearWaypoints();
+                    lockWeights(false);
+                    activeSavedRouteId = null;
+                    activeOfficialRouteType = null;
+                    clearSharedRouteViewState();
                     
                     startMarker = createPinMarker([lat, lon], {
                         draggable: true,

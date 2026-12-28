@@ -771,8 +771,7 @@ struct MainMapView: View {
                     if !startLocationText.isEmpty {
                         Button(action: {
                             startLocationText = ""
-                            viewModel.startLocation = nil
-                            viewModel.selectedStartName = nil
+                            viewModel.clearStartLocation()
                             startAutocompleteTask?.cancel()
                             Task { @MainActor in viewModel.clearPlaceSuggestions(target: "start") }
                         }) {
@@ -861,8 +860,7 @@ struct MainMapView: View {
                     if !endLocationText.isEmpty {
                         Button(action: {
                             endLocationText = ""
-                            viewModel.endLocation = nil
-                            viewModel.selectedDestinationName = nil
+                            viewModel.clearEndLocation()
                             endAutocompleteTask?.cancel()
                             Task { @MainActor in viewModel.clearPlaceSuggestions(target: "end") }
                             showPlaygroundList = false
