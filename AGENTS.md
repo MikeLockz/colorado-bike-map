@@ -225,12 +225,19 @@ During backend startup or rebuilds, the server takes time to initialize and cons
 - **Repeatable Release, Ship & Drift Check Runbook (`tools/ship.py`)**:
   - **Check drift anytime**: `python3 tools/ship.py status` (use `--strict` for non-zero exit on production drift) inspects git `main`, local `bike-routes.pmtiles` vs `backend/data_bundle.json` & `cloudflare/wrangler.toml`, GitHub data/app releases, live Cloudflare Edge (`/edge-health`), live `lockdev-apps` (`/api/config`), local Docker (`:8081`), and iOS Simulator/device DerivedData freshness vs latest `ios/` commit.
   - **When tiles or map styles change**:
-    1. Rebuild tiles (`backend/build_tiles.py`) and publish the data bundle (`python3 tools/data_bundle.py publish --version <YYYY-MM-DD-vN> --manifest backend/data_bundle.json`).
-    2. Sync Cloudflare styles & version (`python3 cloudflare/build_styles.py --write && python3 cloudflare/build_styles.py --check`).
+    1. Rebuild tiles (`backend/build_tiles.py`). For tile-only updates (unchanged OSM/GIS JSONs), pack a standalone ~2.3 MiB PMTiles override instead of repacking the 118 MiB `.tar.zst`:
+       ```bash
+       python3 tools/data_bundle.py pack-tiles --version <YYYY-MM-DD-vN> --manifest backend/data_bundle.json
+       # Then publish the printed `gh release create bike-tiles-<YYYY-MM-DD-vN> ...` command
+       ```
+       (Use `python3 tools/data_bundle.py pack --tag front-range-data-<YYYY-MM-DD-vN>` only when OSM/GIS/elevation source datasets changed.)
+    2. Sync Cloudflare styles & version (`python3 cloudflare/build_styles.py && python3 cloudflare/build_styles.py --check`).
     3. Commit, open PR, wait for CI, and merge to `main`.
   - **Ship pushed `main` to production (both targets + live verification)**:
     ```bash
     python3 tools/ship.py deploy              # Cloudflare Edge (R2 + Worker) + lockdev-apps (release.yml + deploy-apps.yml) + live checks
+    python3 tools/ship.py deploy --auto       # Ship Edge, and auto-skip lockdev-apps when only Edge/tiles/styles/docs/iOS changed since last apps deploy
+    python3 tools/ship.py deploy --edge-only  # Alias for --skip-apps: deploy Cloudflare Edge only (~20s)
     python3 tools/ship.py deploy --local --sim # Also rebuild local Docker (:8081) and build/install/launch iPhone 17 Pro Simulator
     ```
     `tools/ship.py deploy` deploys Cloudflare Edge from a clean detached `git worktree` of `origin/main` (fetching the SHA-256 verified data bundle if local disk differs), so uncommitted files in your working tree never leak into production.
