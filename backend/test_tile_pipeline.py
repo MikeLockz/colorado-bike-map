@@ -1,0 +1,584 @@
+"""Deterministic unit tests for the modular vector-tile pipeline and hybrid GIS-to-OSM conflation."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import tempfile
+import unittest
+
+import build_tiles
+import tile_generalization
+from tile_pipeline import (
+    STAGE_DUMP_FILENAMES,
+    STAGE_ORDER,
+    gis_hygiene,
+    ingest_gis,
+    osm_conflation,
+    overview_optimize,
+    overview_select,
+    run_pipeline,
+)
+from tile_pipeline.common import point_distance_m, polyline_length_m
+
+# Reference origin in Boulder, CO (40.015 N, 105.250 W)
+LAT0 = 40.015
+LON0 = -105.250
+M_PER_DEG_LAT = 110540.0
+M_PER_DEG_LON = 111320.0 * math.cos(math.radians(LAT0))
+
+
+def _pt(x_m: float, y_m: float) -> list[float]:
+    """Convert local meters (east, north) from origin into [lon, lat]."""
+    return [LON0 + x_m / M_PER_DEG_LON, LAT0 + y_m / M_PER_DEG_LAT]
+
+
+def _make_feature(
+    pts_m: list[tuple[float, float]],
+    *,
+    route_category: str = "lanes",
+    path_subtype: str = "",
+    facility_type: str = "On-Street Bike Lane",
+    name: str = "Test Corridor",
+    label_name: str = "",
+    featured_route: str = "",
+    featured_tier: str = "",
+    featured_color: str = "",
+    bike_tier: int = 3,
+    source_region: str = "boulder",
+    is_atc: bool = False,
+    is_spur: bool = False,
+    daily_bikes: int = 0,
+    width_ft: float = 0.0,
+    osm_network: str = "",
+    minzoom: int | None = None,
+) -> dict:
+    feat = {
+        "type": "Feature",
+        "properties": {
+            "route_category": route_category,
+            "FACILITYTYPE": facility_type,
+            "name": name,
+            "path_subtype": path_subtype,
+            "label_name": label_name,
+            "featured_route": featured_route,
+            "featured_tier": featured_tier,
+            "featured_color": featured_color,
+            "bike_tier": bike_tier,
+            "is_atc": is_atc,
+            "is_spur": is_spur,
+            "osm_network": osm_network,
+            "daily_bikes": daily_bikes,
+            "width_ft": width_ft,
+            "source_region": source_region,
+        },
+        "geometry": {
+            "type": "LineString",
+            "coordinates": [_pt(x, y) for x, y in pts_m],
+        },
+    }
+    if minzoom is not None:
+        feat["tippecanoe"] = {"layer": "bike_routes", "minzoom": minzoom}
+    return feat
+
+
+def _make_osm(nodes_m: dict[int, tuple[float, float]], ways: list[tuple[int, list[int], dict]]) -> dict:
+    elements = []
+    for nid, (x_m, y_m) in nodes_m.items():
+        lon, lat = _pt(x_m, y_m)
+        elements.append({"type": "node", "id": nid, "lon": lon, "lat": lat})
+    for wid, nds, tags in ways:
+        elements.append({"type": "way", "id": wid, "nodes": nds, "tags": tags})
+    return {"elements": elements}
+
+
+class PipelineRunnerTests(unittest.TestCase):
+    def _sample_fc(self) -> dict:
+        return {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 0), (300, 0)], route_category="lanes", bike_tier=3, label_name="Pearl St"),
+                _make_feature([(0, 12), (300, 12)], route_category="lanes", bike_tier=3, label_name="Pearl St"),
+                _make_feature([(0, 100), (250, 100)], route_category="paths", path_subtype="paved", bike_tier=2, label_name="Creek Path"),
+            ],
+        }
+
+    def test_skip_stage_only_stages_dump_stages_and_zero_input_mutation(self):
+        fc = self._sample_fc()
+        snapshot = copy.deepcopy(fc)
+        osm = _make_osm(
+            {1: (0, 6), 2: (300, 6)},
+            [(10, [1, 2], {"highway": "secondary"})],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_fc, summary = run_pipeline(
+                fc,
+                source="osm_conflated",
+                skip_stages=["compile_pmtiles"],
+                global_config={"osm_data": osm, "min_zoom": 8, "max_zoom": 15},
+                stage_configs={"overview_optimize": {"max_rounds": 4}},
+                dump_stages_dir=tmpdir,
+            )
+
+            # Input must never be mutated
+            self.assertEqual(fc, snapshot)
+            self.assertEqual(summary["source"], "osm_conflated")
+            self.assertIn("pipeline_summary.json", os.listdir(tmpdir))
+            for stage_name, dump_name in STAGE_DUMP_FILENAMES.items():
+                self.assertTrue(
+                    os.path.isfile(os.path.join(tmpdir, dump_name)),
+                    f"Missing dump file {dump_name} for {stage_name}",
+                )
+
+            # Verify stage config override recorded
+            opt_rec = next(s for s in summary["stages"] if s["stage"] == "overview_optimize")
+            self.assertEqual(opt_rec["status"], "completed")
+            self.assertEqual(opt_rec["config"]["max_rounds"], 4)
+            self.assertGreater(len(out_fc["features"]), 0)
+
+    def test_source_gis_skips_conflation_and_only_stages_works(self):
+        fc = self._sample_fc()
+        out_fc, summary = run_pipeline(
+            fc,
+            source="gis",
+            only_stages=["ingest_gis", "gis_hygiene", "conflate_gis_to_osm"],
+        )
+        self.assertEqual(summary["active_stages"], ["ingest_gis", "gis_hygiene"])
+        confl_rec = next(s for s in summary["stages"] if s["stage"] == "conflate_gis_to_osm")
+        self.assertEqual(confl_rec["status"], "skipped")
+        self.assertEqual(len(out_fc["features"]), 3)
+
+        with self.assertRaises(ValueError):
+            run_pipeline(fc, skip_stages=["nonexistent_stage"])
+        with self.assertRaises(ValueError):
+            run_pipeline(fc, only_stages=["bogus"])
+        with self.assertRaises(ValueError):
+            run_pipeline(fc, source="invalid_source")
+
+    def test_overview_select_plus_optimize_matches_legacy_generalization(self):
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 0), (500, 0)], route_category="lanes", bike_tier=3, minzoom=12),
+                _make_feature([(0, 14), (500, 14)], route_category="paths", path_subtype="sidepath", bike_tier=3, minzoom=12),
+                _make_feature([(500, 0), (500, 300)], route_category="paths", path_subtype="paved", bike_tier=2, minzoom=10),
+            ],
+        }
+        legacy = tile_generalization.apply_multiscale_corridor_generalization(copy.deepcopy(fc))
+        s4, _ = overview_select.run(fc, {"min_zoom": 8, "max_zoom": 15})
+        s5, _ = overview_optimize.run(s4, {"min_zoom": 8, "max_zoom": 15})
+
+        self.assertEqual(len(s5["features"]), len(legacy["features"]))
+        for f_new, f_old in zip(s5["features"], legacy["features"]):
+            self.assertEqual(f_new["tippecanoe"]["minzoom"], f_old["tippecanoe"]["minzoom"])
+            self.assertEqual(f_new["geometry"], f_old["geometry"])
+
+    def test_build_tiles_cli_input_geojson_and_dump_stages(self):
+        fc = self._sample_fc()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_path = os.path.join(tmpdir, "01_in.geojson")
+            out_path = os.path.join(tmpdir, "out.geojson")
+            dump_dir = os.path.join(tmpdir, "stages")
+            with open(in_path, "w", encoding="utf-8") as handle:
+                json.dump(fc, handle)
+
+            rc = build_tiles.main([
+                "--input-geojson", in_path,
+                "--source", "gis",
+                "--skip-stage", "overview_optimize",
+                "--dump-stages", dump_dir,
+                "--export-geojson", out_path,
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.isfile(out_path))
+            self.assertTrue(os.path.isfile(os.path.join(dump_dir, "01_ingest_gis.geojson")))
+            self.assertTrue(os.path.isfile(os.path.join(dump_dir, "02_gis_hygiene.geojson")))
+            self.assertFalse(os.path.isfile(os.path.join(dump_dir, "03_conflate_gis_to_osm.geojson")))
+            self.assertTrue(os.path.isfile(os.path.join(dump_dir, "04_overview_select.geojson")))
+            self.assertFalse(os.path.isfile(os.path.join(dump_dir, "05_overview_optimize.geojson")))
+            self.assertTrue(os.path.isfile(os.path.join(dump_dir, "pipeline_summary.json")))
+
+
+class GisHygieneTests(unittest.TestCase):
+    def test_junk_labels_hairpins_exact_dupes_and_slivers(self):
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                # 1. Junk <Null> label + 180-deg hairpin spike (0->100->130->100->200)
+                _make_feature(
+                    [(0, 0), (100, 0), (130, 0.2), (100, 0), (200, 0)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    label_name="<Null>",
+                    name="N/A",
+                    source_region="boulder",
+                ),
+                # 2. Exact duplicate (reversed!) with lower-authority agency & a valid trail label
+                _make_feature(
+                    [(200, 0), (100, 0), (0, 0)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    label_name="Coal Creek Trail",
+                    name="Coal Creek Trail",
+                    source_region="drcog",
+                ),
+                # 3. Non-bridging 1.2 m isolated sliver (must drop)
+                _make_feature([(500, 500), (501.2, 500)], route_category="lanes"),
+                # 4. Two longer lines separated by 1.5 m bridged by a 1.5 m sliver (must keep!)
+                _make_feature([(0, 200), (50, 200)], route_category="lanes"),
+                _make_feature([(50, 200), (51.5, 200)], route_category="lanes"),
+                _make_feature([(51.5, 200), (120, 200)], route_category="lanes"),
+            ],
+        }
+        snapshot = copy.deepcopy(fc)
+        out, stats = gis_hygiene.run(fc)
+
+        # Input untouched
+        self.assertEqual(fc, snapshot)
+        # Junk label stripped, hairpins unfolded, exact dupe dropped, non-bridging sliver dropped, bridging sliver kept
+        self.assertGreaterEqual(stats["junk_labels_stripped"], 1)
+        self.assertGreaterEqual(stats["hairpins_unfolded"], 1)
+        self.assertEqual(stats["dropped_exact_duplicates"], 1)
+        self.assertEqual(stats["dropped_slivers"], 1)
+        self.assertEqual(stats["kept_bridging_slivers"], 1)
+        self.assertEqual(len(out["features"]), 4)
+
+        # Surviving deduped trail keeps higher authority (boulder) + merged clean label (Coal Creek Trail)
+        trail = out["features"][0]
+        self.assertEqual(trail["properties"]["source_region"], "boulder")
+        self.assertEqual(trail["properties"]["label_name"], "Coal Creek Trail")
+        self.assertLessEqual(len(trail["geometry"]["coordinates"]), 3)
+
+
+class OsmConflationTests(unittest.TestCase):
+    def test_dual_curb_bike_lanes_collapse_to_single_osm_centerline(self):
+        # Single OSM road centerline y=0 from x=0..200 with cross-street at x=100
+        osm = _make_osm(
+            {1: (0, 0), 2: (100, 0), 3: (200, 0), 4: (100, -80), 5: (100, 80)},
+            [
+                (10, [1, 2, 3], {"highway": "secondary", "name": "Broadway"}),
+                (11, [4, 2, 5], {"highway": "tertiary", "name": "Cross St"}),
+            ],
+        )
+        # Dual curb bike lanes at y=+7m and y=-7m
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 7), (200, 7)], route_category="lanes", label_name="Broadway", bike_tier=3),
+                _make_feature([(200, -7), (0, -7)], route_category="lanes", label_name="Broadway", bike_tier=3),
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(stats["gis_full_matched"], 2)
+        # Both curb lanes collapsed onto ONE clean centerline corridor (coalesced across degree-2 bike node 2!)
+        self.assertEqual(len(out["features"]), 1)
+        coords = out["features"][0]["geometry"]["coordinates"]
+        # All coordinates lie on the OSM road centerline (y == LAT0)
+        for _lon, lat in coords:
+            self.assertAlmostEqual(lat, LAT0, places=6)
+        self.assertAlmostEqual(polyline_length_m(coords), 200.0, delta=1.0)
+
+    def test_overlapping_drcog_broomfield_cotrex_seam_merges_with_authority_precedence(self):
+        osm = _make_osm(
+            {1: (0, 0), 2: (150, 0)},
+            [(10, [1, 2], {"highway": "cycleway"})],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature(
+                    [(0, 2), (150, 2)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    source_region="cotrex",
+                    label_name="Regional Greenway Trail",
+                    bike_tier=3,
+                ),
+                _make_feature(
+                    [(0, -2), (150, -2)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    source_region="drcog",
+                    label_name="Big Dry Creek Trail",
+                    bike_tier=2,
+                ),
+                _make_feature(
+                    [(0, 0), (150, 0)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    source_region="broomfield",
+                    label_name="Big Dry Creek Trail",
+                    bike_tier=2,
+                ),
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(len(out["features"]), 1)
+        self.assertGreaterEqual(stats["agency_overlap_merges"], 2)
+        props = out["features"][0]["properties"]
+        self.assertEqual(props["source_region"], "broomfield")
+        self.assertEqual(props["bike_tier"], 2)
+        self.assertIn("Big Dry Creek Trail", props["label_name"])
+
+    def test_short_of_intersection_extends_to_osm_node(self):
+        # OSM block 0..200 with intersection node 2 at x=200 (deg 3)
+        osm = _make_osm(
+            {1: (0, 0), 2: (200, 0), 3: (300, 0), 4: (200, 100)},
+            [
+                (10, [1, 2, 3], {"highway": "secondary"}),
+                (11, [2, 4], {"highway": "residential"}),
+            ],
+        )
+        # GIS lane covers 0..180 (stops 20 m <= 30 m short of intersection node 2)
+        fc = {
+            "type": "FeatureCollection",
+            "features": [_make_feature([(0, 3), (180, 3)], route_category="lanes")],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(len(out["features"]), 1)
+        self.assertGreaterEqual(stats["extended_to_osm_node"], 1)
+        coords = out["features"][0]["geometry"]["coordinates"]
+        end_pt = coords[-1]
+        node2_pt = _pt(200, 0)
+        self.assertLess(point_distance_m(end_pt[0], end_pt[1], node2_pt[0], node2_pt[1]), 0.1)
+
+    def test_genuine_midblock_termination_splits_osm_edge_honestly(self):
+        # Single long OSM block 0..200 between two intersections
+        osm = _make_osm(
+            {1: (0, 0), 2: (200, 0), 3: (0, 80), 4: (200, 80)},
+            [
+                (10, [1, 2], {"highway": "secondary"}),
+                (11, [1, 3], {"highway": "residential"}),
+                (12, [2, 4], {"highway": "residential"}),
+            ],
+        )
+        # GIS lane genuinely stops mid-block at x=90 (110 m > 30 m from node 2)
+        fc = {
+            "type": "FeatureCollection",
+            "features": [_make_feature([(0, 2), (90, 2)], route_category="lanes")],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(len(out["features"]), 1)
+        self.assertEqual(stats["midblock_splits"], 1)
+        coords = out["features"][0]["geometry"]["coordinates"]
+        self.assertAlmostEqual(polyline_length_m(coords), 90.0, delta=2.0)
+        end_pt = coords[-1]
+        node2_pt = _pt(200, 0)
+        self.assertGreater(point_distance_m(end_pt[0], end_pt[1], node2_pt[0], node2_pt[1]), 100.0)
+
+    def test_intersection_gap_bridging_up_to_55m_and_not_over_55m(self):
+        # 2-edge intersection crossing totaling 40 m (20 m + 20 m) MUST bridge
+        osm_short = _make_osm(
+            {
+                1: (0, 0), 2: (100, 0), 3: (120, 0), 4: (140, 0), 5: (240, 0),
+                10: (120, -60), 11: (120, 60),
+            },
+            [
+                (100, [1, 2], {"highway": "secondary"}),
+                (101, [2, 3, 4], {"highway": "secondary"}),
+                (102, [4, 5], {"highway": "secondary"}),
+                (103, [10, 3, 11], {"highway": "tertiary"}),
+            ],
+        )
+        fc_short = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 0), (100, 0)], route_category="lanes", bike_tier=3),
+                _make_feature([(140, 0), (240, 0)], route_category="lanes", bike_tier=3),
+            ],
+        }
+        out_short, stats_short = osm_conflation.run(fc_short, {"osm_data": osm_short})
+        self.assertEqual(stats_short["intersection_gaps_bridged"], 1)
+        self.assertEqual(stats_short["bridged_osm_edges"], 2)
+        total_km = sum(polyline_length_m(f["geometry"]["coordinates"]) for f in out_short["features"])
+        self.assertAlmostEqual(total_km, 240.0, delta=1.5)
+
+        # 80 m gap (> 55 m) MUST NOT bridge
+        osm_long = _make_osm(
+            {1: (0, 0), 2: (100, 0), 3: (180, 0), 4: (280, 0), 10: (100, 50), 11: (180, 50)},
+            [
+                (100, [1, 2, 3, 4], {"highway": "secondary"}),
+                (101, [2, 10], {"highway": "residential"}),
+                (102, [3, 11], {"highway": "residential"}),
+            ],
+        )
+        fc_long = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 0), (100, 0)], route_category="lanes", bike_tier=3),
+                _make_feature([(180, 0), (280, 0)], route_category="lanes", bike_tier=3),
+            ],
+        }
+        out_long, stats_long = osm_conflation.run(fc_long, {"osm_data": osm_long})
+        self.assertEqual(stats_long.get("intersection_gaps_bridged", 0), 0)
+        self.assertEqual(len(out_long["features"]), 2)
+
+    def test_unmatched_gis_trail_preserved_and_snapped_respecting_layer(self):
+        # Ground-level OSM path with node 2 at (100, 0), plus an overpass bridge (layer=1) node 10 at (100, 2)
+        osm = _make_osm(
+            {
+                1: (100, -100), 2: (100, 0), 3: (100, 100),
+                10: (100, 2), 11: (100, 120),
+            },
+            [
+                (50, [1, 2, 3], {"highway": "cycleway"}),
+                (51, [10, 11], {"highway": "cycleway", "bridge": "yes", "layer": "1"}),
+            ],
+        )
+        # Unmatched GIS trail running east-west, ending at (90, 0) (10 m <= 15 m from ground node 2)
+        # and an existing matched north-south trail on way 50
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(100, -100), (100, 100)], route_category="paths", path_subtype="paved"),
+                _make_feature([(0, 0), (90, 0)], route_category="paths", path_subtype="paved", label_name="New Park Path"),
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(stats["gis_unmatched_full_fallback"], 1)
+        self.assertEqual(stats["fallback_endpoints_snapped"], 1)
+
+        fb = next(f for f in out["features"] if f["properties"]["label_name"] == "New Park Path")
+        end_pt = fb["geometry"]["coordinates"][-1]
+        node2_pt = _pt(100, 0)
+        self.assertLess(point_distance_m(end_pt[0], end_pt[1], node2_pt[0], node2_pt[1]), 0.1)
+
+        # Now test layer mismatch: ONLY an overpass bridge (layer=1) exists near the ground trail -> MUST NOT snap!
+        osm_bridge_only = _make_osm(
+            {10: (100, 0), 11: (100, 100), 12: (200, 0)},
+            [
+                (51, [10, 11], {"highway": "cycleway", "bridge": "yes", "layer": "1"}),
+                (52, [10, 12], {"highway": "cycleway", "bridge": "yes", "layer": "1"}),
+            ],
+        )
+        fc_ground = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 0), (92, 0)], route_category="paths", path_subtype="paved", label_name="Ground Trail"),
+            ],
+        }
+        out_g, stats_g = osm_conflation.run(fc_ground, {"osm_data": osm_bridge_only})
+        self.assertEqual(stats_g.get("fallback_endpoints_snapped", 0), 0)
+        end_g = out_g["features"][0]["geometry"]["coordinates"][-1]
+        orig_end = _pt(92, 0)
+        self.assertLess(point_distance_m(end_g[0], end_g[1], orig_end[0], orig_end[1]), 0.1)
+
+    def test_offstreet_creek_path_never_collapses_onto_parallel_road(self):
+        # Only a parallel arterial OSM road at y=0 (no OSM off-street path mapped yet)
+        osm = _make_osm(
+            {1: (0, 0), 2: (300, 0)},
+            [(10, [1, 2], {"highway": "primary", "name": "Arapahoe Ave"})],
+        )
+        # Official separated creek path 12 m north of the road
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature(
+                    [(0, 12), (300, 12)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    label_name="Boulder Creek Path",
+                    featured_route="boulder-creek-path",
+                    bike_tier=1,
+                ),
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(stats.get("conflated_osm_features", 0), 0)
+        self.assertEqual(stats["gis_unmatched_full_fallback"], 1)
+        self.assertEqual(len(out["features"]), 1)
+        # Path stays at y=+12 m, NOT snapped down to y=0 road!
+        for _lon, lat in out["features"][0]["geometry"]["coordinates"]:
+            self.assertAlmostEqual((lat - LAT0) * M_PER_DEG_LAT, 12.0, delta=0.2)
+
+    def test_forbidden_highways_ignored_and_official_loops_preserved(self):
+        osm = _make_osm(
+            {1: (0, 0), 2: (200, 0), 3: (0, 50), 4: (200, 50)},
+            [
+                (10, [1, 2], {"highway": "motorway"}),
+                (11, [3, 4], {"highway": "trunk", "bicycle": "no"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 2), (200, 2)], route_category="lanes"),
+                _make_feature(
+                    [(0, 52), (200, 52)],
+                    route_category="featured",
+                    source_region="official_loop",
+                    featured_route="b180",
+                    label_name="B-180 Loop",
+                    bike_tier=1,
+                ),
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(stats["osm_ways_kept"], 0)
+        self.assertEqual(len(out["features"]), 2)
+
+    def test_short_under_10m_osm_edges_preserved_and_coalesced(self):
+        # Chain of short 4 m OSM edges (e.g. curved bridge/intersection micro-edges) must never be dropped
+        osm = _make_osm(
+            {
+                1: (0, 0), 2: (4, 0), 3: (8, 0), 4: (12, 0), 5: (16, 0), 6: (50, 0),
+                10: (4, 20), 11: (8, 20), 12: (12, 20), 13: (16, 20),
+            },
+            [
+                (100, [1, 2, 3, 4, 5, 6], {"highway": "cycleway"}),
+                (101, [2, 10], {"highway": "footway"}),
+                (102, [3, 11], {"highway": "footway"}),
+                (103, [4, 12], {"highway": "footway"}),
+                (104, [5, 13], {"highway": "footway"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature(
+                    [(0, 0), (50, 0)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    featured_route="us36_bikeway",
+                    label_name="US 36 Bikeway",
+                    bike_tier=1,
+                ),
+            ],
+        }
+        out, _stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(len(out["features"]), 1)
+        self.assertAlmostEqual(polyline_length_m(out["features"][0]["geometry"]["coordinates"]), 50.0, delta=0.5)
+
+    def test_corunning_distinct_featured_routes_both_preserved(self):
+        osm = _make_osm({1: (0, 0), 2: (200, 0)}, [(10, [1, 2], {"highway": "cycleway"})])
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature(
+                    [(0, 0), (200, 0)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    featured_route="big_dry_creek",
+                    label_name="Big Dry Creek Trail",
+                    bike_tier=1,
+                ),
+                _make_feature(
+                    [(0, 2), (200, 2)],
+                    route_category="paths",
+                    path_subtype="paved",
+                    featured_route="us36_bikeway",
+                    label_name="US 36 Bikeway",
+                    bike_tier=1,
+                ),
+            ],
+        }
+        out, _stats = osm_conflation.run(fc, {"osm_data": osm})
+        slugs = {f["properties"]["featured_route"] for f in out["features"]}
+        self.assertEqual(slugs, {"big_dry_creek", "us36_bikeway"})
+
+
+if __name__ == "__main__":
+    unittest.main()

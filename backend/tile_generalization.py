@@ -720,6 +720,7 @@ def apply_multiscale_corridor_generalization(
     stub_radius_m=36.0,
     dedupe_roadside_corridors=False,
     orphan_max_len_m=220.0,
+    run_optimizer=True,
     return_stats=False,
 ):
     """Assign zoom-tiered minzooms to parallel bike corridors without deleting geometry.
@@ -1685,15 +1686,16 @@ def apply_multiscale_corridor_generalization(
     # Runs coordinated block moves (featured & general bridges, T-junction reconnects,
     # cross-street side-flip swaps, stranded island resolution, parallel-double guards,
     # whisker & barber-pole cleanup) to fixed-point convergence under a single objective.
-    opt_stats = optimize_minzoom_assignments(
-        emitted,
-        emitted_orig_base_z,
-        floor_z=floor_z,
-        ceil_z=ceil_z,
-        max_rounds=10,
-    )
-    for k, v in opt_stats.items():
-        stats[k] += v
+    if run_optimizer:
+        opt_stats = optimize_minzoom_assignments(
+            emitted,
+            emitted_orig_base_z,
+            floor_z=floor_z,
+            ceil_z=ceil_z,
+            max_rounds=10,
+        )
+        for k, v in opt_stats.items():
+            stats[k] += v
 
     # Restore original draw order so layer stacking (e.g. loops above trails) stays deterministic.
     combined = emitted + passthrough
