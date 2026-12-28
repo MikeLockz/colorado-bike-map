@@ -1457,6 +1457,279 @@
       }
     },
     {
+      "id": "road-markings-crosswalk",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "road_markings",
+      "minzoom": 16.5,
+      "filter": [
+        "==",
+        [
+          "get",
+          "mark_kind"
+        ],
+        "crosswalk"
+      ],
+      "layout": {
+        "line-cap": "butt",
+        "line-join": "miter"
+      },
+      "paint": {
+        "line-color": "#64748b",
+        "line-dasharray": [
+          0.35,
+          0.35
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "exponential",
+            2
+          ],
+          [
+            "zoom"
+          ],
+          17,
+          2.6,
+          18,
+          5.2,
+          19,
+          10.4,
+          20,
+          20.8
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          16.8,
+          0.0,
+          17.6,
+          0.44
+        ]
+      }
+    },
+    {
+      "id": "road-markings-center-yellow",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "road_markings",
+      "minzoom": 16.5,
+      "filter": [
+        "==",
+        [
+          "get",
+          "mark_kind"
+        ],
+        "center_yellow"
+      ],
+      "layout": {
+        "line-cap": "butt",
+        "line-join": "round"
+      },
+      "paint": {
+        "line-color": "#d9a441",
+        "line-width": [
+          "interpolate",
+          [
+            "exponential",
+            2
+          ],
+          [
+            "zoom"
+          ],
+          17,
+          0.65,
+          18,
+          0.95,
+          19,
+          1.4,
+          20,
+          2.2
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          16.5,
+          0.0,
+          17.4,
+          0.65
+        ]
+      }
+    },
+    {
+      "id": "road-markings-lane-dash",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "road_markings",
+      "minzoom": 16.8,
+      "filter": [
+        "==",
+        [
+          "get",
+          "mark_kind"
+        ],
+        "lane_dash"
+      ],
+      "layout": {
+        "line-cap": "butt",
+        "line-join": "round"
+      },
+      "paint": {
+        "line-color": "#94a3b8",
+        "line-dasharray": [
+          4.5,
+          6.5
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "exponential",
+            2
+          ],
+          [
+            "zoom"
+          ],
+          17,
+          0.6,
+          18,
+          0.9,
+          19,
+          1.35,
+          20,
+          2.1
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          16.8,
+          0.0,
+          17.6,
+          0.5
+        ]
+      }
+    },
+    {
+      "id": "road-markings-lane-solid",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "road_markings",
+      "minzoom": 16.8,
+      "filter": [
+        "==",
+        [
+          "get",
+          "mark_kind"
+        ],
+        "lane_solid"
+      ],
+      "layout": {
+        "line-cap": "butt",
+        "line-join": "round"
+      },
+      "paint": {
+        "line-color": "#cbd5e1",
+        "line-width": [
+          "interpolate",
+          [
+            "exponential",
+            2
+          ],
+          [
+            "zoom"
+          ],
+          17,
+          0.65,
+          18,
+          0.95,
+          19,
+          1.45,
+          20,
+          2.2
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          16.8,
+          0.0,
+          17.6,
+          0.58
+        ]
+      }
+    },
+    {
+      "id": "road-markings-turn-arrow",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "road_markings",
+      "minzoom": 17,
+      "filter": [
+        "==",
+        [
+          "get",
+          "mark_kind"
+        ],
+        "turn_arrow"
+      ],
+      "layout": {
+        "line-cap": "round",
+        "line-join": "round"
+      },
+      "paint": {
+        "line-color": "#cbd5e1",
+        "line-width": [
+          "interpolate",
+          [
+            "exponential",
+            2
+          ],
+          [
+            "zoom"
+          ],
+          17,
+          0.85,
+          18,
+          1.35,
+          19,
+          2.3,
+          20,
+          4.0
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          17.0,
+          0.0,
+          17.8,
+          0.78
+        ]
+      }
+    },
+    {
       "id": "road_oneway",
       "type": "symbol",
       "source": "openmaptiles",
@@ -1492,7 +1765,21 @@
         "symbol-spacing": 200
       },
       "paint": {
-        "icon-opacity": 0.5
+        "icon-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          0.5,
+          17.2,
+          0.42,
+          18.2,
+          0.16
+        ]
       }
     },
     {
@@ -1531,7 +1818,21 @@
         "symbol-spacing": 200
       },
       "paint": {
-        "icon-opacity": 0.5
+        "icon-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          0.5,
+          17.2,
+          0.42,
+          18.2,
+          0.16
+        ]
       }
     },
     {

@@ -423,6 +423,22 @@ class MapTilesEndpointTests(unittest.TestCase):
             self.assertGreater(layer_ids.index("road-pavement-curb"), layer_ids.index("highway_major_inner"))
             self.assertLess(layer_ids.index("road-pavement-median"), min(bike_line_indices))
 
+            # Verify Apple-Maps-style road markings sit above surveyed pavement and below bike routes
+            marking_ids = (
+                "road-markings-crosswalk",
+                "road-markings-center-yellow",
+                "road-markings-lane-dash",
+                "road-markings-lane-solid",
+                "road-markings-turn-arrow",
+            )
+            for mid in marking_ids:
+                self.assertIn(mid, layer_ids, f"{theme}:{mid}")
+                mlayer = layers[layer_ids.index(mid)]
+                self.assertEqual(mlayer["source"], "bike-routes")
+                self.assertEqual(mlayer["source-layer"], "road_markings")
+                self.assertGreater(layer_ids.index(mid), layer_ids.index("road-pavement-median"))
+                self.assertLess(layer_ids.index(mid), min(bike_line_indices))
+
             # Verify edge-offset expressions for dedicated/protected lanes and inline iconography
             lanes_layer = layers[layer_ids.index("bike-routes-lanes")]
             self.assertEqual(lanes_layer["paint"]["line-offset"][0], "interpolate")
