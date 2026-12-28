@@ -220,12 +220,20 @@ def _classify_osm_way(tags: dict) -> str | None:
 def _resolve_default_osm_files(region_id: str | None) -> list[str]:
     """Resolve cached OSM JSON files for ``region_id`` via graph_cache (stdlib-only)."""
     try:
-        from graph_cache import (
-            REGIONS,
-            UNIFIED_GRAPH_CONFIG,
-            UNIFIED_GRAPH_ID,
-            iter_configured_source_files,
-        )
+        try:
+            from graph_cache import (
+                REGIONS,
+                UNIFIED_GRAPH_CONFIG,
+                UNIFIED_GRAPH_ID,
+                iter_configured_source_files,
+            )
+        except ImportError:
+            from backend.graph_cache import (
+                REGIONS,
+                UNIFIED_GRAPH_CONFIG,
+                UNIFIED_GRAPH_ID,
+                iter_configured_source_files,
+            )
 
         target = region_id or UNIFIED_GRAPH_ID
         cfg = UNIFIED_GRAPH_CONFIG if target == UNIFIED_GRAPH_ID else REGIONS.get(target, UNIFIED_GRAPH_CONFIG)
@@ -526,6 +534,7 @@ class _OsmWayGraph:
         min_alignment: float,
         *,
         path_subtype: str = "",
+        expected_layer: int = 0,
         prev_edge_id: int | None = None,
         prev_hop1: set[int] | None = None,
         prev_hop2: set[int] | None = None,
@@ -579,11 +588,16 @@ class _OsmWayGraph:
                         elif prev_hop2 and eid in prev_hop2:
                             score -= 9.0
 
+                    # Prefer layer-compatible OSM ways when stacked ground/bridge/tunnel ways overlap
+                    if e.layer != expected_layer:
+                        score += 10.0
+
                     # Authority claim-gravity: pull overlapping lower-authority agency layers
-                    # (DRCOG/COTREX) onto the exact OSM edge already claimed by local city/county
-                    if claimed_edges and eid in claimed_edges:
+                    # (DRCOG/COTREX) onto the exact OSM edge already claimed by local city/county,
+                    # only when genuinely close (<= 12 m) so distinct parallel streets don't merge.
+                    if claimed_edges and eid in claimed_edges and perp <= 12.0:
                         score -= 6.0
-                    if featured_claimed_edges and eid in featured_claimed_edges:
+                    if featured_claimed_edges and eid in featured_claimed_edges and perp <= 12.0:
                         score -= 4.0
 
                     if way_class == "road" and e.is_link:
@@ -962,6 +976,7 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         prev_h1: set[int] | None = None
         prev_h2: set[int] | None = None
 
+        feat_layer = _fallback_layer(props)
         for idx, (mlon, mlat, tx, ty, _slen) in enumerate(samples):
             res = osm.match_sample(
                 mlon,
@@ -972,6 +987,7 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 max_dist_m,
                 min_alignment,
                 path_subtype=sub,
+                expected_layer=feat_layer,
                 prev_edge_id=prev_eid,
                 prev_hop1=prev_h1,
                 prev_hop2=prev_h2,
@@ -1089,9 +1105,11 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                     bridge_ids = osm.find_osm_path_within(
                         e_left, e_right, max_dist_m=max(max_bridge_gap_m, min(110.0, 1.5 * rlen + 15.0))
                     )
-                    if bridge_ids is not None:
-                        # Claim the 1-2 connecting OSM edges directly so the continuous GIS feature
-                        # stays 100% connected along OSM geometry!
+                    # If e_left == e_right or they share a node (bridge_ids == []) yet the GIS line
+                    # took a long unmatched interior excursion (>= eff_min_fb), keep that excursion
+                    # intact as a fallback instead of silently dropping it!
+                    preserve_excursion = bridge_ids is None or (len(bridge_ids) == 0 and rlen >= eff_min_fb)
+                    if not preserve_excursion:
                         for beid in bridge_ids:
                             bedge = osm.edges[beid]
                             edge_claims[beid].append((0.0, bedge.length_m, props, gis_total_len))
@@ -1567,8 +1585,9 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             _register_span_endpoints(beid, sp_b)
             stats["tj_osm_bridges"] += 1
 
-    # 4c. Prune spurious short (< 32 m) conflation-induced dangling OSM whiskers created
-    #     from grazing matches of much longer (> 60 m) GIS corridors
+    # 4c. Prune spurious short (< 32 m) conflation-induced full-edge dangling OSM whiskers
+    #     created from grazing matches of much longer (> 60 m) GIS corridors, while preserving
+    #     genuine mid-block splits (where the official GIS facility ended mid-block).
     for eid in list(spans_by_edge.keys()):
         edge = osm.edges[eid]
         kept_list = []
@@ -1576,6 +1595,7 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             sp_len = sp["s1"] - sp["s0"]
             if (
                 not sp["bridged"]
+                and sp["full_edge"]
                 and sp_len < 32.0
                 and sp["max_gis_len"] > 60.0
                 and not str(sp["props"].get("featured_route") or "").strip()

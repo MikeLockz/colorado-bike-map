@@ -6,7 +6,10 @@ with uniform contract ``(geojson: dict, config: dict) -> tuple[dict, dict]`` and
 
 from __future__ import annotations
 
-from tile_generalization import apply_multiscale_corridor_generalization
+try:
+    from tile_generalization import apply_multiscale_corridor_generalization
+except ImportError:
+    from backend.tile_generalization import apply_multiscale_corridor_generalization
 
 from .common import DEFAULT_LAYER_NAME, DEFAULT_MAX_ZOOM, DEFAULT_MIN_ZOOM, copy_geojson
 

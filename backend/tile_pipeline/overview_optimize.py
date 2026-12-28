@@ -6,7 +6,10 @@ Clean adapter over ``minzoom_optimizer.optimize_minzoom_assignments`` with unifo
 
 from __future__ import annotations
 
-from minzoom_optimizer import optimize_minzoom_assignments
+try:
+    from minzoom_optimizer import optimize_minzoom_assignments
+except ImportError:
+    from backend.minzoom_optimizer import optimize_minzoom_assignments
 
 from .common import (
     DEFAULT_LAYER_NAME,

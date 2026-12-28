@@ -425,12 +425,12 @@ def copy_feature(feat: dict) -> dict:
         if gtype == "LineString" and isinstance(coords, list):
             geom_copy = {
                 "type": "LineString",
-                "coordinates": [[float(p[0]), float(p[1])] for p in coords],
+                "coordinates": [[float(v) for v in p] for p in coords],
             }
         elif gtype == "MultiLineString" and isinstance(coords, list):
             geom_copy = {
                 "type": "MultiLineString",
-                "coordinates": [[[float(p[0]), float(p[1])] for p in line] for line in coords],
+                "coordinates": [[[float(v) for v in p] for p in line] for line in coords],
             }
         elif isinstance(coords, list):
             geom_copy = {"type": gtype, "coordinates": list(coords)}

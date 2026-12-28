@@ -120,7 +120,7 @@ def _sanitize_feature_labels(props: dict) -> tuple[bool, bool]:
     name_stripped = False
 
     raw_label = props.get("label_name")
-    if raw_label is not None and str(raw_label).strip() != "":
+    if raw_label is not None and str(raw_label) != "":
         cleaned_raw = " ".join(str(raw_label).strip().split())
         if is_junk_label(cleaned_raw):
             # Featured routes must not have an empty label_name
@@ -134,7 +134,7 @@ def _sanitize_feature_labels(props: dict) -> tuple[bool, bool]:
             props["label_name"] = cleaned_raw
 
     raw_name = props.get("name")
-    if raw_name is not None and str(raw_name).strip() != "":
+    if raw_name is not None and str(raw_name) != "":
         if is_junk_label(raw_name):
             cat = str(props.get("route_category") or "")
             if props.get("label_name"):

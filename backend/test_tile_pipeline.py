@@ -579,6 +579,77 @@ class OsmConflationTests(unittest.TestCase):
         slugs = {f["properties"]["featured_route"] for f in out["features"]}
         self.assertEqual(slugs, {"big_dry_creek", "us36_bikeway"})
 
+    def test_review_hardening_whitespace_stale_dumps_3d_layers_and_excursions(self):
+        # 1. Whitespace-only labels/names are cleaned & 3D elevation ordinates preserved
+        f3d = _make_feature([(0, 0), (100, 0)], route_category="paths", path_subtype="paved", label_name="   ", name="  ")
+        f3d["geometry"]["coordinates"] = [
+            [f3d["geometry"]["coordinates"][0][0], f3d["geometry"]["coordinates"][0][1], 1650.5],
+            [f3d["geometry"]["coordinates"][1][0], f3d["geometry"]["coordinates"][1][1], 1655.0],
+        ]
+        hyg_out, hyg_stats = gis_hygiene.run({"type": "FeatureCollection", "features": [f3d]})
+        self.assertEqual(hyg_stats["junk_labels_stripped"], 1)
+        self.assertEqual(hyg_out["features"][0]["properties"]["label_name"], "")
+        self.assertEqual(hyg_out["features"][0]["properties"]["name"], "Unnamed Path")
+
+        from tile_pipeline.common import copy_feature
+        copied_3d = copy_feature(f3d)
+        self.assertEqual(len(copied_3d["geometry"]["coordinates"][0]), 3)
+        self.assertAlmostEqual(copied_3d["geometry"]["coordinates"][0][2], 1650.5)
+
+        # 2. Stale stage dumps are removed when a subsequent run skips that stage, and
+        #    build_bike_routes_tiles returns None when compile_pmtiles is skipped
+        fc_small = {"type": "FeatureCollection", "features": [_make_feature([(0, 0), (100, 0)])]}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_path = os.path.join(tmpdir, "in.geojson")
+            with open(in_path, "w", encoding="utf-8") as handle:
+                json.dump(fc_small, handle)
+            dump_dir = os.path.join(tmpdir, "dumps")
+            os.makedirs(dump_dir, exist_ok=True)
+            stale_file = os.path.join(dump_dir, "03_conflate_gis_to_osm.geojson")
+            with open(stale_file, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            res = build_tiles.build_bike_routes_tiles(
+                output_path=os.path.join(tmpdir, "unused.pmtiles"),
+                input_geojson=in_path,
+                source="gis",
+                only_stages=["ingest_gis", "gis_hygiene"],
+                dump_stages_dir=dump_dir,
+            )
+            self.assertIsNone(res)
+            self.assertFalse(os.path.exists(stale_file))
+
+        # 3. Ground-level route prefers ground-level OSM road over stacked bridge (layer=1)
+        osm_stacked = _make_osm(
+            {1: (0, 0), 2: (200, 0), 3: (0, 2), 4: (200, 2)},
+            [
+                (10, [1, 2], {"highway": "secondary", "bridge": "yes", "layer": "1"}),
+                (11, [3, 4], {"highway": "secondary"}),
+            ],
+        )
+        fc_ground = {"type": "FeatureCollection", "features": [_make_feature([(0, 0.5), (200, 0.5)], route_category="lanes")]}
+        out_stacked, _ = osm_conflation.run(fc_ground, {"osm_data": osm_stacked})
+        self.assertEqual(len(out_stacked["features"]), 1)
+        # Should snap to ground road at y=2 m rather than closer bridge at y=0 m
+        avg_y = sum((p[1] - LAT0) * M_PER_DEG_LAT for p in out_stacked["features"][0]["geometry"]["coordinates"]) / 2
+        self.assertAlmostEqual(avg_y, 2.0, delta=0.2)
+
+        # 4. Long interior unmatched excursion (>= 25 m) off & back onto the same OSM edge is preserved
+        osm_single = _make_osm({1: (0, 0), 2: (300, 0)}, [(10, [1, 2], {"highway": "cycleway"})])
+        fc_excursion = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature(
+                    [(0, 0), (80, 0), (100, 40), (200, 40), (220, 0), (300, 0)],
+                    route_category="paths",
+                    path_subtype="paved",
+                )
+            ],
+        }
+        out_exc, stats_exc = osm_conflation.run(fc_excursion, {"osm_data": osm_single})
+        self.assertGreaterEqual(stats_exc.get("gis_interior_crossing_preserved", 0), 1)
+        total_len = sum(polyline_length_m(f["geometry"]["coordinates"]) for f in out_exc["features"])
+        self.assertGreater(total_len, 320.0)
+
 
 if __name__ == "__main__":
     unittest.main()

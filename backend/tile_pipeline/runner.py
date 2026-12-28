@@ -143,6 +143,10 @@ def run_pipeline(
     stage_records: list[dict] = []
     for stage_name in stage_order:
         if stage_name not in active_set:
+            if dump_stages_dir and stage_name in STAGE_DUMP_FILENAMES:
+                stale_path = os.path.join(dump_stages_dir, STAGE_DUMP_FILENAMES[stage_name])
+                if os.path.isfile(stale_path):
+                    os.unlink(stale_path)
             stage_records.append({
                 "stage": stage_name,
                 "status": "skipped",
