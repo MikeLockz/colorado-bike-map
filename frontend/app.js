@@ -328,6 +328,45 @@ let isViewingSharedRoute = false;
 let activeSharedWeightsOverride = null;
 let activeSharedOffsetsOverride = null;
 let currentSharePayload = null;
+let initialUrlMapView = null;
+
+function parseInitialMapViewFromUrl() {
+    try {
+        const params = new URLSearchParams(window.location.search);
+        const rawLat = params.get("lat");
+        const rawLon = params.get("lon") ?? params.get("lng");
+        const rawZoom = params.get("z") ?? params.get("zoom");
+        if (rawLat !== null && rawLon !== null) {
+            const lat = parseFloat(rawLat);
+            const lon = parseFloat(rawLon);
+            const zoom = rawZoom !== null ? parseFloat(rawZoom) : 14;
+            if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+                return {
+                    lat,
+                    lon,
+                    zoom: Number.isFinite(zoom) ? Math.min(20, Math.max(8, zoom)) : 14
+                };
+            }
+        }
+        const hash = (window.location.hash || "").replace(/^#/, "");
+        const m = hash.match(/^(\d+(?:\.\d+)?)\/(-?\d+(?:\.\d+)?)\/(-?\d+(?:\.\d+)?)$/);
+        if (m) {
+            const zoom = parseFloat(m[1]);
+            const lat = parseFloat(m[2]);
+            const lon = parseFloat(m[3]);
+            if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+                return {
+                    lat,
+                    lon,
+                    zoom: Number.isFinite(zoom) ? Math.min(20, Math.max(8, zoom)) : 14
+                };
+            }
+        }
+    } catch (_) {
+        // Ignore malformed URL parameters
+    }
+    return null;
+}
 
 
 // Initialize app when DOM loads
@@ -342,7 +381,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     hasIncomingSharedRoute = hasSharedRouteQueryParams();
     if (hasIncomingSharedRoute) {
         await loadIncomingSharedRouteFromUrl();
-    } else {
+    } else if (!initialUrlMapView) {
         initWelcomeModal();
     }
     initializeHistoryDetailControls();
@@ -503,14 +542,20 @@ async function loadBackendConfig() {
         // 4. Save presets and render active region presets
         allPresets = config.presets || [];
         const savedRegion = sessionStorage.getItem("active_routing_region");
-        const initialRegion = (savedRegion && regionsConfig[savedRegion]) ? savedRegion : defaultRegionId;
-        switchRegion(initialRegion, { manual: false });
+        const deepLinkRegion = initialUrlMapView ? getRegionForCoords(initialUrlMapView.lat, initialUrlMapView.lon) : null;
+        const initialRegion = (deepLinkRegion && regionsConfig[deepLinkRegion])
+            ? deepLinkRegion
+            : ((savedRegion && regionsConfig[savedRegion]) ? savedRegion : defaultRegionId);
+        switchRegion(initialRegion, { manual: false, preserveCamera: Boolean(initialUrlMapView) });
+        if (initialUrlMapView && map) {
+            map.jumpTo({ center: [initialUrlMapView.lon, initialUrlMapView.lat], zoom: initialUrlMapView.zoom });
+        }
 
         // Initialize sliders and listeners immediately so geolocation delays or stalls
         // on mobile browsers can never prevent UI controls from becoming interactive.
         initSliders();
         initEventListeners();
-        if (!(savedRegion && regionsConfig[savedRegion]) && !hasSharedRouteQueryParams()) {
+        if (!(savedRegion && regionsConfig[savedRegion]) && !hasSharedRouteQueryParams() && !initialUrlMapView) {
             initialRegionLookupPromise = selectInitialRegionFromLocation();
         }
         await loadRouteTuningProfiles();
@@ -1014,11 +1059,16 @@ function showBikeRouteInspectPopup(lngLat, props) {
 
 // Initialize MapLibre GL JS Map
 function initMap() {
+    initialUrlMapView = parseInitialMapViewFromUrl();
+    const initialCenter = initialUrlMapView
+        ? [initialUrlMapView.lon, initialUrlMapView.lat]
+        : [BOULDER_CO[1], BOULDER_CO[0]];
+    const initialZoom = initialUrlMapView ? initialUrlMapView.zoom : ZOOM_LEVEL;
     map = new maplibregl.Map({
         container: "map",
         style: getMapStyleUrl(currentMapTheme),
-        center: [BOULDER_CO[1], BOULDER_CO[0]],
-        zoom: ZOOM_LEVEL,
+        center: initialCenter,
+        zoom: initialZoom,
         maxZoom: 20,
         attributionControl: { compact: true }
     });
@@ -4006,7 +4056,7 @@ function selectInitialRegionFromLocation() {
     });
 }
 
-function switchRegion(regionId, { manual = false } = {}) {
+function switchRegion(regionId, { manual = false, preserveCamera = false } = {}) {
     if (!regionsConfig[regionId]) {
         if (unifiedRoutingEnabled && regionId === unifiedGraphId) {
             if (unifiedResourcesLoaded) {
@@ -4078,9 +4128,9 @@ function switchRegion(regionId, { manual = false } = {}) {
     // Render presets (in unified mode, all areas + cross-corridor routes are available)
     renderPresets(regionId);
     
-    // Fit bounds to region bbox
+    // Fit bounds to region bbox unless preserving an explicit deep-link camera view
     const bbox = regionsConfig[regionId].bbox; // [min_lat, min_lon, max_lat, max_lon]
-    if (map && Array.isArray(bbox) && bbox.length === 4) {
+    if (!preserveCamera && map && Array.isArray(bbox) && bbox.length === 4) {
         map.fitBounds(
             [[bbox[1], bbox[0]], [bbox[3], bbox[2]]],
             { padding: 24, duration: 500 }
