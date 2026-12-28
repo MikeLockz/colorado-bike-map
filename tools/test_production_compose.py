@@ -107,15 +107,29 @@ def main():
             assert backend_status('/internal/analytics-summary', {'Authorization':'Bearer '+disposable_analytics_token})==200, 'Analytics summary rejected valid token'
             if seed_dir is not None:
                 seed_dir.mkdir(parents=True, exist_ok=True)
-                uid, gid = str(os.getuid()), str(os.getgid())
-                exported = 0
-                for pattern in ('*.graph-cache.pkl', '*.graph-cache.bin'):
-                    for item in sorted((destination/'graphs').glob(pattern)):
-                        if item.is_file() and not item.is_symlink():
-                            run(['sudo','install','-o',uid,'-g',gid,'-m','644',str(item),str(seed_dir/item.name)])
-                            exported += 1
-                if exported:
-                    print(f'Exported {exported} verified graph cache file(s) to {seed_dir}')
+                export_script = (
+                    "import os, shutil, sys; from pathlib import Path; "
+                    "src, dst, uid, gid = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]); "
+                    "names = []; "
+                    "\nfor pat in ('*.graph-cache.pkl', '*.graph-cache.bin'):\n"
+                    "    for item in sorted(src.glob(pat)):\n"
+                    "        if item.is_file() and not item.is_symlink():\n"
+                    "            target = dst / item.name\n"
+                    "            shutil.copyfile(item, target)\n"
+                    "            os.chown(target, uid, gid)\n"
+                    "            os.chmod(target, 0o644)\n"
+                    "            names.append(item.name)\n"
+                    "print(len(names))"
+                )
+                exported = int(
+                    subprocess.check_output(
+                        ['sudo', 'python3', '-c', export_script, str(destination / 'graphs'), str(seed_dir), str(os.getuid()), str(os.getgid())],
+                        text=True,
+                        timeout=60,
+                    ).strip()
+                )
+                assert exported > 0, f'Expected verified graph cache files in {destination / "graphs"}, exported 0'
+                print(f'Exported {exported} verified graph cache file(s) to {seed_dir}')
         finally:
             # Avoid PocketBase logs: first-run administrative URLs contain tokens.
             run(compose+['ps','--all'])
