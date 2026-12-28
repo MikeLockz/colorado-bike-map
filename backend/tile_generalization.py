@@ -554,10 +554,8 @@ def deduplicate_corridor_sidepaths_and_dual_lanes(
         edge_nodes.append((u, v))
         adj[u].add(idx)
         adj[v].add(idx)
-        if u not in node_is_anchor:
-            node_is_anchor[u] = _is_near_anchor(coords[0])
-        if v not in node_is_anchor:
-            node_is_anchor[v] = _is_near_anchor(coords[-1])
+        node_is_anchor[u] = node_is_anchor.get(u, False) or _is_near_anchor(coords[0])
+        node_is_anchor[v] = node_is_anchor.get(v, False) or _is_near_anchor(coords[-1])
 
     peeled = set()
     deg = {node: len(edges) for node, edges in adj.items()}
@@ -1085,10 +1083,12 @@ def apply_multiscale_corridor_generalization(
             sp_node_inc[v].append((i, et))
             sp_adj[u].add(i)
             sp_adj[v].add(i)
-            if u not in sp_node_anchor:
-                sp_node_anchor[u] = _is_near_anchor_pt(coords[0], snap_m=20.0)
-            if v not in sp_node_anchor:
-                sp_node_anchor[v] = _is_near_anchor_pt(coords[-1], snap_m=20.0)
+            sp_node_anchor[u] = sp_node_anchor.get(u, False) or _is_near_anchor_pt(
+                coords[0], snap_m=20.0
+            )
+            sp_node_anchor[v] = sp_node_anchor.get(v, False) or _is_near_anchor_pt(
+                coords[-1], snap_m=20.0
+            )
 
         def _propagate_aligned_chain(seed_flags, align_dot=0.65):
             flags = list(seed_flags)
@@ -1127,25 +1127,84 @@ def apply_multiscale_corridor_generalization(
                 if sp_deg[other] == 1 and not sp_node_anchor.get(other, False):
                     peel_q.append(other)
 
+        def _line_touches_anchor(line_coords, snap_m=32.0):
+            if not anc_grid:
+                return False
+            sub_pts_a, _, _, _ = _subdivide_line(line_coords, sample_step_m=20.0)
+            return any(_is_near_anchor_pt(pt, snap_m=snap_m) for pt in sub_pts_a)
+
+        # Pre-identify disconnected short orphan sidepath components (<= orphan_max_len_m)
+        # before emitting into z<=14 suppression grids so an orphan can never hide a longer
+        # parallel sidewalk before Pass 2a defers the orphan itself.
+        sp_pre_orphan = [False] * n_sp
+        if anc_grid:
+            get_pre_orphan_node = _make_endpoint_snapper(snap_m=14.0)
+            po_adj = defaultdict(list)
+            po_meta = {}
+            for i, (_, _, coords, _, _, _, _, length_m) in enumerate(generic_sp_items):
+                u = get_pre_orphan_node(float(coords[0][0]), float(coords[0][1]))
+                v = get_pre_orphan_node(float(coords[-1][0]), float(coords[-1][1]))
+                po_meta[i] = (u, v, _line_touches_anchor(coords, snap_m=32.0), length_m)
+                po_adj[u].append(i)
+                po_adj[v].append(i)
+
+            po_visited = set()
+            for i in range(n_sp):
+                if i in po_visited:
+                    continue
+                comp = []
+                stack = [i]
+                po_visited.add(i)
+                has_anchor = False
+                tot_len = 0.0
+                while stack:
+                    cur = stack.pop()
+                    comp.append(cur)
+                    u, v, anc, ln = po_meta[cur]
+                    if anc:
+                        has_anchor = True
+                    tot_len += ln
+                    for nxt in po_adj[u] + po_adj[v]:
+                        if nxt not in po_visited:
+                            po_visited.add(nxt)
+                            stack.append(nxt)
+                if not has_anchor and tot_len <= orphan_max_len_m:
+                    for cur in comp:
+                        sp_pre_orphan[cur] = True
+
         sp_order = []
         for i, item in enumerate(generic_sp_items):
             orig_idx, feat, coords, base_z, tier, len_bucket, side_key, length_m = item
             sp_key = (
+                1 if sp_pre_orphan[i] else 0,
                 1 if sp_all_cov[i] else 0,
                 1 if sp_partial_split[i] else 0,
                 0 if sp_chain_collinear[i] else 1,
-                0 if sp_chain_offstreet[i] else 1,
                 1 if i in sp_peeled else 0,
+                0 if sp_chain_offstreet[i] else 1,
                 tier,
                 len_bucket,
                 side_key,
                 -length_m,
                 orig_idx,
             )
-            sp_order.append((sp_key, orig_idx, feat, coords, base_z))
+            sp_order.append((sp_key, i, orig_idx, feat, coords, base_z))
 
         sp_order.sort(key=lambda entry: entry[0])
-        for _, orig_idx, feat, coords, base_z in sp_order:
+        orphan_target_z = clamp_z(15)
+        for _, sp_idx, orig_idx, feat, coords, base_z in sp_order:
+            if sp_pre_orphan[sp_idx]:
+                base_tip = dict(feat.get("tippecanoe") or {})
+                base_tip["layer"] = base_tip.get("layer") or layer_name
+                f_out = {
+                    "type": "Feature",
+                    "properties": dict(feat.get("properties") or {}),
+                    "geometry": {"type": "LineString", "coordinates": coords},
+                    "tippecanoe": {**base_tip, "minzoom": max(base_z, orphan_target_z)},
+                }
+                emitted.append((orig_idx, 0, f_out))
+                stats["orphan_deferred_z15"] += 1
+                continue
             _emit_generalized_item(
                 orig_idx,
                 feat,
@@ -1157,7 +1216,7 @@ def apply_multiscale_corridor_generalization(
             )
 
     # Pass 2a: Defer short floating orphan generic-sidepath islands (<= orphan_max_len_m)
-    # left disconnected at z<=14 to z15+ instead of deleting them.
+    # left disconnected at z<=14 after parallel splitting to z15+ instead of deleting them.
     if anc_grid:
         surviving_sp_z14 = [
             e_idx
@@ -1173,9 +1232,8 @@ def apply_multiscale_corridor_generalization(
                 coords = emitted[e_idx][2]["geometry"]["coordinates"]
                 u = get_orphan_node(float(coords[0][0]), float(coords[0][1]))
                 v = get_orphan_node(float(coords[-1][0]), float(coords[-1][1]))
-                anchored = _is_near_anchor_pt(coords[0], snap_m=32.0) or _is_near_anchor_pt(
-                    coords[-1], snap_m=32.0
-                )
+                sub_pts_o, _, _, _ = _subdivide_line(coords, sample_step_m=20.0)
+                anchored = any(_is_near_anchor_pt(pt, snap_m=32.0) for pt in sub_pts_o)
                 o_meta[e_idx] = (u, v, anchored, polyline_length_m(coords))
                 o_adj[u].append(e_idx)
                 o_adj[v].append(e_idx)

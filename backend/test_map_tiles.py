@@ -983,6 +983,138 @@ class MultiscaleCorridorGeneralizationTests(unittest.TestCase):
         )
         self.assertAlmostEqual(out_total_len, orig_total_len, delta=1.0)
 
+    def test_short_sidepath_crossing_primary_interior_is_not_deferred_as_orphan(self):
+        # Primary N-S corridor crosses the interior midpoint of a 140 m E-W generic sidepath
+        # whose endpoints are each ~70 m away (> 32 m anchor radius).
+        primary_ns = self._feat(
+            [[-105.08000, 39.9200], [-105.08000, 39.9240]],
+            cat="lanes",
+            sub="",
+            tier=2,
+            name="Arterial Bike Lane",
+            label_name="Arterial Bike Lane",
+        )
+        crossing_sidepath = self._feat(
+            [[-105.08080, 39.9220], [-105.07920, 39.9220]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="Broomfield Trail Links",
+            label_name="",
+        )
+        out = tile_generalization.apply_multiscale_corridor_generalization(
+            {"type": "FeatureCollection", "features": [primary_ns, crossing_sidepath]}
+        )
+        sp = [f for f in out["features"] if f["properties"]["path_subtype"] == "sidepath"][0]
+        self.assertEqual(sp["tippecanoe"]["minzoom"], 12)
+
+    def test_preexisting_short_orphan_sidepath_cannot_hide_longer_parallel_sidewalk(self):
+        # Unrelated distant anchor enables orphan pass
+        distant_anchor = self._feat(
+            [[-105.09000, 39.9300], [-105.09000, 39.9320]],
+            cat="lanes",
+            sub="",
+            tier=2,
+            name="Distant Lane",
+            label_name="Distant Lane",
+        )
+        # Short disconnected 90 m north orphan (north side_key would normally sort ahead of south)
+        short_north_orphan = self._feat(
+            [[-105.07000, 39.92015], [-105.06895, 39.92015]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="North Orphan",
+            label_name="",
+        )
+        # Longer 350 m south sidewalk running parallel 16 m south
+        long_south_sidewalk = self._feat(
+            [[-105.07150, 39.92000], [-105.06740, 39.92000]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="Long South Sidewalk",
+            label_name="",
+        )
+        out = tile_generalization.apply_multiscale_corridor_generalization(
+            {
+                "type": "FeatureCollection",
+                "features": [distant_anchor, short_north_orphan, long_south_sidewalk],
+            }
+        )
+        north = [f for f in out["features"] if f["properties"]["name"] == "North Orphan"]
+        south = [f for f in out["features"] if f["properties"]["name"] == "Long South Sidewalk"]
+        # North orphan defers to z15; entire long south sidewalk stays unbroken at z12
+        self.assertTrue(all(f["tippecanoe"]["minzoom"] == 15 for f in north))
+        self.assertEqual(len(south), 1)
+        self.assertEqual(south[0]["tippecanoe"]["minzoom"], 12)
+
+    def test_snapped_node_anchor_is_independent_of_feature_order(self):
+        # Anchor lane at lon -105.08000; two connecting sidepaths snap at a shared node ~20 m east:
+        # seg_a ends at 21.5 m (> 20 m), seg_b starts at 18.0 m (< 20 m, within 5 m of seg_a).
+        west_lane = self._feat(
+            [[-105.08000, 39.9180], [-105.08000, 39.9220]],
+            cat="lanes",
+            sub="",
+            tier=2,
+            name="West Lane",
+            label_name="West Lane",
+        )
+        east_lane = self._feat(
+            [[-105.07500, 39.9180], [-105.07500, 39.9220]],
+            cat="lanes",
+            sub="",
+            tier=2,
+            name="East Lane",
+            label_name="East Lane",
+        )
+        south_a = self._feat(
+            [[-105.07975, 39.92000], [-105.07750, 39.92000]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="South A",
+            label_name="",
+        )
+        south_b = self._feat(
+            [[-105.07979, 39.92000], [-105.07750, 39.92000]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="South B",
+            label_name="",
+        )
+        # Continuation to east_lane so south chain is through-connected whenever west node is anchored
+        south_east = self._feat(
+            [[-105.07750, 39.92000], [-105.07510, 39.92000]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="South East",
+            label_name="",
+        )
+        north_dead_end = self._feat(
+            [[-105.07979, 39.92016], [-105.07700, 39.92016]],
+            cat="paths",
+            sub="sidepath",
+            tier=3,
+            name="North Dead End",
+            label_name="",
+        )
+        for pair in ([south_a, south_b], [south_b, south_a]):
+            out = tile_generalization.apply_multiscale_corridor_generalization(
+                {
+                    "type": "FeatureCollection",
+                    "features": [west_lane, east_lane, *pair, south_east, north_dead_end],
+                }
+            )
+            north_z14 = [
+                f
+                for f in out["features"]
+                if f["properties"]["name"] == "North Dead End" and f["tippecanoe"]["minzoom"] <= 14
+            ]
+            self.assertEqual(north_z14, [])
+
     def test_named_and_featured_sidepaths_next_to_bike_lanes_are_preserved(self):
         lane = self._feat(
             [[-105.03462, 39.9760], [-105.03462, 39.9785]],
