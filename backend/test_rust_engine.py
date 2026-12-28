@@ -594,6 +594,96 @@ class RustRoutingEngineTests(unittest.TestCase):
         self.assertEqual([s["type"] for s in r_res["segments"]], ["separated_path", "separated_path"])
         self.assertEqual([s["type"] for s in p_res["segments"]], ["separated_path", "separated_path"])
 
+    def test_layer_isolation_distinguishes_differently_named_crossings_and_keeps_bridge_junctions(self):
+        # 1. Two differently named secondary roads crossing at different layers MUST stay isolated.
+        # 2. A residential bridge (layer=1) terminating at a ground-level arterial junction MUST stay connected.
+        osm = {
+            "elements": [
+                # Ground-level arterial: Arterial Ave (secondary, layer=0) running W->E through nodes 1-2-3-4
+                {"type": "node", "id": 1, "lat": 40.0100, "lon": -105.2620},
+                {"type": "node", "id": 2, "lat": 40.0100, "lon": -105.2600},  # overpass crossing node
+                {"type": "node", "id": 3, "lat": 40.0100, "lon": -105.2580},  # local bridge T-junction node
+                {"type": "node", "id": 4, "lat": 40.0100, "lon": -105.2560},
+                # Overpass road: Overpass Blvd (secondary, layer=1) running S->N through nodes 5-2-6
+                {"type": "node", "id": 5, "lat": 40.0090, "lon": -105.2600},
+                {"type": "node", "id": 6, "lat": 40.0110, "lon": -105.2600},
+                # Local bridge ending at node 3 on Arterial Ave
+                {"type": "node", "id": 7, "lat": 40.0090, "lon": -105.2580},
+                # Ground connector closing loop so Overpass Blvd stays in the main SCC
+                {"type": "node", "id": 8, "lat": 40.0090, "lon": -105.2560},
+                {"type": "way", "id": 100, "nodes": [1, 2, 3, 4], "tags": {"highway": "secondary", "name": "Arterial Ave", "lanes": "2"}},
+                {"type": "way", "id": 101, "nodes": [5, 2, 6], "tags": {"highway": "secondary", "name": "Overpass Blvd", "bridge": "yes", "layer": "1", "lanes": "2"}},
+                {"type": "way", "id": 102, "nodes": [7, 3], "tags": {"highway": "residential", "name": "Creek Bridge St", "bridge": "yes", "layer": "1"}},
+                {"type": "way", "id": 103, "nodes": [5, 7, 8, 4], "tags": {"highway": "residential", "name": "South Connector"}},
+            ]
+        }
+        rust_g, py_g = self._build_both_python_and_rust(osm)
+        self.assertEqual(rust_g.number_of_nodes(), py_g.number_of_nodes())
+        self.assertEqual(rust_g.number_of_edges(), py_g.number_of_edges())
+        # Overpass Blvd must be isolated onto node "2_L1" rather than sharing ground node 2 with Arterial Ave
+        self.assertIn("2_L1", py_g.nodes)
+        self.assertNotIn(2, py_g.neighbors(5))
+        self.assertIn("2_L1", py_g.neighbors(5))
+        # Creek Bridge St terminates at node 3 on Arterial Ave, so it MUST connect directly to node 3
+        self.assertIn(3, py_g.neighbors(7))
+        self.assertNotIn("3_L1", py_g.nodes)
+
+    def test_unpaved_steep_singletrack_preserves_true_grade_while_paved_mup_caps_at_10pct(self):
+        from array import array
+        from elevation_grid import ElevationGrid, quantize_elevation_m
+
+        elev_path = os.path.join(self.tmpdir.name, "steep_singletrack.bin")
+        rows, cols = 4, 4
+        min_lat, min_lon = 40.0090, -105.2710
+        dlat, dlon = 0.0005, 0.0005
+        vals = []
+        for r in range(rows):
+            for c in range(cols):
+                # Steep rise (~4.8 m interpolated across 25.5 m edge -> ~18% grade on dirt, clamped to 10% on paved)
+                elev = 1600.0 if c < 2 else 1624.0
+                vals.append(quantize_elevation_m(elev))
+        ElevationGrid(rows, cols, min_lat, min_lon, dlat, dlon, 1000.0, 0.1, array("H", vals)).save(elev_path)
+
+        osm = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": 40.0093, "lon": -105.2707},
+                {"type": "node", "id": 2, "lat": 40.0093, "lon": -105.2704},
+                {"type": "node", "id": 3, "lat": 40.0096, "lon": -105.2707},
+                {"type": "node", "id": 4, "lat": 40.0096, "lon": -105.2704},
+                {"type": "way", "id": 500, "nodes": [1, 2], "tags": {"highway": "path", "bicycle": "yes", "surface": "dirt", "name": "Steep Foothill Singletrack"}},
+                {"type": "way", "id": 501, "nodes": [3, 4], "tags": {"highway": "cycleway", "surface": "asphalt", "name": "Paved Creek Path"}},
+                {"type": "way", "id": 502, "nodes": [1, 3], "tags": {"highway": "cycleway", "name": "West Link"}},
+                {"type": "way", "id": 503, "nodes": [2, 4], "tags": {"highway": "cycleway", "name": "East Link"}},
+            ]
+        }
+        rust_g, py_g = self._build_both_python_and_rust(osm, elev_path=elev_path)
+        self.assertEqual(rust_g.number_of_nodes(), py_g.number_of_nodes())
+        self.assertEqual(rust_g.number_of_edges(), py_g.number_of_edges())
+        # Steep dirt singletrack preserves > 10% true mountain grade, while paved MUP clamps <= 10%
+        self.assertGreater(abs(py_g[1][2]["grade_pct"]), 11.0)
+        self.assertLessEqual(abs(py_g[3][4]["grade_pct"]), 10.01)
+        pts = [(40.0093, -105.2707), (40.0093, -105.2704)]
+        r_res = router._compute_route_for_graph(rust_g, pts, dict(graph_cache.DEFAULT_WEIGHTS), router.UNIFIED_GRAPH_ID)
+        p_res = router._compute_route_for_graph(py_g, pts, dict(graph_cache.DEFAULT_WEIGHTS), router.UNIFIED_GRAPH_ID)
+        self.assertEqual(r_res["segments"][0]["grade_pct"], p_res["segments"][0]["grade_pct"])
+
+    def test_scc_pruned_crossings_are_excluded_from_rust_crossings(self):
+        osm = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": 40.0100, "lon": -105.2700},
+                {"type": "node", "id": 2, "lat": 40.0100, "lon": -105.2690, "tags": {"highway": "traffic_signals"}},
+                {"type": "node", "id": 3, "lat": 40.0100, "lon": -105.2680},
+                {"type": "node", "id": 4, "lat": 40.0100, "lon": -105.2670, "tags": {"highway": "traffic_signals"}},
+                {"type": "way", "id": 600, "nodes": [1, 2, 3], "tags": {"highway": "residential", "name": "Main St"}},
+                # One-way dead-end sink stub leading to crossing node 4 (pruned by SCC filter)
+                {"type": "way", "id": 601, "nodes": [3, 4], "tags": {"highway": "residential", "oneway": "yes", "name": "One-Way Trap"}},
+            ]
+        }
+        rust_g, _py_g = self._build_both_python_and_rust(osm)
+        crossing_ids = {c["id"] for c in rust_g.crossings()}
+        self.assertIn(2, crossing_ids)
+        self.assertNotIn(4, crossing_ids)
+
 
 class GolfPathAndPresetRegressionTests(unittest.TestCase):
     def test_python_classifier_blocks_golf_paths_and_allows_golf_club_drive(self):

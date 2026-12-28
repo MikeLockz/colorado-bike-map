@@ -9,6 +9,24 @@ pub fn is_non_roadway_highway(highway: &str) -> bool {
     )
 }
 
+pub fn is_unpaved_surface_tag(surface: &str) -> bool {
+    matches!(
+        surface,
+        "dirt"
+            | "gravel"
+            | "unpaved"
+            | "ground"
+            | "earth"
+            | "rock"
+            | "grass"
+            | "sand"
+            | "mud"
+            | "fine_gravel"
+            | "compacted"
+            | "woodchips"
+    )
+}
+
 pub fn parse_osm_layer(tags: &HashMap<String, String>) -> i32 {
     let raw = tag(tags, "layer").trim();
     if !raw.is_empty() {

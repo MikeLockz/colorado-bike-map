@@ -1600,6 +1600,16 @@ class RawGisNormalizationTests(unittest.TestCase):
         self.assertEqual(cleaned_retrace[0], retrace[0])
         self.assertEqual(cleaned_retrace[1], retrace[1])
 
+        # Genuine 50 m trail switchback (~172° turn, ~7 m lateral ramp separation) is preserved
+        switchback = [
+            [-105.250000, 40.015000],
+            [-105.249400, 40.015000],  # ~51 m east
+            [-105.250000, 40.015065],  # ~51 m west, ~7.2 m north (dot ≈ -0.990, lateral offset ≈ 7.2 m)
+        ]
+        cleaned_sb = router._normalize_bike_route_line(switchback)
+        self.assertEqual(len(cleaned_sb), 3)
+        self.assertEqual(cleaned_sb, switchback)
+
     def test_exact_duplicate_deduplication_keeps_best_authority_and_preserves_loops(self):
         line_fwd = [[-105.250000, 40.015000], [-105.248500, 40.015000]]
         line_rev = list(reversed(line_fwd))

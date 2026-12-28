@@ -2112,20 +2112,48 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
             is_roadway = way_highway not in NON_ROADWAY_HIGHWAYS
             way_layer = _parse_osm_layer(tags)
             way_grade_sep = _is_grade_separated_way(tags)
+            way_surface = str(tags.get("surface") or "").strip().lower()
+            way_unpaved = way_surface in {
+                "dirt",
+                "gravel",
+                "unpaved",
+                "ground",
+                "earth",
+                "rock",
+                "grass",
+                "sand",
+                "mud",
+                "fine_gravel",
+                "compacted",
+                "woodchips",
+            }
             bike_route_network, bike_route_name = _extract_way_bike_route(tags)
 
-            def _needs_layer_isolation(nid):
+            def _needs_layer_isolation(nid, is_endpoint=False):
                 if way_layer == 0:
                     return False
                 arts = node_arterial_layers.get(nid)
                 if not arts:
                     return False
+                if is_roadway and is_endpoint:
+                    # Ground-level portal abutment of the same named road (even if a ramp joins here)
+                    if way_name_lower and any(
+                        al == 0 and an == way_name_lower for al, _, an in arts
+                    ):
+                        return False
+                    # Elevated non-ramp roadway bridge terminating at a ground-level arterial junction
+                    if (
+                        way_layer > 0
+                        and way_highway not in {"service", "primary_link", "secondary_link", "tertiary_link"}
+                        and all(al == 0 for al, _, _ in arts)
+                    ):
+                        return False
                 for art_layer, art_hw, art_name in arts:
                     if art_layer == way_layer:
                         continue
                     if is_roadway and (
                         (way_name_lower and art_name and way_name_lower == art_name)
-                        or way_highway == art_hw
+                        or (not way_name_lower and not art_name and way_highway == art_hw)
                     ):
                         continue
                     return True
@@ -2196,8 +2224,12 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                             direction = _bike_edge_direction(tags, edge_infra_type, facility_type)
                             is_crossing_edge = edge_infra_type in {"crossing_safe", "crossing_unsafe"}
                             is_sep_path = (
-                                edge_infra_type == "separated_path"
-                                or offstreet_type in OFFSTREET_MULTIUSE_TYPES
+                                (
+                                    edge_infra_type == "separated_path"
+                                    or offstreet_type in OFFSTREET_MULTIUSE_TYPES
+                                )
+                                and offstreet_type != "Soft Surface Trail"
+                                and not way_unpaved
                             )
                             fwd_grade, fwd_gain = compute_smoothed_edge_grade(
                                 nodes[u].get("elevation_m"),
@@ -2302,14 +2334,17 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                                        tags=nodes[nid].get("tags", {}))
             else:
                 # For other streets, connect to side1 or side2 if they touch a 4+ lane node
-                for i in range(len(way_nodes) - 1):
+                n_way_nodes = len(way_nodes)
+                for i in range(n_way_nodes - 1):
                     u = way_nodes[i]
                     v = way_nodes[i+1]
                     if u in nodes and v in nodes:
                         u_name = u
                         v_name = v
+                        u_is_endpoint = (i == 0)
+                        v_is_endpoint = (i + 1 == n_way_nodes - 1)
                         
-                        if _needs_layer_isolation(u):
+                        if _needs_layer_isolation(u, u_is_endpoint):
                             u_name = f"{u}_L{way_layer}"
                         elif u in four_lane_nodes:
                             parent_way_id = list(node_to_four_lane_ways[u])[0]
@@ -2325,7 +2360,7 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                                 else:
                                     u_name = f"{u}_side2"
                                     
-                        if _needs_layer_isolation(v):
+                        if _needs_layer_isolation(v, v_is_endpoint):
                             v_name = f"{v}_L{way_layer}"
                         elif v in four_lane_nodes:
                             parent_way_id = list(node_to_four_lane_ways[v])[0]
@@ -2391,8 +2426,12 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                         direction = _bike_edge_direction(tags, edge_infra_type, facility_type)
                         is_crossing_edge = edge_infra_type in {"crossing_safe", "crossing_unsafe"}
                         is_sep_path = (
-                            edge_infra_type == "separated_path"
-                            or offstreet_type in OFFSTREET_MULTIUSE_TYPES
+                            (
+                                edge_infra_type == "separated_path"
+                                or offstreet_type in OFFSTREET_MULTIUSE_TYPES
+                            )
+                            and offstreet_type != "Soft Surface Trail"
+                            and not way_unpaved
                         )
                         fwd_grade, fwd_gain = compute_smoothed_edge_grade(
                             nodes[u].get("elevation_m"),
@@ -3726,6 +3765,7 @@ BIKE_ROUTE_DEDUPE_MIN_KEEP_M = 15.0
 BIKE_ROUTE_MIN_LINE_LENGTH_M = 2.0
 BIKE_ROUTE_HAIRPIN_DOT_THRESHOLD = -0.985
 BIKE_ROUTE_HAIRPIN_MAX_LEG_M = 75.0
+BIKE_ROUTE_HAIRPIN_MAX_LATERAL_OFFSET_M = 2.5
 
 
 def _normalize_bike_route_line(
@@ -3734,11 +3774,13 @@ def _normalize_bike_route_line(
     min_length_m=BIKE_ROUTE_MIN_LINE_LENGTH_M,
     hairpin_dot_threshold=BIKE_ROUTE_HAIRPIN_DOT_THRESHOLD,
     max_hairpin_leg_m=BIKE_ROUTE_HAIRPIN_MAX_LEG_M,
+    max_hairpin_lateral_offset_m=BIKE_ROUTE_HAIRPIN_MAX_LATERAL_OFFSET_M,
 ):
     """Sanitize a raw GIS polyline before deduplication and tile generalization.
 
     - Drops consecutive duplicate vertices
-    - Unwinds 170°+ folded-back hairpin spike vertices (preserving start/end anchors)
+    - Unwinds 170°+ folded-back hairpin spike vertices whose shorter leg retraces within
+      `max_hairpin_lateral_offset_m` (preserving genuine wider trail switchbacks and anchors)
     - Drops degenerate micro-slivers shorter than `min_length_m`
     """
     if not isinstance(line, list) or len(line) < 2:
@@ -3758,7 +3800,7 @@ def _normalize_bike_route_line(
     if len(pts) < 2:
         return []
 
-    # Iteratively unwind folded-back hairpin spikes (dot <= -0.985, >= 170°)
+    # Iteratively unwind folded-back hairpin spikes (dot <= -0.985, >= 170°, narrow retracement offset)
     if len(pts) >= 3:
         scale_x = 111320.0 * math.cos(math.radians(pts[0][1]))
         i = 1
@@ -3770,18 +3812,21 @@ def _normalize_bike_route_line(
             v2x, v2y = (cx - bx) * scale_x, (cy - by) * 110540.0
             l1 = math.hypot(v1x, v1y)
             l2 = math.hypot(v2x, v2y)
-            if (
-                l1 >= 1.0
-                and l2 >= 1.0
-                and min(l1, l2) <= max_hairpin_leg_m
-                and (v1x * v2x + v1y * v2y) / (l1 * l2) <= hairpin_dot_threshold
-            ):
-                pts.pop(i)
-                # Remove consecutive duplicate if A and C coincide
-                if i < len(pts) and abs(pts[i][0] - pts[i - 1][0]) < 1e-7 and abs(pts[i][1] - pts[i - 1][1]) < 1e-7:
-                    pts.pop(i)
-                i = max(1, i - 1)
-                continue
+            if l1 >= 1.0 and l2 >= 1.0 and min(l1, l2) <= max_hairpin_leg_m:
+                dot = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                if dot <= hairpin_dot_threshold:
+                    lateral_offset_m = min(l1, l2) * math.sqrt(max(0.0, 1.0 - dot * dot))
+                    if lateral_offset_m <= max_hairpin_lateral_offset_m:
+                        pts.pop(i)
+                        # Remove consecutive duplicate if A and C coincide
+                        if (
+                            i < len(pts)
+                            and abs(pts[i][0] - pts[i - 1][0]) < 1e-7
+                            and abs(pts[i][1] - pts[i - 1][1]) < 1e-7
+                        ):
+                            pts.pop(i)
+                        i = max(1, i - 1)
+                        continue
             i += 1
 
     # Handle pure 3-point exact out-and-back retracement [A, B, A] of any length (e.g. doubled loop edge)
@@ -6068,9 +6113,20 @@ def get_crossings():
     nodes = nodes_by_region.get(region_id) or nodes_by_region.get(UNIFIED_GRAPH_ID, {})
     four_lane_nodes = four_lane_nodes_by_region.get(region_id) or four_lane_nodes_by_region.get(UNIFIED_GRAPH_ID, set())
     safe_crossing_nodes = safe_crossings_by_region.get(region_id) or safe_crossings_by_region.get(UNIFIED_GRAPH_ID, set())
+    kept_osm_ids = None
+    if graph is not None:
+        kept_osm_ids = set()
+        for gn in graph.nodes():
+            base = str(gn).split("_", 1)[0]
+            try:
+                kept_osm_ids.add(int(base))
+            except ValueError:
+                kept_osm_ids.add(gn)
     
     crossings_list = []
     for nid, ndata in nodes.items():
+        if kept_osm_ids is not None and nid not in kept_osm_ids:
+            continue
         tags = ndata.get("tags", {})
         highway = tags.get("highway", "")
         if highway == "crossing" or highway == "traffic_signals":

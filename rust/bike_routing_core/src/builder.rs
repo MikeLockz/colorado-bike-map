@@ -1,8 +1,8 @@
 use crate::classify::{
     bike_edge_direction, compute_is_major_from_tags, get_way_class_and_multiplier,
     infer_osm_roadway_stress, is_busy_highway_str, is_grade_separated_way,
-    is_non_roadway_highway, is_safe_crossing_node, parse_lanes_strict, parse_osm_layer,
-    TravelDirection, HW_BUSY_BIT,
+    is_non_roadway_highway, is_safe_crossing_node, is_unpaved_surface_tag, parse_lanes_strict,
+    parse_osm_layer, TravelDirection, HW_BUSY_BIT,
 };
 use crate::elevation::{compute_smoothed_edge_grade, ElevationGrid};
 use crate::geo::haversine_distance;
@@ -182,6 +182,7 @@ struct PendingEdge {
     bike_route_code: BikeRouteCode,
     bike_route_name: String,
     is_grade_separated: bool,
+    is_unpaved_surface: bool,
     tags_ref: TagsRef,
     keep_existing: bool,
 }
@@ -465,26 +466,55 @@ pub fn build_graph_from_files(
             let is_roadway = !is_non_roadway_highway(highway);
             let way_layer = parse_osm_layer(&way.tags);
             let way_grade_sep = is_grade_separated_way(&way.tags);
+            let way_surface = way
+                .tags
+                .get("surface")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let way_unpaved = is_unpaved_surface_tag(&way_surface);
             let oneway_raw = way.tags.get("oneway").map(|s| s.as_str()).unwrap_or("");
             let (bike_route_code, bike_route_name) = extract_way_bike_route(&way.tags);
 
-            let needs_layer_isolation = |nid: i64| -> bool {
+            let needs_layer_isolation = |nid: i64, is_endpoint: bool| -> bool {
                 if way_layer == 0 {
                     return false;
                 }
                 let Some(arts) = node_arterial_layers.get(&nid) else {
                     return false;
                 };
+                if is_roadway && is_endpoint {
+                    // Ground-level portal abutment of the same named road (even if a ramp joins here)
+                    if !way_name_lower.is_empty()
+                        && arts
+                            .iter()
+                            .any(|(al, _, an)| *al == 0 && an == &way_name_lower)
+                    {
+                        return false;
+                    }
+                    // Elevated non-ramp roadway bridge terminating at a ground-level arterial junction
+                    if way_layer > 0
+                        && !matches!(
+                            highway,
+                            "service" | "primary_link" | "secondary_link" | "tertiary_link"
+                        )
+                        && arts.iter().all(|(al, _, _)| *al == 0)
+                    {
+                        return false;
+                    }
+                }
                 for (art_layer, art_hw, art_name) in arts {
                     if *art_layer == way_layer {
                         continue;
                     }
-                    // Same road transitioning onto/off its own bridge or tunnel portal is valid topology
+                    // Same road transitioning onto/off its own bridge or tunnel portal is valid topology;
+                    // two differently named roads of the same highway class are NOT a same-road portal.
                     if is_roadway
                         && ((!way_name_lower.is_empty()
                             && !art_name.is_empty()
                             && way_name_lower == *art_name)
-                            || highway == art_hw.as_str())
+                            || (way_name_lower.is_empty()
+                                && art_name.is_empty()
+                                && highway == art_hw.as_str()))
                     {
                         continue;
                     }
@@ -546,6 +576,7 @@ pub fn build_graph_from_files(
                                 bike_route_code,
                                 bike_route_name: bike_route_name.clone(),
                                 is_grade_separated: way_grade_sep,
+                                is_unpaved_surface: way_unpaved,
                                 tags_ref: TagsRef::Way(way_idx),
                                 keep_existing: false,
                             });
@@ -604,18 +635,22 @@ pub fn build_graph_from_files(
                             bike_route_code: BikeRouteCode::None,
                             bike_route_name: String::new(),
                             is_grade_separated: false,
+                            is_unpaved_surface: false,
                             tags_ref: TagsRef::Node(nid),
                             keep_existing: true,
                         });
                     }
                 }
             } else {
-                for pair in way.nodes.windows(2) {
+                let n_way_nodes = way.nodes.len();
+                for (seg_idx, pair) in way.nodes.windows(2).enumerate() {
                     let (u, v) = (pair[0], pair[1]);
                     let (Some(nu), Some(nv)) = (osm_nodes.get(&u), osm_nodes.get(&v)) else {
                         continue;
                     };
-                    let u_side = if needs_layer_isolation(u) {
+                    let u_is_endpoint = seg_idx == 0;
+                    let v_is_endpoint = seg_idx + 1 == n_way_nodes - 1;
+                    let u_side = if needs_layer_isolation(u, u_is_endpoint) {
                         isolated_side_code
                     } else if four_lane_nodes.contains(&u) {
                         let parent_way_id = node_to_four_lane_way[&u];
@@ -638,7 +673,7 @@ pub fn build_graph_from_files(
                     } else {
                         0
                     };
-                    let v_side = if needs_layer_isolation(v) {
+                    let v_side = if needs_layer_isolation(v, v_is_endpoint) {
                         isolated_side_code
                     } else if four_lane_nodes.contains(&v) {
                         let parent_way_id = node_to_four_lane_way[&v];
@@ -698,6 +733,7 @@ pub fn build_graph_from_files(
                             bike_route_code,
                             bike_route_name: bike_route_name.clone(),
                             is_grade_separated: way_grade_sep,
+                            is_unpaved_surface: way_unpaved,
                             tags_ref: TagsRef::Way(way_idx),
                             keep_existing: false,
                         });
@@ -721,6 +757,7 @@ pub fn build_graph_from_files(
                             bike_route_code,
                             bike_route_name: bike_route_name.clone(),
                             is_grade_separated: way_grade_sep,
+                            is_unpaved_surface: way_unpaved,
                             tags_ref: TagsRef::Way(way_idx),
                             keep_existing: false,
                         });
@@ -827,15 +864,17 @@ pub fn build_graph_from_files(
                 InfraType::CrossingSafe | InfraType::CrossingUnsafe
             );
             let offstreet_code = OffstreetCode::from_str(&pe.offstreet_type);
-            let is_separated_path =
-                pe.infra_type == InfraType::SeparatedPath || offstreet_code.is_multiuse();
+            let is_paved_separated_path = (pe.infra_type == InfraType::SeparatedPath
+                || offstreet_code.is_multiuse())
+                && pe.offstreet_type != "Soft Surface Trail"
+                && !pe.is_unpaved_surface;
             let (grade_pct, elevation_gain_m) = compute_smoothed_edge_grade(
                 elev_u,
                 elev_v,
                 pe.length,
                 is_crossing,
                 pe.is_grade_separated,
-                is_separated_path,
+                is_paved_separated_path,
             );
 
             let edge = Edge {
@@ -1014,6 +1053,15 @@ pub fn build_graph_from_files(
             }
         }
     }
+
+    // Keep crossing markers aligned with the pruned routable graph nodes
+    let mut kept_osm_ids: FxHashSet<i64> = FxHashSet::default();
+    for (&(osm_id, _side), &raw_idx) in &node_key_to_raw {
+        if in_keep[raw_idx as usize] {
+            kept_osm_ids.insert(osm_id);
+        }
+    }
+    crossings.retain(|c| kept_osm_ids.contains(&c.id));
 
     let kept_node_count = in_keep.iter().filter(|&&b| b).count();
     let mut old_to_new: Vec<u32> = vec![u32::MAX; raw_n];
