@@ -372,7 +372,7 @@ class DataBundleAndSlimmingTests(unittest.TestCase):
             with open(manifest_path, "w", encoding="utf-8") as f:
                 json.dump(base_manifest, f)
 
-            out_asset = os.path.join(tmpdir, "bike-tiles-2026-12-28-v4.pmtiles")
+            out_asset = os.path.join(tmpdir, "custom-bike-tiles-v4.pmtiles")
             rc = data_bundle.main([
                 "pack-tiles",
                 "--source-dir", src_dir,
@@ -385,7 +385,7 @@ class DataBundleAndSlimmingTests(unittest.TestCase):
             with open(out_asset, "rb") as f:
                 self.assertEqual(f.read(), new_pmtiles)
             with open(f"{out_asset}.sha256", "r", encoding="utf-8") as f:
-                self.assertEqual(f.read().strip(), f"{new_sha}  bike-tiles-2026-12-28-v4.pmtiles")
+                self.assertEqual(f.read().strip(), f"{new_sha}  custom-bike-tiles-v4.pmtiles")
 
             updated = data_bundle.load_manifest(manifest_path)
             # Base bundle metadata and non-pmtiles file hashes remain intact.
@@ -397,10 +397,10 @@ class DataBundleAndSlimmingTests(unittest.TestCase):
             # Both files["bike-routes.pmtiles"] and pmtiles block reflect new asset.
             self.assertEqual(updated["files"]["bike-routes.pmtiles"], new_sha)
             self.assertEqual(updated["pmtiles"]["tag"], "bike-tiles-2026-12-28-v4")
-            self.assertEqual(updated["pmtiles"]["asset"], "bike-tiles-2026-12-28-v4.pmtiles")
+            self.assertEqual(updated["pmtiles"]["asset"], "custom-bike-tiles-v4.pmtiles")
             self.assertEqual(
                 updated["pmtiles"]["url"],
-                "https://github.com/MikeLockz/colorado-bike-map/releases/download/bike-tiles-2026-12-28-v4/bike-tiles-2026-12-28-v4.pmtiles",
+                "https://github.com/MikeLockz/colorado-bike-map/releases/download/bike-tiles-2026-12-28-v4/custom-bike-tiles-v4.pmtiles",
             )
             self.assertEqual(updated["pmtiles"]["sha256"], new_sha)
             self.assertEqual(updated["pmtiles"]["bytes"], len(new_pmtiles))

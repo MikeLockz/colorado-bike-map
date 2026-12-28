@@ -450,8 +450,8 @@ def cmd_pack_tiles(args):
     else:
         tag = f"bike-tiles-{datetime.date.today().isoformat()}-{tile_version}"
 
-    asset = f"{tag}.pmtiles"
-    output_path = os.path.abspath(args.output or os.path.join(REPO_ROOT, asset))
+    output_path = os.path.abspath(args.output or os.path.join(REPO_ROOT, f"{tag}.pmtiles"))
+    asset = os.path.basename(output_path)
     url = f"https://github.com/{args.repo}/releases/download/{tag}/{asset}"
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
