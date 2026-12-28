@@ -42,6 +42,8 @@ class ShipRuntimeDiffTests(unittest.TestCase):
         non_runtime_paths = [
             "backend/build_tiles.py",
             "backend/tile_generalization.py",
+            "backend/minzoom_optimizer.py",
+            "backend/tile_pipeline/osm_conflation.py",
             "backend/sync_gis_data.py",
             "backend/sync_osm_data.py",
             "backend/sync_elevation_data.py",

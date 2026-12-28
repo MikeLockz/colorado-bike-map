@@ -43,6 +43,7 @@ DEFAULT_SIMULATOR = "iPhone 17 Pro"
 NON_RUNTIME_BACKEND_FILES = frozenset({
     "backend/build_tiles.py",
     "backend/tile_generalization.py",
+    "backend/minzoom_optimizer.py",
     "backend/sync_gis_data.py",
     "backend/sync_osm_data.py",
     "backend/sync_elevation_data.py",
@@ -151,7 +152,7 @@ def is_apps_runtime_path(path: str, *, data_bundle_runtime_changed: bool | None 
     if normalized.startswith("backend/"):
         if normalized in NON_RUNTIME_BACKEND_FILES:
             return False
-        if normalized.startswith("backend/map_styles/"):
+        if normalized.startswith("backend/map_styles/") or normalized.startswith("backend/tile_pipeline/"):
             return False
         base = os.path.basename(normalized)
         if base.startswith("test_") and base.endswith(".py"):
