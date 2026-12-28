@@ -13,7 +13,8 @@ COPY rust/bike_routing_core/Cargo.toml rust/bike_routing_core/Cargo.lock ./
 # Pre-compile dependency crates into a cached layer so Rust source edits only recompile bike_routing_core.
 RUN mkdir -p src && printf 'pub fn _deps_stub() {}\n' > src/lib.rs \
     && cargo build --release --locked --features python \
-    && rm -rf src target/release/libbike_routing_core.* target/release/deps/libbike_routing_core* target/release/.fingerprint/bike_routing_core-*
+    && cargo clean -p bike_routing_core --release \
+    && rm -rf src
 COPY rust/bike_routing_core/src ./src
 RUN cargo build --release --locked --features python
 
@@ -22,6 +23,7 @@ WORKDIR /app
 COPY requirements.production.txt ./requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 COPY --from=rust-engine /build/target/release/libbike_routing_core.so /usr/local/lib/python3.11/site-packages/bike_routing_core.so
+RUN python3 -c "import bike_routing_core; assert hasattr(bike_routing_core, 'RustRoutingGraph')"
 # Copy the large (~123 MiB) pinned OSM/GIS/PMTiles data layer before Python app code
 # so routine backend/*.py edits reuse the data layer on GHCR push and VM 110 pull.
 COPY --from=data-bundle /data/ ./backend/
