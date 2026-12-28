@@ -2142,15 +2142,22 @@ def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
 
 
 def _pb_skip_field(buf: bytes, pos: int, wire_type: int) -> int:
+    n = len(buf)
     if wire_type == 0:
         _, pos = _pb_read_varint(buf, pos)
         return pos
     if wire_type == 1:
+        if pos + 8 > n:
+            raise ValueError("truncated 64-bit protobuf field")
         return pos + 8
     if wire_type == 2:
         length, pos = _pb_read_varint(buf, pos)
+        if pos + length > n:
+            raise ValueError("truncated length-delimited protobuf field")
         return pos + length
     if wire_type == 5:
+        if pos + 4 > n:
+            raise ValueError("truncated 32-bit protobuf field")
         return pos + 4
     raise ValueError(f"unsupported protobuf wire type {wire_type}")
 
@@ -2163,6 +2170,8 @@ def _decode_mvt_value(buf: bytes) -> object:
         field_num, wt = tag >> 3, tag & 0x7
         if field_num == 1 and wt == 2:  # string_value
             ln, pos = _pb_read_varint(buf, pos)
+            if pos + ln > n:
+                raise ValueError("truncated MVT string value")
             return buf[pos : pos + ln].decode("utf-8", errors="replace")
         if field_num in (4, 5, 6) and wt == 0:  # int/uint/sint
             val, pos = _pb_read_varint(buf, pos)
@@ -2192,6 +2201,8 @@ def decode_mvt_tile_summary(raw_mvt_bytes: bytes, target_layer: str = "bike_rout
         field_num, wt = tag >> 3, tag & 0x7
         if field_num == 3 and wt == 2:  # Tile.layers
             ln, pos = _pb_read_varint(raw_mvt_bytes, pos)
+            if pos + ln > n:
+                raise ValueError("truncated MVT layer message")
             layer_buf = raw_mvt_bytes[pos : pos + ln]
             pos += ln
             # Parse Layer message
@@ -2206,18 +2217,26 @@ def decode_mvt_tile_summary(raw_mvt_bytes: bytes, target_layer: str = "bike_rout
                 lfnum, lwt = ltag >> 3, ltag & 0x7
                 if lfnum == 1 and lwt == 2:  # name
                     slen, lpos = _pb_read_varint(layer_buf, lpos)
+                    if lpos + slen > ln_len:
+                        raise ValueError("truncated MVT layer name")
                     layer_name = layer_buf[lpos : lpos + slen].decode("utf-8", errors="replace")
                     lpos += slen
                 elif lfnum == 2 and lwt == 2:  # features
                     flen, lpos = _pb_read_varint(layer_buf, lpos)
+                    if lpos + flen > ln_len:
+                        raise ValueError("truncated MVT feature message")
                     raw_features.append(layer_buf[lpos : lpos + flen])
                     lpos += flen
                 elif lfnum == 3 and lwt == 2:  # keys
                     klen, lpos = _pb_read_varint(layer_buf, lpos)
+                    if lpos + klen > ln_len:
+                        raise ValueError("truncated MVT key string")
                     keys.append(layer_buf[lpos : lpos + klen].decode("utf-8", errors="replace"))
                     lpos += klen
                 elif lfnum == 4 and lwt == 2:  # values
                     vlen, lpos = _pb_read_varint(layer_buf, lpos)
+                    if lpos + vlen > ln_len:
+                        raise ValueError("truncated MVT value message")
                     values.append(_decode_mvt_value(layer_buf[lpos : lpos + vlen]))
                     lpos += vlen
                 else:
@@ -2236,6 +2255,8 @@ def decode_mvt_tile_summary(raw_mvt_bytes: bytes, target_layer: str = "bike_rout
                     ffnum, fwt = ftag >> 3, ftag & 0x7
                     if ffnum == 2 and fwt == 2:  # packed tags
                         tlen, fpos = _pb_read_varint(fbuf, fpos)
+                        if fpos + tlen > fn:
+                            raise ValueError("truncated MVT packed feature tags")
                         tend = fpos + tlen
                         while fpos < tend:
                             tv, fpos = _pb_read_varint(fbuf, fpos)
@@ -2295,7 +2316,24 @@ def detect_pmtiles_sanity(
         "approaching_limit": 0,
         "missing_backbone_drops": 0,
     }
-    if not pmtiles_path or not os.path.exists(pmtiles_path):
+    if not pmtiles_path:
+        return findings, summary
+    if not os.path.exists(pmtiles_path):
+        findings.append(
+            make_finding(
+                detector="pmtiles_sanity",
+                subtype="missing_pmtiles_archive",
+                phase="display",
+                root_cause=ROOT_CAUSE_TILE,
+                severity="critical",
+                zoom=12,
+                lat=39.98,
+                lon=-105.16,
+                corridor_name=os.path.basename(pmtiles_path),
+                message=f"Configured PMTiles archive does not exist: {pmtiles_path}",
+                metrics={"path": pmtiles_path},
+            )
+        )
         return findings, summary
 
     from pmtiles_reader import COMPRESSION_GZIP, PMTilesReader
@@ -2420,8 +2458,8 @@ def detect_pmtiles_sanity(
                     )
                 )
 
-            # Decode MVT payload to verify expected z12-z13 featured backbone presence
-            if z in (12, 13) and exp_feat:
+            # Decode MVT payload to verify expected z12-z13 featured & tier 1-2 backbone presence
+            if z in (12, 13) and (exp_feat or exp_bb >= 3):
                 try:
                     raw_mvt = gzip.decompress(gz_bytes) if reader.header.tile_compression == COMPRESSION_GZIP else reader.get_tile(z, tx, ty)
                     tile_info = decode_mvt_tile_summary(raw_mvt, target_layer="bike_routes")
@@ -2454,6 +2492,34 @@ def detect_pmtiles_sanity(
                                     },
                                 )
                             )
+                    # Check for partial/complete backbone drop in non-empty tiles (allowing for tippecanoe coalescing)
+                    decoded_cnt = tile_info["feature_count"]
+                    if (exp_bb >= 3 and decoded_cnt == 0) or (exp_bb >= 8 and decoded_cnt < max(1, int(exp_bb * 0.25))):
+                        summary["missing_backbone_drops"] += 1
+                        findings.append(
+                            make_finding(
+                                detector="pmtiles_sanity",
+                                subtype="partial_backbone_drop",
+                                phase="display",
+                                root_cause=ROOT_CAUSE_TILE,
+                                severity="high" if decoded_cnt > 0 else "critical",
+                                zoom=z,
+                                lat=clat,
+                                lon=clon,
+                                corridor_name=f"Tile {z}/{tx}/{ty}",
+                                bike_tier=2,
+                                message=(
+                                    f"Compiled tile {z}/{tx}/{ty} decoded only {decoded_cnt} feature(s) "
+                                    f"despite {exp_bb} expected z{z} tier 1-2 backbone features."
+                                ),
+                                metrics={
+                                    "tile": f"{z}/{tx}/{ty}",
+                                    "decoded_features": decoded_cnt,
+                                    "expected_backbone": exp_bb,
+                                    "gzip_bytes": gz_len,
+                                },
+                            )
+                        )
                 except Exception as exc:
                     findings.append(
                         make_finding(
@@ -2651,7 +2717,14 @@ def detect_routing_graph_defects(
             if len(comp) < 2:
                 continue
             sub_g = G.subgraph(comp)
-            tot_len = sum(float(d.get("length") or 0.0) for _, _, d in sub_g.edges(data=True)) * 0.5
+            # Deduplicate undirected edges so one-way islands keep their full physical length
+            seen_island_edges = set()
+            tot_len = 0.0
+            for eu, ev, d in sub_g.edges(data=True):
+                ek = (str(eu), str(ev)) if str(eu) <= str(ev) else (str(ev), str(eu))
+                if ek not in seen_island_edges:
+                    seen_island_edges.add(ek)
+                    tot_len += float(d.get("length") or 0.0)
             if tot_len < 20.0:
                 continue
             rep = next(iter(comp))
@@ -3159,10 +3232,26 @@ def compare_against_baseline(current_report: dict, baseline_report: dict, tolera
         else:
             unchanged += 1
 
+    # Check PMTiles availability regression (missing archive must not pass against a verified baseline)
+    base_pm_avail = bool((base_sc.get("pmtiles_summary") or {}).get("available"))
+    cur_pm_avail = bool((cur_sc.get("pmtiles_summary") or {}).get("available"))
+    if base_pm_avail and not cur_pm_avail:
+        regressions.append({
+            "metric": "pmtiles.available",
+            "baseline": 1,
+            "current": 0,
+            "delta": 1,
+        })
+
     # Compare totals per root cause (only compare routing_graph_bug when both reports ran Phase B)
     cur_tot = cur_sc.get("totals") or {}
     base_tot = base_sc.get("totals") or {}
-    has_both_routing = (cur_sc.get("routing_summary") is not None) and (base_sc.get("routing_summary") is not None)
+    cur_has_routing = cur_sc.get("routing_summary") is not None
+    base_has_routing = base_sc.get("routing_summary") is not None
+    has_both_routing = cur_has_routing and base_has_routing
+    warnings = []
+    if cur_has_routing and not base_has_routing:
+        warnings.append("Baseline was created without --include-routing; Phase B routing counts have no baseline to compare.")
     for k in (ROOT_CAUSE_GEN, ROOT_CAUSE_RAW, ROOT_CAUSE_TILE, ROOT_CAUSE_ROUTING):
         if k == ROOT_CAUSE_ROUTING and not has_both_routing:
             continue
@@ -3201,6 +3290,7 @@ def compare_against_baseline(current_report: dict, baseline_report: dict, tolera
         "regressions": regressions,
         "improvements": improvements,
         "unchanged_count": unchanged,
+        "warnings": warnings,
     }
 
 
@@ -3230,9 +3320,11 @@ def run_network_qc_audit(
     records = prepare_display_features(geojson)
     all_indices = [r["idx"] for r in records]
 
-    # Build z15 baseline connected components & segment grid (always needed for root-cause tagging)
+    # Build z15 baseline connected components & segment grid (always needed for root-cause tagging).
+    # Use endpoint_snap_m=6.0 (< 8.0 m collinear gap floor) so genuine 8-10 m raw GIS gaps stay
+    # disconnected at z15 and are accurately classified as raw_gis_gap rather than generalization_bug.
     z15_rec_to_comp, z15_comp_members = build_connected_components(
-        records, all_indices, endpoint_snap_m=10.0, tjunction_snap_m=6.0
+        records, all_indices, endpoint_snap_m=6.0, tjunction_snap_m=5.0
     )
     z15_comp_lengths = {
         cid: sum(records[m]["length_m"] for m in members if not records[m]["is_connector"])
@@ -3327,15 +3419,25 @@ def generate_qc_html_report(
     hotspots = report.get("hotspots") or []
     baseline_cmp = report.get("baseline_comparison")
     zooms = sc.get("zooms") or [12, 13, 14, 15]
-    origin = api_base.rstrip("/")
-    if origin.endswith("/api"):
-        origin = origin[:-4]
+    def _safe_http_origin(raw_url: str, fallback: str) -> str:
+        from urllib.parse import urlparse
+
+        candidate = str(raw_url or "").strip().rstrip("/")
+        if candidate.endswith("/api"):
+            candidate = candidate[:-4]
+        parsed = urlparse(candidate)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+        return fallback.rstrip("/")
+
+    origin = _safe_http_origin(api_base, DEFAULT_API_BASE)
+    safe_prod = _safe_http_origin(prod_base, PROD_APP_BASE)
 
     payload = {
         "generatedAt": report.get("generated_at", ""),
         "elapsedSeconds": report.get("elapsed_seconds", 0),
         "localOrigin": origin,
-        "prodOrigin": prod_base.rstrip("/"),
+        "prodOrigin": safe_prod,
         "darkStyleUrl": f"{origin}/map-styles/dark.json",
         "daylightStyleUrl": f"{origin}/map-styles/daylight.json",
         "zooms": zooms,
@@ -3959,8 +4061,8 @@ function buildCards() {{
     const findingsHtml = (h.top_findings || []).slice(0, 4).map(f =>
       `<li><strong>[z${{f.zoom ?? "R"}} · ${{escapeHtml(f.subtype)}}]</strong> ${{escapeHtml(f.message)}}</li>`
     ).join("");
-    const localUrl = `${{DATA.localOrigin}}/?lat=${{h.lat}}&lon=${{h.lon}}&zoom=${{h.primary_zoom || 14}}`;
-    const prodUrl = `${{DATA.prodOrigin}}/?lat=${{h.lat}}&lon=${{h.lon}}&zoom=${{h.primary_zoom || 14}}`;
+    const localUrl = `${{DATA.localOrigin}}/?lat=${{encodeURIComponent(h.lat)}}&lon=${{encodeURIComponent(h.lon)}}&zoom=${{encodeURIComponent(h.primary_zoom || 14)}}`;
+    const prodUrl = `${{DATA.prodOrigin}}/?lat=${{encodeURIComponent(h.lat)}}&lon=${{encodeURIComponent(h.lon)}}&zoom=${{encodeURIComponent(h.primary_zoom || 14)}}`;
 
     card.innerHTML = `
       <div class="card-head">
@@ -3988,8 +4090,8 @@ function buildCards() {{
         <div class="deep-links">
           <span class="meta">${{h.lat.toFixed(5)}}, ${{h.lon.toFixed(5)}}</span>
           <div style="display:flex;gap:10px">
-            <a href="${{localUrl}}" target="_blank" rel="noopener">Open Local (:8081) ↗</a>
-            <a href="${{prodUrl}}" target="_blank" rel="noopener">Open Prod ↗</a>
+            <a href="${{escapeHtml(localUrl)}}" target="_blank" rel="noopener">Open Local (:8081) ↗</a>
+            <a href="${{escapeHtml(prodUrl)}}" target="_blank" rel="noopener">Open Prod ↗</a>
           </div>
         </div>
       </div>
@@ -4166,12 +4268,63 @@ def _load_or_export_geojson(args) -> dict:
 
 
 def _load_routing_graph(region_id: str | None = None):
+    """Load the routing graph AND also inspect unpruned OSM data for pruned disconnected islands."""
     os.environ["USE_RUST_ROUTING"] = "0"
     import app as router
+    import networkx as nx
 
     target = region_id or router.UNIFIED_GRAPH_ID
     router.build_graph(target)
-    return router.region_graphs.graph_for(target)
+    G = router.region_graphs.graph_for(target)
+    if G is None:
+        return None
+
+    # Backend build_graph prunes to the largest weakly connected component; re-attach pruned
+    # routable OSM islands (read-only on a shallow copy) so Detector 12 can observe them.
+    try:
+        config = router.get_region_config(target)
+        osm_data = router.fetch_osm_data(target)
+        nodes_map = {}
+        for el in osm_data.get("elements") or []:
+            if el.get("type") == "node":
+                nodes_map[el["id"]] = (el["lat"], el["lon"])
+        # Build undirected adjacency of routable ways not present in G
+        existing_base = {_node_base_id(n) for n in G.nodes()}
+        pruned_edges = []
+        for el in osm_data.get("elements") or []:
+            if el.get("type") != "way":
+                continue
+            tags = el.get("tags") or {}
+            hw = str(tags.get("highway") or "").strip().lower()
+            if not hw or hw in ("motorway", "motorway_link", "trunk", "trunk_link", "proposed", "construction"):
+                continue
+            if str(tags.get("bicycle") or "").strip().lower() in ("no", "prohibited"):
+                continue
+            wn = el.get("nodes") or []
+            if len(wn) < 2:
+                continue
+            # Only inspect ways whose nodes were pruned out of the main connected graph
+            if any(str(nid) in existing_base for nid in wn):
+                continue
+            for a, b in zip(wn, wn[1:]):
+                if a in nodes_map and b in nodes_map:
+                    lat1, lon1 = nodes_map[a]
+                    lat2, lon2 = nodes_map[b]
+                    pruned_edges.append((a, b, lat1, lon1, lat2, lon2, point_distance_m(lon1, lat1, lon2, lat2), tags.get("name", "Pruned Island")))
+        if pruned_edges:
+            G_aug = G.copy()
+            for a, b, lat1, lon1, lat2, lon2, dist_m, nm in pruned_edges:
+                ua, ub = f"pruned_{a}", f"pruned_{b}"
+                if ua not in G_aug:
+                    G_aug.add_node(ua, lat=lat1, lon=lon1)
+                if ub not in G_aug:
+                    G_aug.add_node(ub, lat=lat2, lon=lon2)
+                G_aug.add_edge(ua, ub, length=dist_m, type="pruned_island", multiplier=1.0, name=nm, tags={})
+                G_aug.add_edge(ub, ua, length=dist_m, type="pruned_island", multiplier=1.0, name=nm, tags={})
+            return G_aug
+    except Exception:
+        pass
+    return G
 
 
 def print_console_summary(report: dict) -> None:
@@ -4314,6 +4467,12 @@ def main(argv=None) -> int:
     if args.fail_on_regression:
         if baseline_report is None:
             print("ERROR: --fail-on-regression requires --baseline <path>", file=sys.stderr)
+            return 2
+        if args.include_routing and (baseline_report.get("scorecard") or {}).get("routing_summary") is None:
+            print(
+                "ERROR: --include-routing --fail-on-regression requires a baseline generated with --include-routing",
+                file=sys.stderr,
+            )
             return 2
         if not report["baseline_comparison"]["passed"]:
             return 1

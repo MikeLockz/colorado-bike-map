@@ -580,6 +580,64 @@ class NetworkQCAuditTests(unittest.TestCase):
             ])
             self.assertEqual(rc_pass, 0)
 
+    def test_review_hardening_edge_cases(self):
+        # 1. Missing PMTiles archive emits critical tile_compile_drop and fails ratchet
+        fc = _fc(_feat([_pt(0, 0), _pt(200, 0)], minzoom=12, label_name="Clean Trail"))
+        rep_missing = qc.run_network_qc_audit(fc, zooms=[12, 15], pmtiles_path="/nonexistent/bike-routes.pmtiles")
+        missing_f = [f for f in rep_missing["findings"] if f["subtype"] == "missing_pmtiles_archive"]
+        self.assertEqual(len(missing_f), 1)
+        self.assertEqual(missing_f[0]["root_cause"], qc.ROOT_CAUSE_TILE)
+
+        # 2. Truncated MVT payload must raise ValueError instead of silently decoding
+        valid_mvt = _encode_mvt_tile("bike_routes", [{"route_category": "paths", "featured_route": "boulder_creek"}])
+        with self.assertRaises(ValueError):
+            qc.decode_mvt_tile_summary(valid_mvt[:-4])
+
+        # 3. Partial backbone drop in non-empty tile triggers partial_backbone_drop
+        p0, p1 = _pt(0, 0), _pt(200, 0)
+        tx, ty = qc.lonlat_to_tile_xy(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 12)
+        bb_feats = [
+            _feat([_pt(0, i * 25), _pt(200, i * 25)], minzoom=12, bike_tier=2, label_name=f"Spine {i}")
+            for i in range(4)
+        ]
+        empty_layer_mvt = _encode_mvt_tile("bike_routes", [])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pm_path = os.path.join(tmpdir, "partial.pmtiles")
+            _write_synthetic_pmtiles(pm_path, {(12, tx, ty): empty_layer_mvt})
+            rep_partial = qc.run_network_qc_audit(_fc(*bb_feats), zooms=[12, 15], pmtiles_path=pm_path)
+            partial_f = [f for f in rep_partial["findings"] if f["subtype"] == "partial_backbone_drop"]
+            self.assertEqual(len(partial_f), 1)
+            self.assertEqual(partial_f[0]["root_cause"], qc.ROOT_CAUSE_TILE)
+
+        # 4. Real 9 m raw GIS collinear gap must be tagged raw_gis_gap (not snapped at z15)
+        fc_9m = _fc(
+            _feat([_pt(0, 0), _pt(150, 0)], minzoom=12, label_name="9m Raw Gap"),
+            _feat([_pt(159, 0), _pt(300, 0)], minzoom=12, label_name="9m Raw Gap"),
+        )
+        rep_9m = qc.run_network_qc_audit(fc_9m, zooms=[12, 15])
+        gaps_9m = [f for f in rep_9m["findings"] if f["detector"] == "collinear_corridor_gaps" and f["zoom"] == 12]
+        self.assertEqual(len(gaps_9m), 1)
+        self.assertEqual(gaps_9m[0]["root_cause"], qc.ROOT_CAUSE_RAW)
+
+        # 5. One-way disconnected island of 30 m keeps full 30 m length (>= 20 m threshold)
+        G = nx.DiGraph()
+        for nid, x, y in (("a", 0, 0), ("b", 100, 0), ("c", 200, 0), ("i1", 600, 600), ("i2", 630, 600)):
+            lon, lat = _pt(x, y)
+            G.add_node(nid, lat=lat, lon=lon)
+        for u, v in (("a", "b"), ("b", "a"), ("b", "c"), ("c", "b")):
+            G.add_edge(u, v, length=100.0, type="separated_path", multiplier=0.5, name="Main", tags={"highway": "cycleway"})
+        G.add_edge("i1", "i2", length=30.0, type="residential", multiplier=0.7, name="OneWay Island", tags={"highway": "residential", "oneway": "yes"})
+        rep_ow = qc.run_network_qc_audit(fc, zooms=[12, 15], routing_graph=G)
+        islands = [f for f in rep_ow["findings"] if f["subtype"] == "disconnected_routing_island"]
+        self.assertEqual(len(islands), 1)
+        self.assertAlmostEqual(islands[0]["metrics"]["approx_length_m"], 30.0, places=1)
+
+        # 6. Crafted --api-base with XSS/javascript scheme is sanitized to safe default origin
+        html_xss = qc.generate_qc_html_report(rep_9m, api_base='javascript:alert(1)" onclick="x()')
+        self.assertNotIn("javascript:alert", html_xss)
+        self.assertIn("http://localhost:8081", html_xss)
+        self.assertIn("escapeHtml(localUrl)", html_xss)
+
 
 if __name__ == "__main__":
     unittest.main()

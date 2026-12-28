@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-28 17:06:34 UTC",
-  "elapsed_seconds": 33.87,
-  "findings_count": 13816,
+  "generated_at": "2026-12-28 17:17:44 UTC",
+  "elapsed_seconds": 34.26,
+  "findings_count": 13713,
   "scorecard": {
     "feature_count": 23305,
     "zooms": [
@@ -11,30 +11,30 @@
       15
     ],
     "totals": {
-      "all": 13816,
-      "generalization_bug": 7991,
-      "raw_gis_gap": 5825,
+      "all": 13713,
+      "generalization_bug": 7713,
+      "raw_gis_gap": 6000,
       "tile_compile_drop": 0,
       "routing_graph_bug": 0
     },
     "by_zoom": {
       "12": {
-        "generalization_bug": 2365,
-        "raw_gis_gap": 475,
+        "generalization_bug": 2280,
+        "raw_gis_gap": 530,
         "tile_compile_drop": 0,
-        "total": 2840
+        "total": 2810
       },
       "13": {
-        "generalization_bug": 3304,
-        "raw_gis_gap": 979,
+        "generalization_bug": 3196,
+        "raw_gis_gap": 1050,
         "tile_compile_drop": 0,
-        "total": 4283
+        "total": 4246
       },
       "14": {
-        "generalization_bug": 2322,
-        "raw_gis_gap": 721,
+        "generalization_bug": 2237,
+        "raw_gis_gap": 770,
         "tile_compile_drop": 0,
-        "total": 3043
+        "total": 3007
       },
       "15": {
         "generalization_bug": 0,
@@ -45,30 +45,30 @@
     },
     "by_detector": {
       "zoom_component_splits": {
-        "total": 2708,
-        "generalization_bug": 2708,
+        "total": 2605,
+        "generalization_bug": 2605,
         "raw_gis_gap": 0,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "floating_islands_and_slivers": {
         "total": 2379,
-        "generalization_bug": 1695,
-        "raw_gis_gap": 684,
+        "generalization_bug": 1640,
+        "raw_gis_gap": 739,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "collinear_corridor_gaps": {
         "total": 1373,
-        "generalization_bug": 793,
-        "raw_gis_gap": 580,
+        "generalization_bug": 698,
+        "raw_gis_gap": 675,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
       "cross_street_side_flips": {
         "total": 1439,
-        "generalization_bug": 1208,
-        "raw_gis_gap": 231,
+        "generalization_bug": 1183,
+        "raw_gis_gap": 256,
         "tile_compile_drop": 0,
         "routing_graph_bug": 0
       },
@@ -117,9 +117,9 @@
     },
     "by_detector_zoom": {
       "zoom_component_splits": {
-        "12": 782,
-        "13": 1040,
-        "14": 886,
+        "12": 752,
+        "13": 1003,
+        "14": 850,
         "15": 0
       },
       "floating_islands_and_slivers": {
@@ -196,18 +196,18 @@
       }
     },
     "by_region": {
-      "corridor": 7153,
-      "broomfield": 3462,
-      "boulder": 3201
+      "corridor": 7091,
+      "broomfield": 3447,
+      "boulder": 3175
     },
     "by_subregion": {
-      "westminster": 1389,
-      "broomfield": 3462,
-      "superior": 973,
-      "louisville_lafayette": 1400,
-      "front_range": 2351,
-      "boulder": 3201,
-      "erie": 1040
+      "westminster": 1381,
+      "broomfield": 3447,
+      "superior": 964,
+      "louisville_lafayette": 1373,
+      "front_range": 2345,
+      "boulder": 3175,
+      "erie": 1028
     },
     "pmtiles_summary": {
       "path": "/Users/mbp/Development/colorado-bike-map/backend/bike-routes.pmtiles",
