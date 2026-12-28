@@ -9,6 +9,71 @@ concurrency:
   group: checks-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      ios: ${{ steps.filter.outputs.ios }}
+      docker_images: ${{ steps.filter.outputs.docker_images }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: filter
+        name: Detect changed paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          emit() {
+            echo "ios=$1" >> "$GITHUB_OUTPUT"
+            echo "docker_images=$2" >> "$GITHUB_OUTPUT"
+            echo "Path filter result: ios=$1 docker_images=$2"
+          }
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "workflow_dispatch: running all jobs"
+            emit true true
+            exit 0
+          fi
+
+          BASE_SHA=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          fi
+
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "Missing or zero base SHA ($BASE_SHA); running all jobs"
+            emit true true
+            exit 0
+          fi
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "Base commit $BASE_SHA not in history; running all jobs"
+            emit true true
+            exit 0
+          fi
+
+          CHANGED_FILES="$(git diff --name-only "$BASE_SHA" HEAD)"
+          echo "Changed files since ${BASE_SHA:0:7}:"
+          printf '%s\n' "$CHANGED_FILES"
+
+          IOS_CHANGED=false
+          if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(ios/|tools/test_household_oauth_core\.py$)'; then
+            IOS_CHANGED=true
+          fi
+
+          DOCKER_CHANGED=false
+          if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(backend/|frontend/|rust/|pb_migrations/|pb_hooks/|deployment/|Dockerfile|.*compose.*\.yml$|requirements.*\.txt$|\.dockerignore$|\.github/workflows/(checks|release)\.yml$|tools/(data_bundle|test_production_compose|test_household_oidc_runtime|test_corridor_routes)\.py$|tools/fixtures/)'; then
+            DOCKER_CHANGED=true
+          fi
+
+          emit "$IOS_CHANGED" "$DOCKER_CHANGED"
   application-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -29,7 +94,7 @@ jobs:
       - name: Run graph, ownership and bounded-metrics tests
         env:
           PYTHONPATH: backend:.
-        run: python -m unittest backend.test_graph_cache backend.test_multi_region backend.test_guest_route_ownership backend.test_metrics backend.test_data_bundle backend.test_rust_engine backend.test_map_tiles backend.test_network_qc backend.test_navigation_import backend.test_saved_routes backend.test_shared_routes -v
+        run: python -m unittest backend.test_graph_cache backend.test_multi_region backend.test_guest_route_ownership backend.test_metrics backend.test_data_bundle backend.test_ship backend.test_rust_engine backend.test_map_tiles backend.test_network_qc backend.test_navigation_import backend.test_saved_routes backend.test_shared_routes -v
       - name: Check web syntax, Cloudflare edge worker, and household identity boundaries
         run: |
           node --check frontend/mock-permissions.js
@@ -41,6 +106,8 @@ jobs:
           python3 cloudflare/build_styles.py --check
           node --test cloudflare/test_worker.mjs tools/test_household_oidc.mjs tools/test_household_web.mjs tools/test_geolocation_web.mjs
   image-build-components:
+    needs: [changes]
+    if: needs.changes.outputs.docker_images == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -59,30 +126,82 @@ jobs:
         with:
           version: v0.39.1
       - name: Build code-only amd64 image without publishing
-        env:
-          DOCKERFILE: ${{ matrix.dockerfile }}
-          COMPONENT: ${{ matrix.component }}
-        run: docker buildx build --platform linux/amd64 --load -f "$DOCKERFILE" -t "colorado-bike-map-check:$COMPONENT" .
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          tags: colorado-bike-map-check:${{ matrix.component }}
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
   image-build:
     runs-on: ubuntu-24.04
-    needs: [image-build-components]
+    needs: [changes, image-build-components]
     if: always()
     timeout-minutes: 15
     steps:
-      - env:
-          RESULT: ${{ needs.image-build-components.result }}
-        run: test "$RESULT" = success
+      - name: Verify change detection and component image builds
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCKER_IMAGES: ${{ needs.changes.outputs.docker_images }}
+          COMPONENTS_RESULT: ${{ needs.image-build-components.result }}
+        run: |
+          test "$CHANGES_RESULT" = success
+          if [ "$DOCKER_IMAGES" != "true" ]; then
+            echo "No Docker or runtime paths changed; skipping image-build verification."
+            exit 0
+          fi
+          test "$COMPONENTS_RESULT" = success
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: needs.changes.outputs.docker_images == 'true'
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+        if: needs.changes.outputs.docker_images == 'true'
         with:
           version: v0.39.1
+      - name: Load cached backend image for Compose verification
+        if: needs.changes.outputs.docker_images == 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.production
+          platforms: linux/amd64
+          load: true
+          tags: colorado-bike-map-compose-check:backend
+          cache-from: type=gha,scope=backend
+      - name: Load cached frontend image for Compose verification
+        if: needs.changes.outputs.docker_images == 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.frontend
+          platforms: linux/amd64
+          load: true
+          tags: colorado-bike-map-compose-check:frontend
+          cache-from: type=gha,scope=frontend
+      - name: Load cached PocketBase image for Compose verification
+        if: needs.changes.outputs.docker_images == 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.pocketbase
+          platforms: linux/amd64
+          load: true
+          tags: colorado-bike-map-compose-check:pocketbase
+          cache-from: type=gha,scope=pocketbase
       - name: Start the real production Compose with disposable data
+        if: needs.changes.outputs.docker_images == 'true'
+        env:
+          COLORADO_BIKE_MAP_USE_PREBUILT_IMAGES: '1'
         run: python3 tools/test_production_compose.py
       - name: Exercise real PocketBase OIDC against an isolated TLS provider
+        if: needs.changes.outputs.docker_images == 'true'
         run: python3 tools/test_household_oidc_runtime.py
-  ios-auth-tests:
+  ios-auth-tests-xcode:
+    needs: [changes]
+    if: needs.changes.outputs.ios == 'true'
     runs-on: xcode-27
     timeout-minutes: 15
     steps:
@@ -93,3 +212,21 @@ jobs:
         run: python3 tools/test_household_oauth_core.py
       - name: Compile iOS app and test targets
         run: xcodebuild -project ios/ColoradoBikeMap/ColoradoBikeMap.xcodeproj -scheme ColoradoBikeMap -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build-for-testing
+  ios-auth-tests:
+    runs-on: ubuntu-24.04
+    needs: [changes, ios-auth-tests-xcode]
+    if: always()
+    timeout-minutes: 5
+    steps:
+      - name: Verify iOS checks gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          IOS_CHANGED: ${{ needs.changes.outputs.ios }}
+          XCODE_RESULT: ${{ needs.ios-auth-tests-xcode.result }}
+        run: |
+          test "$CHANGES_RESULT" = success
+          if [ "$IOS_CHANGED" != "true" ]; then
+            echo "No iOS paths changed; skipped Xcode build."
+            exit 0
+          fi
+          test "$XCODE_RESULT" = success

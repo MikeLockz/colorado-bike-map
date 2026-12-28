@@ -7,16 +7,13 @@ concurrency:
   group: colorado-bike-map-release-${{ github.sha }}
   cancel-in-progress: false
 jobs:
-  release:
+  preflight:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
       checks: read
-      packages: write
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -33,6 +30,28 @@ jobs:
             echo 'This immutable release already exists; use Deploy Colorado Bike Map apps host.'
             exit 1
           fi
+  build-images:
+    needs: [preflight]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {component: backend, dockerfile: Dockerfile.production}
+          - {component: frontend, dockerfile: Dockerfile.frontend}
+          - {component: pocketbase, dockerfile: Dockerfile.pocketbase}
+    name: build-image-${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
         with:
           version: v0.39.1
@@ -41,63 +60,68 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - id: backend
+      - id: build
+        name: Build and push ${{ matrix.component }} image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: .
-          file: Dockerfile.production
+          file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
           push: true
           provenance: mode=max
           sbom: true
-          tags: ghcr.io/mikelockz/colorado-bike-map-backend:${{ github.sha }}
+          tags: ghcr.io/mikelockz/colorado-bike-map-${{ matrix.component }}:${{ github.sha }}
           labels: org.opencontainers.image.source=https://github.com/MikeLockz/colorado-bike-map
-      - id: frontend
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
-        with:
-          context: .
-          file: Dockerfile.frontend
-          platforms: linux/amd64
-          push: true
-          provenance: mode=max
-          sbom: true
-          tags: ghcr.io/mikelockz/colorado-bike-map-frontend:${{ github.sha }}
-          labels: org.opencontainers.image.source=https://github.com/MikeLockz/colorado-bike-map
-      - id: pocketbase
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
-        with:
-          context: .
-          file: Dockerfile.pocketbase
-          platforms: linux/amd64
-          push: true
-          provenance: mode=max
-          sbom: true
-          tags: ghcr.io/mikelockz/colorado-bike-map-pocketbase:${{ github.sha }}
-          labels: org.opencontainers.image.source=https://github.com/MikeLockz/colorado-bike-map
-      - name: Attest backend image
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+      - name: Attest ${{ matrix.component }} image
         uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661
         with:
-          subject-name: ghcr.io/mikelockz/colorado-bike-map-backend
-          subject-digest: ${{ steps.backend.outputs.digest }}
+          subject-name: ghcr.io/mikelockz/colorado-bike-map-${{ matrix.component }}
+          subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
-      - name: Attest frontend image
-        uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661
-        with:
-          subject-name: ghcr.io/mikelockz/colorado-bike-map-frontend
-          subject-digest: ${{ steps.frontend.outputs.digest }}
-          push-to-registry: true
-      - name: Attest PocketBase image
-        uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661
-        with:
-          subject-name: ghcr.io/mikelockz/colorado-bike-map-pocketbase
-          subject-digest: ${{ steps.pocketbase.outputs.digest }}
-          push-to-registry: true
-      - name: Write release descriptor
+      - name: Record ${{ matrix.component }} image digest
         env:
-          BACKEND_DIGEST: ${{ steps.backend.outputs.digest }}
-          FRONTEND_DIGEST: ${{ steps.frontend.outputs.digest }}
-          POCKETBASE_DIGEST: ${{ steps.pocketbase.outputs.digest }}
-        run: python3 tools/make_release_manifest.py
+          COMPONENT: ${{ matrix.component }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p digests
+          printf '%s\n' "$DIGEST" > "digests/${COMPONENT}.digest"
+      - name: Upload ${{ matrix.component }} digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: image-digest-${{ matrix.component }}
+          path: digests/${{ matrix.component }}.digest
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    needs: [preflight, build-images]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Download image digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: image-digest-*
+          merge-multiple: true
+          path: digests
+      - name: Write release descriptor
+        run: |
+          BACKEND_DIGEST="$(tr -d '[:space:]' < digests/backend.digest)"
+          FRONTEND_DIGEST="$(tr -d '[:space:]' < digests/frontend.digest)"
+          POCKETBASE_DIGEST="$(tr -d '[:space:]' < digests/pocketbase.digest)"
+          BACKEND_DIGEST="$BACKEND_DIGEST" \
+          FRONTEND_DIGEST="$FRONTEND_DIGEST" \
+          POCKETBASE_DIGEST="$POCKETBASE_DIGEST" \
+            python3 tools/make_release_manifest.py
       - id: manifest
         uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661
         with:
