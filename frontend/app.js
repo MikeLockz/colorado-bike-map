@@ -1497,7 +1497,9 @@ function createPinMarker(latlngLike, options = {}) {
 }
 
 function setRoutePoint(target, latlngLike, options = {}) {
-    ensurePlanSurfaceVisible();
+    if (!options.preserveSection) {
+        ensurePlanSurfaceVisible();
+    }
     if (activePlanMapSource === "history") {
         clearHistoryMapLayers();
     }
@@ -1780,9 +1782,14 @@ function initEventListeners() {
 
     if (startCurrentBtn) {
         startCurrentBtn.addEventListener("click", async () => {
+            const initialSection = activeAppSection;
             const coords = await getCurrentStartCoords();
             if (!coords) return;
-            setRoutePoint("start", coords, { popup: "Start Point (Your Location)", startLabel: "Current Location" });
+            setRoutePoint("start", coords, {
+                popup: "Start Point (Your Location)",
+                startLabel: "Current Location",
+                preserveSection: activeAppSection !== initialSection
+            });
         });
     }
 
@@ -3490,11 +3497,6 @@ async function calculateRoute() {
 
 // Draw route segments on the MapLibre map with type-specific color styling
 function drawRoute(segments) {
-    if (mapNonPlanMode) {
-        mapNonPlanMode = false;
-        map?.getContainer?.()?.classList.remove("map-non-plan");
-        syncPlanOverlayLayerVisibility();
-    }
     clearPolylines();
 
     // Build one continuous casing underneath the entire route so segment joints stay seamless
@@ -3751,11 +3753,6 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
 }
 
 function drawOfficialGeoJSON(data, routeType) {
-    if (mapNonPlanMode) {
-        mapNonPlanMode = false;
-        map?.getContainer?.()?.classList.remove("map-non-plan");
-        syncPlanOverlayLayerVisibility();
-    }
     clearPolylines();
     const navSegments = [];
     const routeName = routeType === "b180" ? "Boulder Loops B-180" : "Boulder Loops B-360";
@@ -4781,6 +4778,7 @@ function showLocationSettingsModal(error = null) {
 
 // On-demand geolocation request flow
 function onDemandLocate(isRetry = false) {
+    const initialSection = activeAppSection;
     const locateBtn = document.getElementById("btn-locate-map");
     const settingsModal = document.getElementById("location-settings-modal");
     
@@ -4819,7 +4817,9 @@ function onDemandLocate(isRetry = false) {
                     if (startMarker) {
                         removeMapMarker(startMarker);
                     }
-                    ensurePlanSurfaceVisible();
+                    if (activeAppSection === initialSection) {
+                        ensurePlanSurfaceVisible();
+                    }
                     document.querySelectorAll(".preset-item.active").forEach(preset => preset.classList.remove("active"));
                     clearWaypoints();
                     lockWeights(false);
