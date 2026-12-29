@@ -883,6 +883,11 @@ input[type="range"]::-webkit-slider-thumb:hover {
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
+.map-hover-tooltip-popup,
+.map-hover-tooltip-popup .maplibregl-popup-content {
+    pointer-events: none;
+}
+
 .maplibregl-popup-close-button {
     color: var(--text-secondary) !important;
     font-size: 16px;
@@ -2966,11 +2971,10 @@ body.map-theme-daylight .legend-line.sharrow {
     box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
     cursor: grab;
     user-select: none;
-    transition: transform 0.15s ease, box-shadow 0.15s ease;
+    transition: box-shadow 0.15s ease;
 }
 
 .waypoint-stop-marker:hover {
-    transform: scale(1.14);
     box-shadow: 0 4px 14px rgba(255, 179, 0, 0.55);
 }
 
@@ -2986,11 +2990,11 @@ body.map-theme-daylight .legend-line.sharrow {
     border: 3px solid #0d211f;
     box-shadow: 0 0 0 2px rgba(100, 255, 218, 0.75), 0 2px 8px rgba(0, 0, 0, 0.5);
     cursor: grab;
-    transition: transform 0.15s ease;
+    transition: box-shadow 0.15s ease;
 }
 
 .waypoint-via-marker:hover {
-    transform: scale(1.3);
+    box-shadow: 0 0 0 4px rgba(100, 255, 218, 0.9), 0 3px 10px rgba(0, 0, 0, 0.55);
 }
 
 .waypoint-via-marker:active {
@@ -3000,18 +3004,25 @@ body.map-theme-daylight .legend-line.sharrow {
 .route-drag-handle-marker {
     width: 16px;
     height: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+}
+
+.route-drag-handle-dot {
+    width: 16px;
+    height: 16px;
     border-radius: 50%;
     background: #ffffff;
     border: 3px solid #0b1615;
     box-shadow: 0 0 0 3px rgba(100, 255, 218, 0.7), 0 3px 10px rgba(0, 0, 0, 0.55);
-    cursor: grab;
-    transition: transform 0.12s ease;
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
 
-.route-drag-handle-marker:hover,
-.route-drag-handle-marker.dragging {
+.route-drag-handle-marker.dragging .route-drag-handle-dot {
     transform: scale(1.25);
-    cursor: grabbing;
+    box-shadow: 0 0 0 4px rgba(100, 255, 218, 0.9), 0 4px 14px rgba(0, 0, 0, 0.6);
 }
 
 .waypoint-popup-actions {
