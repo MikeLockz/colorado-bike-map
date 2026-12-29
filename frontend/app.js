@@ -42,6 +42,7 @@ let activeRouteCrossings = [];
 let activeRouteCrossingSegments = null;
 let activeCrossingMarkers = [];
 let renderedCrossingClusterSignature = "";
+let renderedCrossingQuantizedZoom = null;
 let debugModeEnabled = false;
 let inspectModeActive = false;
 let inspectHighlightCoords = null;
@@ -898,6 +899,9 @@ function syncPlanOverlayLayerVisibility() {
     activeCrossingMarkers.forEach(marker => {
         const el = marker?.getElement?.();
         if (el) el.style.display = markerDisplay;
+        if (mapNonPlanMode && marker?.getPopup?.()?.isOpen?.()) {
+            marker.getPopup().remove();
+        }
     });
     if (mapNonPlanMode) {
         hideRouteDragHandle();
@@ -6465,6 +6469,7 @@ function clearActiveCrossings(options = {}) {
     activeCrossingMarkers.forEach(marker => removeMapMarker(marker));
     activeCrossingMarkers = [];
     renderedCrossingClusterSignature = "";
+    renderedCrossingQuantizedZoom = null;
     if (!options.preserveRoute) {
         activeRouteCrossings = [];
         activeRouteCrossingSegments = null;
@@ -6531,62 +6536,74 @@ function buildSingleCrossingPopup(c) {
 
 function buildClusterCrossingPopup(cluster) {
     const popup = new maplibregl.Popup({ offset: 18 });
-    const container = document.createElement("div");
-    container.className = "crossing-popup crossing-cluster-popup";
+    let populated = false;
 
-    const presentTypes = ["bike_signal", "stop_light", "crosswalk"].filter(t => (cluster.counts?.[t] || 0) > 0);
-    const title = presentTypes.length === 1
-        ? `${cluster.count} ${getCrossingTypeMeta(presentTypes[0]).plural}`
-        : `${cluster.count} Traffic Controls`;
+    const populatePopup = () => {
+        if (populated) return;
+        populated = true;
+        const container = document.createElement("div");
+        container.className = "crossing-popup crossing-cluster-popup";
 
-    const summaryPillsHtml = presentTypes.map(type => {
-        const count = cluster.counts[type];
-        const meta = getCrossingTypeMeta(type);
-        const label = count === 1 ? meta.shortSingular : meta.shortPlural;
-        return `<span class="crossing-cluster-summary-pill"><span class="crossing-cluster-dot" style="background:${meta.color};"></span>${count} ${escapeHtml(label)}</span>`;
-    }).join("");
+        const presentTypes = ["bike_signal", "stop_light", "crosswalk"].filter(t => (cluster.counts?.[t] || 0) > 0);
+        const title = presentTypes.length === 1
+            ? `${cluster.count} ${getCrossingTypeMeta(presentTypes[0]).plural}`
+            : `${cluster.count} Traffic Controls`;
 
-    const currentZoom = map ? map.getZoom() : ZOOM_LEVEL;
-    const expansionZoom = window.CrossingClustering?.computeExpansionZoom
-        ? window.CrossingClustering.computeExpansionZoom(cluster.members, currentZoom)
-        : null;
-    const canZoomToExpand = Number.isFinite(expansionZoom) && expansionZoom > currentZoom + 0.05;
+        const summaryPillsHtml = presentTypes.map(type => {
+            const count = cluster.counts[type];
+            const meta = getCrossingTypeMeta(type);
+            const label = count === 1 ? meta.shortSingular : meta.shortPlural;
+            return `<span class="crossing-cluster-summary-pill"><span class="crossing-cluster-dot" style="background:${meta.color};"></span>${count} ${escapeHtml(label)}</span>`;
+        }).join("");
 
-    const membersHtml = cluster.members.map(member => {
-        const meta = getCrossingTypeMeta(member.crossing_type);
-        const desc = member.description || meta.singular;
-        return `
-            <div class="crossing-cluster-member-row">
-                <span class="crossing-cluster-dot" style="background:${meta.color};"></span>
-                <span class="crossing-cluster-member-name">${escapeHtml(desc)}</span>
-                <span class="crossing-cluster-member-id">#${escapeHtml(member.id)}</span>
-            </div>
+        const currentZoom = map ? map.getZoom() : ZOOM_LEVEL;
+        const expansionZoom = window.CrossingClustering?.computeExpansionZoom
+            ? window.CrossingClustering.computeExpansionZoom(cluster.members, currentZoom)
+            : null;
+        const canZoomToExpand = Number.isFinite(expansionZoom) && expansionZoom > currentZoom + 0.05;
+        const expandsFully = canZoomToExpand && window.CrossingClustering?.clusterCrossings
+            ? window.CrossingClustering.clusterCrossings(cluster.members, expansionZoom, { quantize: true }).length === cluster.members.length
+            : false;
+        const zoomBtnLabel = expandsFully ? "Zoom in to view individually" : "Zoom in to expand cluster";
+
+        const membersHtml = cluster.members.map(member => {
+            const meta = getCrossingTypeMeta(member.crossing_type);
+            const desc = member.description || meta.singular;
+            return `
+                <div class="crossing-cluster-member-row">
+                    <span class="crossing-cluster-dot" style="background:${meta.color};"></span>
+                    <span class="crossing-cluster-member-name">${escapeHtml(desc)}</span>
+                    <span class="crossing-cluster-member-id">#${escapeHtml(member.id)}</span>
+                </div>
+            `;
+        }).join("");
+
+        container.innerHTML = `
+            <h3>${escapeHtml(title)}</h3>
+            <div class="crossing-cluster-summary">${summaryPillsHtml}</div>
+            ${canZoomToExpand
+                ? `<button type="button" class="crossing-cluster-zoom-btn"><i class="fa-solid fa-magnifying-glass-plus"></i> ${escapeHtml(zoomBtnLabel)}</button>`
+                : `<p class="crossing-cluster-note">Grouped at the same intersection.</p>`}
+            <div class="crossing-cluster-member-list">${membersHtml}</div>
         `;
-    }).join("");
 
-    container.innerHTML = `
-        <h3>${escapeHtml(title)}</h3>
-        <div class="crossing-cluster-summary">${summaryPillsHtml}</div>
-        ${canZoomToExpand
-            ? `<button type="button" class="crossing-cluster-zoom-btn"><i class="fa-solid fa-magnifying-glass-plus"></i> Zoom in to view individually</button>`
-            : `<p class="crossing-cluster-note">Grouped at the same intersection.</p>`}
-        <div class="crossing-cluster-member-list">${membersHtml}</div>
-    `;
-
-    const zoomBtn = container.querySelector(".crossing-cluster-zoom-btn");
-    if (zoomBtn && canZoomToExpand && map) {
-        zoomBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            popup.remove();
-            map.easeTo({
-                center: [cluster.lon, cluster.lat],
-                zoom: expansionZoom,
-                duration: 450
+        const zoomBtn = container.querySelector(".crossing-cluster-zoom-btn");
+        if (zoomBtn && canZoomToExpand && map) {
+            zoomBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                popup.remove();
+                map.easeTo({
+                    center: [cluster.lon, cluster.lat],
+                    zoom: expansionZoom,
+                    duration: 450
+                });
             });
-        });
-    }
+        }
 
-    popup.setDOMContent(container);
+        popup.setDOMContent(container);
+    };
+
+    popup.on("open", populatePopup);
     return popup;
 }
 
@@ -6599,10 +6616,18 @@ function renderActiveCrossingsForCurrentZoom(options = {}) {
     }
 
     const zoom = map.getZoom();
+    const quantizedZoom = window.CrossingClustering?.quantizeZoom
+        ? window.CrossingClustering.quantizeZoom(zoom)
+        : Math.floor(zoom * 4) / 4;
+
+    if (!options.force && renderedCrossingQuantizedZoom === quantizedZoom) {
+        return;
+    }
+
     let clusters;
     let signature;
     if (window.CrossingClustering?.clusterCrossings) {
-        clusters = window.CrossingClustering.clusterCrossings(activeRouteCrossings, zoom, { quantize: true });
+        clusters = window.CrossingClustering.clusterCrossings(activeRouteCrossings, quantizedZoom, { quantize: false });
         signature = window.CrossingClustering.computeClustersSignature(clusters);
     } else {
         clusters = activeRouteCrossings.map(c => ({
@@ -6619,11 +6644,13 @@ function renderActiveCrossingsForCurrentZoom(options = {}) {
         signature = clusters.map(c => c.id).join("|");
     }
 
+    renderedCrossingQuantizedZoom = quantizedZoom;
     if (!options.force && signature === renderedCrossingClusterSignature) {
         return;
     }
 
     clearActiveCrossings({ preserveRoute: true });
+    renderedCrossingQuantizedZoom = quantizedZoom;
     renderedCrossingClusterSignature = signature;
 
     clusters.forEach(cluster => {

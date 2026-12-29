@@ -36,7 +36,8 @@
     function quantizeZoom(zoom, step = CONFIG.zoomQuantizeStep) {
         if (!Number.isFinite(zoom)) return 14;
         if (!step || step <= 0) return zoom;
-        return Math.round(zoom / step) * step;
+        // Floor rather than round so clustering never assumes a higher zoom than MapLibre renders.
+        return Math.floor((zoom + 1e-9) / step) * step;
     }
 
     function metersPerPixelAt(lat, zoom) {

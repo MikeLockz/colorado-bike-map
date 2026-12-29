@@ -185,6 +185,13 @@ test('clustering and signatures are deterministic regardless of input order', ()
     assert.equal(clustersA.length, 2);
 });
 
+test('quantizeZoom floors zoom steps so fractional zooms never under-cluster', () => {
+    assert.equal(CC.quantizeZoom(17.99), 17.75);
+    assert.equal(CC.quantizeZoom(17.75), 17.75);
+    assert.equal(CC.quantizeZoom(17.74), 17.5);
+    assert.equal(CC.quantizeZoom(18.0), 18.0);
+});
+
 test('index.html and app.js wire CrossingClustering and live zoom updates cleanly', () => {
     const clusterScriptPos = htmlSource.indexOf('crossingClustering.js');
     const appScriptPos = htmlSource.indexOf('app.js');
