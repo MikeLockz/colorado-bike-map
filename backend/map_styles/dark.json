@@ -10,7 +10,7 @@
       "url": "{{BIKE_ROUTES_TILEJSON_URL}}"
     }
   },
-  "sprite": "https://tiles.openfreemap.org/sprites/ofm_f384/ofm",
+  "sprite": "{{SPRITE_URL}}",
   "glyphs": "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
   "layers": [
     {
@@ -1678,10 +1678,10 @@
     },
     {
       "id": "road-markings-turn-arrow",
-      "type": "line",
+      "type": "symbol",
       "source": "bike-routes",
       "source-layer": "road_markings",
-      "minzoom": 17,
+      "minzoom": 16.8,
       "filter": [
         "==",
         [
@@ -1691,12 +1691,19 @@
         "turn_arrow"
       ],
       "layout": {
-        "line-cap": "round",
-        "line-join": "round"
-      },
-      "paint": {
-        "line-color": "#cbd5e1",
-        "line-width": [
+        "icon-image": [
+          "get",
+          "arrow_icon"
+        ],
+        "icon-rotate": [
+          "get",
+          "arrow_bearing"
+        ],
+        "icon-rotation-alignment": "map",
+        "icon-pitch-alignment": "map",
+        "icon-allow-overlap": true,
+        "icon-ignore-placement": true,
+        "icon-size": [
           "interpolate",
           [
             "exponential",
@@ -1706,15 +1713,18 @@
             "zoom"
           ],
           17,
-          0.85,
+          0.17,
           18,
-          1.35,
+          0.34,
           19,
-          2.3,
+          0.68,
           20,
-          4.0
-        ],
-        "line-opacity": [
+          1.36
+        ]
+      },
+      "paint": {
+        "icon-color": "#cbd5e1",
+        "icon-opacity": [
           "interpolate",
           [
             "linear"
@@ -1722,10 +1732,10 @@
           [
             "zoom"
           ],
-          17.0,
+          16.8,
           0.0,
-          17.8,
-          0.78
+          17.6,
+          0.9
         ]
       }
     },
