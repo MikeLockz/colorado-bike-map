@@ -513,10 +513,11 @@ test('applySharedRoutePayload exits viewer on route failure and respects user Ex
     assert.equal(escaped.calls.enter[0].loading, true);
 });
 
-test('floating light/dark button is removed from map canvas while Settings switcher stays available', () => {
+test('floating light/dark and locate buttons are buried in Settings → Map Layers instead of cluttering map canvas', () => {
     assert.equal(indexHtml.includes('id="btn-toggle-map-theme"'), false, 'Floating theme toggle should be removed from map canvas');
+    assert.equal(indexHtml.includes('class="map-floating-btn"'), false, 'No floating Locate button should clutter the map canvas');
     assert.ok(indexHtml.includes('data-map-theme="daylight"'), 'Daylight switcher should remain in Settings → Map Layers');
-    assert.ok(indexHtml.includes('id="btn-locate-map"'), 'Locate Me button should remain on map');
+    assert.ok(indexHtml.includes('id="btn-locate-map" class="btn btn-secondary map-locate-menu-btn"'), 'Locate button should live inside Settings → Map Layers');
     assert.ok(
         appSource.includes('preserveCamera: Boolean(initialUrlMapView || hasIncomingSharedRoute)'),
         'Initial region switch must preserve camera for incoming shared routes to prevent zoom stutter'

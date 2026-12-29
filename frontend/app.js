@@ -7959,14 +7959,14 @@ function updateLocateButtonVisuals() {
     
     if (isGranted) {
         locateBtn.classList.add("granted");
-        locateBtn.innerHTML = '<i class="fa-solid fa-location-crosshairs"></i>';
+        locateBtn.innerHTML = '<i class="fa-solid fa-location-crosshairs"></i> <span>Center on My Location</span>';
         locateBtn.title = "Location Access Allowed";
     } else if (isDenied) {
         locateBtn.classList.add("denied");
-        locateBtn.innerHTML = '<i class="fa-solid fa-location-pin-lock"></i>';
+        locateBtn.innerHTML = '<i class="fa-solid fa-location-pin-lock"></i> <span>Location Access Blocked</span>';
         locateBtn.title = "Location Access Blocked - Click to resolve";
     } else {
-        locateBtn.innerHTML = '<i class="fa-solid fa-location-crosshairs"></i>';
+        locateBtn.innerHTML = '<i class="fa-solid fa-location-crosshairs"></i> <span>Center on My Location</span>';
         locateBtn.title = "Find my location";
     }
 }
