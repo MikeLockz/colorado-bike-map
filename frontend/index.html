@@ -24,12 +24,21 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     
     <!-- Custom Style -->
-    <link rel="stylesheet" href="style.css?v=20261228-crossing-clusters">
+    <link rel="stylesheet" href="style.css?v=20261229-shared-viewer">
 </head>
 <body>
     <div class="app-container">
         <!-- Floating Toggle Panel Button -->
         <button id="panel-toggle" class="panel-toggle-btn hidden"><i class="fa-solid fa-bars"></i></button>
+
+        <!-- Compact Brand Pill shown in Shared Route Viewer Mode -->
+        <div id="shared-viewer-top-pill" class="shared-viewer-top-pill hidden" aria-label="Colorado Bike Map">
+            <button type="button" id="btn-shared-explore" class="shared-viewer-explore-btn" title="Open full route planner">
+                <i class="fa-solid fa-bicycle"></i>
+                <span class="shared-viewer-brand-name">Colorado Bike Map</span>
+                <span class="shared-viewer-explore-tag">Explore <i class="fa-solid fa-arrow-up-right-from-square"></i></span>
+            </button>
+        </div>
 
         <!-- Floating Control Panel Overlay -->
         <aside class="control-panel" id="control-panel">
@@ -560,13 +569,34 @@
                     </div>
                 </details>
 
+                <!-- Loading State for Shared Route Viewer -->
+                <div id="shared-route-loading-card" class="shared-route-loading-card hidden" role="status" aria-live="polite">
+                    <div class="spinner"></div>
+                    <div class="shared-route-loading-copy">
+                        <strong>Loading shared route&hellip;</strong>
+                        <span>Finding the safest bike path</span>
+                    </div>
+                </div>
+
                 <!-- Route Summary Panel -->
                 <div class="route-info-box app-section hidden" id="route-info" data-app-section="plan">
-                    <div id="shared-route-banner" class="shared-route-banner hidden">
-                        <i class="fa-solid fa-share-nodes"></i>
-                        <span>Shared Route</span>
+                    <div class="shared-route-header-row">
+                        <div id="shared-route-banner" class="shared-route-banner hidden">
+                            <i class="fa-solid fa-share-nodes"></i>
+                            <span>Shared Route</span>
+                        </div>
+                        <button type="button" id="btn-shared-toggle-details" class="shared-details-toggle-btn hidden" aria-expanded="false">
+                            <span>Details</span> <i class="fa-solid fa-chevron-up"></i>
+                        </button>
                     </div>
                     <h2><i class="fa-solid fa-route"></i> <span id="route-summary-title">Custom Route</span></h2>
+                    <div id="shared-route-quick-stats" class="shared-route-quick-stats hidden" aria-label="Route summary metrics">
+                        <span class="shared-stat-time" id="shared-info-time">-- min</span>
+                        <span class="shared-stat-dot" aria-hidden="true">&middot;</span>
+                        <span class="shared-stat-dist" id="shared-info-distance">-- mi</span>
+                        <span class="shared-stat-dot hidden" id="shared-info-elev-sep" aria-hidden="true">&middot;</span>
+                        <span class="shared-stat-elev hidden" id="shared-info-ascent">&uarr; 0 ft</span>
+                    </div>
                     <div class="info-grid">
                         <div class="info-item">
                             <span class="label">Actual Distance</span>
@@ -577,6 +607,9 @@
                             <span class="value" id="info-cost">-</span>
                         </div>
                     </div>
+
+                    <!-- Read-only stops summary for Shared Route Viewer -->
+                    <div id="shared-route-stops-card" class="shared-route-stops-card hidden" aria-label="Shared route stops"></div>
 
                     <!-- Per-leg breakdown when multi-stop -->
                     <div id="route-legs-summary" class="route-legs-summary hidden" aria-label="Route stops breakdown"></div>
@@ -605,14 +638,14 @@
                     
                     <!-- Turn-by-turn cuesheet for B-180 and B-360 exact paths -->
                     <div id="turn-by-turn-container" class="turn-by-turn-box hidden">
-                        <h3><i class="fa-solid fa-list-ol"></i> Turn-by-Turn Route Cues</h3>
+                        <h3 id="turn-by-turn-heading"><i class="fa-solid fa-list-ol"></i> <span>Turn-by-Turn Route Cues</span> <i class="fa-solid fa-chevron-down shared-accordion-chevron"></i></h3>
                         <div class="cue-scroll-wrapper">
                             <ul id="turn-by-turn-list" class="cue-list"></ul>
                         </div>
                     </div>
                     
-                    <div class="legend">
-                        <h3>Legend</h3>
+                    <div class="legend" id="route-legend-box">
+                        <h3 id="route-legend-heading"><span>Legend</span> <i class="fa-solid fa-chevron-down shared-accordion-chevron"></i></h3>
                         <div class="legend-grid">
                             <div class="legend-item"><span class="legend-color separated"></span> Separated Path</div>
                             <div class="legend-item"><span class="legend-color residential"></span> Residential St</div>
@@ -626,6 +659,12 @@
                             <div class="legend-item"><span class="legend-color crossing-unsafe"></span> Unsignalized Crossing</div>
                         </div>
                     </div>
+
+                    <div id="shared-viewer-footer" class="shared-viewer-footer hidden">
+                        <button type="button" id="btn-shared-edit-route" class="btn btn-secondary shared-edit-route-btn">
+                            <i class="fa-solid fa-pen-to-square"></i> Edit / Customize Route
+                        </button>
+                    </div>
                 </div>
             </div>
         </aside>
@@ -633,37 +672,60 @@
         <!-- Map Container -->
         <!-- Navigation Overlay -->
         <div id="nav-overlay" class="nav-overlay hidden">
-            <div class="nav-maneuver-banner">
-                <div class="nav-maneuver-icon-wrap">
-                    <i id="nav-maneuver-icon" class="fa-solid fa-location-arrow"></i>
+            <div class="nav-top-stack">
+                <div class="nav-maneuver-banner">
+                    <div class="nav-maneuver-icon-wrap">
+                        <i id="nav-maneuver-icon" class="fa-solid fa-location-arrow"></i>
+                    </div>
+                    <div class="nav-maneuver-info" style="width: 100%;">
+                        <span id="nav-maneuver-text" class="nav-maneuver-text">Preparing navigation...</span>
+                        <span id="nav-maneuver-dist" class="nav-maneuver-dist"></span>
+                        
+                        <!-- Permissions checklist shown while waiting for GPS lock -->
+                        <div id="nav-permissions-panel" class="nav-permissions-panel hidden">
+                            <div class="perm-status-row">
+                                <span class="perm-name"><i class="fa-solid fa-location-crosshairs"></i> GPS Location</span>
+                                <div style="display: flex; align-items: center; gap: 8px;">
+                                    <span class="perm-state status-pending" id="perm-status-gps">Checking...</span>
+                                    <button class="btn-perm-action hidden" id="btn-fix-gps">Allow</button>
+                                </div>
+                            </div>
+                            <div class="perm-status-row">
+                                <span class="perm-name"><i class="fa-solid fa-compass"></i> Compass Heading</span>
+                                <div style="display: flex; align-items: center; gap: 8px;">
+                                    <span class="perm-state status-pending" id="perm-status-compass">Checking...</span>
+                                    <button class="btn-perm-action hidden" id="btn-fix-compass">Allow</button>
+                                </div>
+                            </div>
+                            <div class="perm-status-row">
+                                <span class="perm-name"><i class="fa-solid fa-mobile-screen-button"></i> Keep Screen On</span>
+                                <div style="display: flex; align-items: center; gap: 8px;">
+                                    <span class="perm-state status-pending" id="perm-status-wakelock">Checking...</span>
+                                    <button class="btn-perm-action hidden" id="btn-fix-wakelock">Allow</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
-                <div class="nav-maneuver-info" style="width: 100%;">
-                    <span id="nav-maneuver-text" class="nav-maneuver-text">Preparing navigation...</span>
-                    <span id="nav-maneuver-dist" class="nav-maneuver-dist"></span>
-                    
-                    <!-- Permissions checklist shown while waiting for GPS lock -->
-                    <div id="nav-permissions-panel" class="nav-permissions-panel">
-                        <div class="perm-status-row">
-                            <span class="perm-name"><i class="fa-solid fa-location-crosshairs"></i> GPS Location</span>
-                            <div style="display: flex; align-items: center; gap: 8px;">
-                                <span class="perm-state status-pending" id="perm-status-gps">Checking...</span>
-                                <button class="btn-perm-action hidden" id="btn-fix-gps">Allow</button>
-                            </div>
+                <div id="nav-fallback-bar" class="nav-fallback-bar hidden" role="region" aria-label="Manual turn-by-turn guidance">
+                    <div class="nav-fallback-status-row">
+                        <span class="nav-fallback-status">
+                            <i class="fa-solid fa-location-crosshairs"></i>
+                            <span id="nav-fallback-reason">Location unavailable &mdash; step through turns</span>
+                        </span>
+                        <div class="nav-fallback-status-actions">
+                            <button type="button" id="btn-nav-retry-gps" class="nav-fallback-link-btn">Retry GPS</button>
+                            <button type="button" id="btn-nav-gps-help" class="nav-fallback-link-btn hidden">Help</button>
                         </div>
-                        <div class="perm-status-row">
-                            <span class="perm-name"><i class="fa-solid fa-compass"></i> Compass Heading</span>
-                            <div style="display: flex; align-items: center; gap: 8px;">
-                                <span class="perm-state status-pending" id="perm-status-compass">Checking...</span>
-                                <button class="btn-perm-action hidden" id="btn-fix-compass">Allow</button>
-                            </div>
-                        </div>
-                        <div class="perm-status-row">
-                            <span class="perm-name"><i class="fa-solid fa-mobile-screen-button"></i> Keep Screen On</span>
-                            <div style="display: flex; align-items: center; gap: 8px;">
-                                <span class="perm-state status-pending" id="perm-status-wakelock">Checking...</span>
-                                <button class="btn-perm-action hidden" id="btn-fix-wakelock">Allow</button>
-                            </div>
-                        </div>
+                    </div>
+                    <div class="nav-fallback-stepper">
+                        <button type="button" id="btn-nav-prev-step" class="nav-step-btn" aria-label="Previous turn">
+                            <i class="fa-solid fa-chevron-left"></i> Prev
+                        </button>
+                        <span id="nav-fallback-step-counter" class="nav-step-counter">1 / 1</span>
+                        <button type="button" id="btn-nav-next-step" class="nav-step-btn" aria-label="Next turn">
+                            Next <i class="fa-solid fa-chevron-right"></i>
+                        </button>
                     </div>
                 </div>
             </div>
@@ -927,9 +989,9 @@
     <script src="mock-permissions.js?v=20261227-mobile-geo"></script>
     <script src="vendor/pocketbase.umd.js"></script>
     <script src="crossingClustering.js?v=20261228-crossing-clusters"></script>
-    <script src="app.js?v=20261228-crossing-clusters"></script>
+    <script src="app.js?v=20261229-shared-viewer"></script>
     <script src="sim.js"></script>
     <script src="navigationMetricsFilter.js"></script>
-    <script src="navigation.js?v=20261227-mobile-geo"></script>
+    <script src="navigation.js?v=20261229-shared-viewer"></script>
 </body>
 </html>

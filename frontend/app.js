@@ -355,6 +355,7 @@ let lastRouteElevationGainMeters = null;
 let editingSavedRouteId = null;
 let hasIncomingSharedRoute = false;
 let isViewingSharedRoute = false;
+let isSharedRouteViewerActive = false;
 let activeSharedWeightsOverride = null;
 let activeSharedOffsetsOverride = null;
 let currentSharePayload = null;
@@ -401,6 +402,10 @@ function parseInitialMapViewFromUrl() {
 
 // Initialize app when DOM loads
 document.addEventListener("DOMContentLoaded", async () => {
+    hasIncomingSharedRoute = hasSharedRouteQueryParams();
+    if (hasIncomingSharedRoute) {
+        enterSharedRouteViewerMode({ loading: true });
+    }
     registerMapServiceWorker();
     await resolveMapStyleOrigin();
     initMap();
@@ -408,7 +413,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     initAppNavigation();
     await loadBackendConfig();
     initDebugMode();
-    hasIncomingSharedRoute = hasSharedRouteQueryParams();
     if (hasIncomingSharedRoute) {
         await loadIncomingSharedRouteFromUrl();
     } else if (!initialUrlMapView) {
@@ -1025,6 +1029,7 @@ function hideRouteDragHandle() {
 }
 
 function canShapeCurrentRouteOnMap() {
+    if (isSharedRouteViewerActive) return false;
     if (!startMarker || !endMarker) return false;
     if (activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360") return false;
     if (inspectModeActive || homeSelectionActive || routeSelectionTarget) return false;
@@ -1279,7 +1284,7 @@ function showMapContextMenu(clientX, clientY, latlng) {
 
 function onMapContextMenu(e) {
     if (e.originalEvent) e.originalEvent.preventDefault();
-    if (mapNonPlanMode || homeSelectionActive) return;
+    if (mapNonPlanMode || homeSelectionActive || isSharedRouteViewerActive) return;
     if (document.getElementById("nav-overlay")?.classList.contains("visible")) return;
     const orig = e.originalEvent;
     const clientX = orig ? orig.clientX : e.point.x;
@@ -1339,6 +1344,10 @@ function onMapClick(e) {
                 return;
             }
         }
+    }
+
+    if (isSharedRouteViewerActive) {
+        return;
     }
 
     if (!startMarker) {
@@ -1488,6 +1497,9 @@ function updateRouteInputValue(target, value) {
     if (!input) return;
     input.value = value;
     updateClearButton(target, Boolean(value));
+    if (isSharedRouteViewerActive) {
+        renderSharedRouteStopsCard();
+    }
 }
 
 function setCurrentRouteTitle(title) {
@@ -2143,6 +2155,7 @@ function syncWaypointMarkers() {
     if (!map) return;
     let stopCounter = 0;
     const isLockedOfficial = activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360";
+    const isWaypointEditable = !isLockedOfficial && !isSharedRouteViewerActive;
 
     currentWaypoints.forEach(wp => {
         wp.marker = null;
@@ -2152,7 +2165,7 @@ function syncWaypointMarkers() {
         const marker = new maplibregl.Marker({
             element: el,
             anchor: "center",
-            draggable: !isLockedOfficial
+            draggable: isWaypointEditable
         }).setLngLat([wp.lon, wp.lat]).addTo(map);
 
         if (mapNonPlanMode) {
@@ -2198,7 +2211,7 @@ function syncWaypointMarkers() {
 
         el.addEventListener("click", (ev) => {
             ev.stopPropagation();
-            if (dragged || isLockedOfficial) return;
+            if (dragged || isLockedOfficial || isSharedRouteViewerActive) return;
             if (activeWaypointPopup) {
                 activeWaypointPopup.remove();
                 activeWaypointPopup = null;
@@ -3006,11 +3019,31 @@ function initEventListeners() {
 
     // Grab bar & header tap to expand on mobile
     const expandPanel = () => {
+        if (isSharedRouteViewerActive) {
+            setSharedViewerExpanded(!document.body.classList.contains("shared-viewer-expanded"));
+            return;
+        }
         if (controlPanel.classList.contains("collapsed")) {
             togglePanel();
         }
     };
     grabBar.addEventListener("click", expandPanel);
+    let sharedGrabTouchStartY = null;
+    grabBar.addEventListener("touchstart", (e) => {
+        if (!isSharedRouteViewerActive || !e.touches || !e.touches.length) return;
+        sharedGrabTouchStartY = e.touches[0].clientY;
+    }, { passive: true });
+    grabBar.addEventListener("touchend", (e) => {
+        if (!isSharedRouteViewerActive || sharedGrabTouchStartY === null) return;
+        const endY = e.changedTouches && e.changedTouches.length ? e.changedTouches[0].clientY : sharedGrabTouchStartY;
+        const deltaY = endY - sharedGrabTouchStartY;
+        sharedGrabTouchStartY = null;
+        if (deltaY < -24) {
+            setSharedViewerExpanded(true);
+        } else if (deltaY > 24) {
+            setSharedViewerExpanded(false);
+        }
+    }, { passive: true });
     panelHeader.addEventListener("click", (e) => {
         // Only trigger if we click the header itself, not the close button inside it
         if (!e.target.closest(".close-panel-btn")) {
@@ -4047,12 +4080,173 @@ function clearSharedRouteViewState() {
     activeSharedOffsetsOverride = null;
     const banner = document.getElementById("shared-route-banner");
     if (banner) banner.classList.add("hidden");
+    if (isSharedRouteViewerActive) {
+        exitSharedRouteViewerMode({ openPlanner: false });
+    }
 }
 
 function setSharedRouteBannerVisible(visible) {
     const banner = document.getElementById("shared-route-banner");
     if (banner) banner.classList.toggle("hidden", !visible);
 }
+
+function setRouteMarkersDraggable(draggable) {
+    const canDrag = Boolean(draggable);
+    if (startMarker && typeof startMarker.setDraggable === "function") {
+        startMarker.setDraggable(canDrag);
+    }
+    if (endMarker && typeof endMarker.setDraggable === "function") {
+        endMarker.setDraggable(canDrag);
+    }
+    if (Array.isArray(waypointMarkers)) {
+        waypointMarkers.forEach(marker => {
+            if (marker && typeof marker.setDraggable === "function") {
+                marker.setDraggable(canDrag);
+            }
+        });
+    }
+}
+
+function setSharedViewerExpanded(expanded, options = {}) {
+    const isExpanded = Boolean(expanded);
+    document.body.classList.toggle("shared-viewer-expanded", isExpanded);
+    const toggleBtn = document.getElementById("btn-shared-toggle-details");
+    if (toggleBtn) {
+        toggleBtn.setAttribute("aria-expanded", String(isExpanded));
+        const label = toggleBtn.querySelector("span");
+        if (label) label.textContent = isExpanded ? "Less" : "Details";
+    }
+    if (options.refit !== false && map && activeRouteBoundsPoints.length > 0 && window.innerWidth < 768) {
+        setTimeout(() => {
+            map?.resize();
+            if (activeRouteBoundsPoints.length > 0) {
+                fitMapToLatLngs(map, activeRouteBoundsPoints, getFitBoundsOptions());
+            }
+        }, 300);
+    }
+}
+
+function renderSharedRouteQuickStats(lengthMeters, elevationGainMeters) {
+    const statsEl = document.getElementById("shared-route-quick-stats");
+    const timeEl = document.getElementById("shared-info-time");
+    const distEl = document.getElementById("shared-info-distance");
+    const elevSepEl = document.getElementById("shared-info-elev-sep");
+    const elevEl = document.getElementById("shared-info-ascent");
+    if (!statsEl) return;
+
+    const hasLength = Number.isFinite(Number(lengthMeters)) && Number(lengthMeters) > 0;
+    if (!isSharedRouteViewerActive || !hasLength) {
+        statsEl.classList.add("hidden");
+        return;
+    }
+
+    const meters = Number(lengthMeters);
+    const miles = meters / 1609.34;
+    const estMinutes = Math.max(1, Math.round(meters / 4.47 / 60));
+    if (timeEl) timeEl.textContent = `${estMinutes} min`;
+    if (distEl) distEl.textContent = `${miles.toFixed(1)} mi`;
+
+    const hasElev = Number.isFinite(Number(elevationGainMeters)) && Number(elevationGainMeters) > 0;
+    if (elevSepEl) elevSepEl.classList.toggle("hidden", !hasElev);
+    if (elevEl) {
+        elevEl.classList.toggle("hidden", !hasElev);
+        if (hasElev) {
+            const gainFeet = Math.round(Number(elevationGainMeters) * 3.28084);
+            elevEl.textContent = `\u2191 ${gainFeet.toLocaleString()} ft`;
+        }
+    }
+    statsEl.classList.remove("hidden");
+}
+
+function renderSharedRouteStopsCard() {
+    const container = document.getElementById("shared-route-stops-card");
+    if (!container) return;
+    if (!isSharedRouteViewerActive || !startMarker || !endMarker) {
+        container.classList.add("hidden");
+        container.innerHTML = "";
+        return;
+    }
+
+    const startLabel = (document.getElementById("route-start-input")?.value || "").trim() || "Start Point";
+    const endLabel = (document.getElementById("route-end-input")?.value || "").trim() || "Destination";
+    const namedStops = getActiveWaypointObjects().filter(wp => wp.kind !== "via");
+
+    const rows = [
+        `<div class="shared-stop-row"><span class="shared-stop-badge start" aria-hidden="true">A</span><span class="shared-stop-name" title="${escapeHtml(startLabel)}">${escapeHtml(startLabel)}</span></div>`
+    ];
+    namedStops.forEach((wp, idx) => {
+        const stopName = (wp.name || "").trim() || `Stop ${idx + 1}`;
+        rows.push(`<div class="shared-stop-row"><span class="shared-stop-badge stop" aria-hidden="true">${idx + 1}</span><span class="shared-stop-name" title="${escapeHtml(stopName)}">${escapeHtml(stopName)}</span></div>`);
+    });
+    rows.push(`<div class="shared-stop-row"><span class="shared-stop-badge end" aria-hidden="true">B</span><span class="shared-stop-name" title="${escapeHtml(endLabel)}">${escapeHtml(endLabel)}</span></div>`);
+
+    container.innerHTML = rows.join("");
+    container.classList.remove("hidden");
+}
+
+function enterSharedRouteViewerMode(options = {}) {
+    isSharedRouteViewerActive = true;
+    document.body.classList.add("shared-route-viewer");
+    setSharedViewerExpanded(false, { refit: false });
+
+    const controlPanel = document.getElementById("control-panel");
+    const panelToggle = document.getElementById("panel-toggle");
+    if (controlPanel) controlPanel.classList.remove("collapsed");
+    if (panelToggle) panelToggle.classList.add("hidden");
+
+    const topPill = document.getElementById("shared-viewer-top-pill");
+    const loadingCard = document.getElementById("shared-route-loading-card");
+    const routeInfo = document.getElementById("route-info");
+    const detailsToggle = document.getElementById("btn-shared-toggle-details");
+    const footer = document.getElementById("shared-viewer-footer");
+
+    if (topPill) topPill.classList.remove("hidden");
+    if (detailsToggle) detailsToggle.classList.remove("hidden");
+    if (footer) footer.classList.remove("hidden");
+
+    const isLoading = Boolean(options.loading);
+    if (loadingCard) loadingCard.classList.toggle("hidden", !isLoading);
+    if (isLoading && routeInfo) routeInfo.classList.add("hidden");
+
+    // Start with cues & legend collapsed inside the shared viewer
+    document.getElementById("turn-by-turn-container")?.classList.remove("shared-accordion-open");
+    document.getElementById("route-legend-box")?.classList.remove("shared-accordion-open");
+
+    hideMapContextMenu();
+    hideRouteDragHandle();
+    setRouteMarkersDraggable(false);
+}
+
+function exitSharedRouteViewerMode(options = {}) {
+    if (!isSharedRouteViewerActive && !document.body.classList.contains("shared-route-viewer")) return;
+    isSharedRouteViewerActive = false;
+    document.body.classList.remove("shared-route-viewer", "shared-viewer-expanded");
+
+    document.getElementById("shared-viewer-top-pill")?.classList.add("hidden");
+    document.getElementById("shared-route-loading-card")?.classList.add("hidden");
+    document.getElementById("shared-route-quick-stats")?.classList.add("hidden");
+    document.getElementById("shared-route-stops-card")?.classList.add("hidden");
+    document.getElementById("shared-viewer-footer")?.classList.add("hidden");
+    document.getElementById("btn-shared-toggle-details")?.classList.add("hidden");
+
+    const isLockedOfficial = activeOfficialRouteType === "b180" || activeOfficialRouteType === "b360";
+    setRouteMarkersDraggable(!isLockedOfficial);
+
+    if (options.openPlanner !== false) {
+        switchAppSection("plan");
+        const secPlan = document.getElementById("sec-plan");
+        if (secPlan) secPlan.open = true;
+        setControlPanelCollapsed(false);
+        setTimeout(() => {
+            map?.resize();
+            if (activeRouteBoundsPoints.length > 0) {
+                fitMapToLatLngs(map, activeRouteBoundsPoints, getFitBoundsOptions());
+            }
+        }, 300);
+    }
+}
+
+window.isSharedRouteViewerActive = () => isSharedRouteViewerActive;
 
 function hasSharedRouteQueryParams() {
     const params = new URLSearchParams(window.location.search);
@@ -4164,6 +4358,41 @@ async function openShareRouteModal(routePayload) {
     const previewImg = document.getElementById("share-route-preview-img");
     const urlInput = document.getElementById("share-route-url-input");
     const nativeBtn = document.getElementById("btn-native-share-url");
+    const detailsToggleBtn = document.getElementById("btn-shared-toggle-details");
+    const editRouteBtn = document.getElementById("btn-shared-edit-route");
+    const exploreBtn = document.getElementById("btn-shared-explore");
+    const tbtHeading = document.getElementById("turn-by-turn-heading");
+    const legendHeading = document.getElementById("route-legend-heading");
+
+    if (detailsToggleBtn) {
+        detailsToggleBtn.addEventListener("click", () => {
+            if (!isSharedRouteViewerActive) return;
+            setSharedViewerExpanded(!document.body.classList.contains("shared-viewer-expanded"));
+        });
+    }
+    if (editRouteBtn) {
+        editRouteBtn.addEventListener("click", () => {
+            exitSharedRouteViewerMode({ openPlanner: true });
+            showToast("Editing route in planner.");
+        });
+    }
+    if (exploreBtn) {
+        exploreBtn.addEventListener("click", () => {
+            exitSharedRouteViewerMode({ openPlanner: true });
+        });
+    }
+    if (tbtHeading) {
+        tbtHeading.addEventListener("click", () => {
+            if (!isSharedRouteViewerActive) return;
+            document.getElementById("turn-by-turn-container")?.classList.toggle("shared-accordion-open");
+        });
+    }
+    if (legendHeading) {
+        legendHeading.addEventListener("click", () => {
+            if (!isSharedRouteViewerActive) return;
+            document.getElementById("route-legend-box")?.classList.toggle("shared-accordion-open");
+        });
+    }
     if (!modal || !urlInput) return;
 
     modal.classList.remove("hidden");
@@ -4226,6 +4455,41 @@ function initShareRouteControls() {
     const closeBtn = document.getElementById("btn-close-share-modal");
     const copyBtn = document.getElementById("btn-copy-share-url");
     const nativeBtn = document.getElementById("btn-native-share-url");
+    const detailsToggleBtn = document.getElementById("btn-shared-toggle-details");
+    const editRouteBtn = document.getElementById("btn-shared-edit-route");
+    const exploreBtn = document.getElementById("btn-shared-explore");
+    const tbtHeading = document.getElementById("turn-by-turn-heading");
+    const legendHeading = document.getElementById("route-legend-heading");
+
+    if (detailsToggleBtn) {
+        detailsToggleBtn.addEventListener("click", () => {
+            if (!isSharedRouteViewerActive) return;
+            setSharedViewerExpanded(!document.body.classList.contains("shared-viewer-expanded"));
+        });
+    }
+    if (editRouteBtn) {
+        editRouteBtn.addEventListener("click", () => {
+            exitSharedRouteViewerMode({ openPlanner: true });
+            showToast("Editing route in planner.");
+        });
+    }
+    if (exploreBtn) {
+        exploreBtn.addEventListener("click", () => {
+            exitSharedRouteViewerMode({ openPlanner: true });
+        });
+    }
+    if (tbtHeading) {
+        tbtHeading.addEventListener("click", () => {
+            if (!isSharedRouteViewerActive) return;
+            document.getElementById("turn-by-turn-container")?.classList.toggle("shared-accordion-open");
+        });
+    }
+    if (legendHeading) {
+        legendHeading.addEventListener("click", () => {
+            if (!isSharedRouteViewerActive) return;
+            document.getElementById("route-legend-box")?.classList.toggle("shared-accordion-open");
+        });
+    }
 
     if (shareBtn) {
         shareBtn.addEventListener("click", () => openShareRouteModal(buildSharePayloadFromCurrentPlan()));
@@ -4295,6 +4559,7 @@ async function applySharedRoutePayload(route) {
 
     document.querySelectorAll(".preset-item.active").forEach(el => el.classList.remove("active"));
     switchAppSection("plan");
+    enterSharedRouteViewerMode({ loading: true });
 
     await loadPresetRoute(
         [route.start_lat, route.start_lon],
@@ -4307,8 +4572,16 @@ async function applySharedRoutePayload(route) {
             endLabel: route.end_point_name || ""
         }
     );
+    enterSharedRouteViewerMode({ loading: false });
     setSharedRouteBannerVisible(true);
+    renderSharedRouteStopsCard();
+    renderSharedRouteQuickStats(lastRouteLengthMeters, lastRouteElevationGainMeters);
     updateSaveRouteButtonState();
+    setTimeout(() => {
+        if (activeRouteBoundsPoints.length > 0) {
+            fitMapToLatLngs(map, activeRouteBoundsPoints, getFitBoundsOptions());
+        }
+    }, 80);
 }
 
 async function loadIncomingSharedRouteFromUrl() {
@@ -4328,6 +4601,7 @@ async function loadIncomingSharedRouteFromUrl() {
             console.error("[ShareRoute] Failed to load shared route:", err);
             showToast("Unable to load shared route right now.");
         }
+        exitSharedRouteViewerMode({ openPlanner: true });
         initWelcomeModal();
         return;
     }
@@ -4880,6 +5154,9 @@ async function calculateRoute(options = {}) {
         setCurrentRouteTitle(currentRouteTitle);
         renderLegsSummary(lastRouteLegs, getActiveWaypointObjects());
         renderElevationProfile(data.elevation_summary, data.elevation_profile, data.segments);
+        renderSharedRouteQuickStats(lastRouteLengthMeters, lastRouteElevationGainMeters);
+        renderSharedRouteStopsCard();
+        document.getElementById("shared-route-loading-card")?.classList.add("hidden");
         document.getElementById("route-info").classList.remove("hidden");
         updateRoutePlannerToolbarState();
         updateSaveRouteButtonState();
@@ -4889,6 +5166,7 @@ async function calculateRoute(options = {}) {
 
     } catch (err) {
         console.error("Failed to fetch route:", err);
+        document.getElementById("shared-route-loading-card")?.classList.add("hidden");
         alert("Unable to connect to routing server. Make sure the backend routing service is running.");
     }
 }
@@ -5107,10 +5385,11 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
     const endLatLng = toLatLng(endCoords);
 
     // Set Start
+    const markersDraggable = !isSharedRouteViewerActive;
     startMarker = createPinMarker(startLatLng, {
-        draggable: true,
+        draggable: markersDraggable,
         icon: createCustomIcon("green"),
-        popupHtml: "<strong>Start Point</strong><br>Drag to move"
+        popupHtml: markersDraggable ? "<strong>Start Point</strong><br>Drag to move" : "<strong>Start Point</strong>"
     });
     setupMarkerEvents("start", startMarker);
     if (labels.startLabel) {
@@ -5121,9 +5400,9 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
 
     // Set Destination
     endMarker = createPinMarker(endLatLng, {
-        draggable: true,
+        draggable: markersDraggable,
         icon: createCustomIcon("red"),
-        popupHtml: "<strong>Destination</strong><br>Drag to move"
+        popupHtml: markersDraggable ? "<strong>Destination</strong><br>Drag to move" : "<strong>Destination</strong>"
     });
     setupMarkerEvents("end", endMarker);
     if (labels.endLabel) {
@@ -5141,7 +5420,7 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
     updateSaveRouteButtonState();
 
     // Trigger path calculation
-    calculateRoute();
+    return calculateRoute();
 }
 
 function drawOfficialGeoJSON(data, routeType) {
@@ -7062,7 +7341,17 @@ function getFitBoundsOptions() {
     const controlPanel = document.getElementById("control-panel");
     const isMobile = window.innerWidth < 768;
     const isPanelOpen = controlPanel && !controlPanel.classList.contains("collapsed");
-    
+
+    if (isSharedRouteViewerActive) {
+        if (isMobile) {
+            const panelHeight = controlPanel?.offsetHeight || 190;
+            options.padding = { top: 68, right: 24, bottom: panelHeight + 24, left: 24 };
+        } else {
+            options.padding = { top: 40, right: 40, bottom: 40, left: 400 };
+        }
+        return options;
+    }
+
     if (isPanelOpen) {
         if (isMobile) {
             const panelHeight = controlPanel.offsetHeight || 0;

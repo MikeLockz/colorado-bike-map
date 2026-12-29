@@ -4378,3 +4378,593 @@ input[type="range"]::-webkit-slider-thumb:hover {
     width: 100%;
     margin-top: 8px;
 }
+
+/* ====================================
+   SHARED ROUTE VIEWER MODE (WEB + MOBILE)
+   ==================================== */
+
+.shared-viewer-top-pill {
+    position: absolute;
+    top: calc(env(safe-area-inset-top, 0px) + 16px);
+    left: calc(env(safe-area-inset-left, 0px) + 16px);
+    z-index: 1002;
+}
+
+.shared-viewer-top-pill.hidden {
+    display: none !important;
+}
+
+.shared-viewer-explore-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 14px;
+    border-radius: 999px;
+    background: var(--bg-sidebar);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.42);
+    transition: border-color 0.2s ease, transform 0.15s ease, color 0.2s ease;
+}
+
+.shared-viewer-explore-btn > i {
+    color: var(--accent-color);
+    font-size: 15px;
+}
+
+.shared-viewer-explore-btn:hover {
+    border-color: var(--accent-color);
+    transform: translateY(-1px);
+}
+
+.shared-viewer-explore-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding-left: 8px;
+    border-left: 1px solid rgba(255, 255, 255, 0.16);
+    color: var(--accent-color);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.shared-viewer-explore-tag i {
+    font-size: 10px;
+}
+
+.shared-route-loading-card {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 18px 20px;
+}
+
+.shared-route-loading-card.hidden {
+    display: none;
+}
+
+.shared-route-loading-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.shared-route-loading-copy strong {
+    font-size: 14px;
+    color: var(--text-primary);
+}
+
+.shared-route-loading-copy span {
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.shared-route-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.shared-details-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    margin-bottom: 10px;
+}
+
+.shared-details-toggle-btn:hover {
+    color: var(--text-primary);
+    border-color: var(--accent-color);
+}
+
+.shared-details-toggle-btn.hidden {
+    display: none;
+}
+
+@media (min-width: 768px) {
+    .shared-details-toggle-btn {
+        display: none !important;
+    }
+}
+
+.shared-route-quick-stats {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: -4px 0 12px;
+    font-size: 13px;
+    color: var(--text-secondary);
+}
+
+.shared-route-quick-stats.hidden {
+    display: none;
+}
+
+.shared-stat-time {
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--accent-color);
+}
+
+.shared-stat-dist {
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.shared-stat-elev {
+    color: var(--text-secondary);
+    font-weight: 500;
+}
+
+.shared-stat-dot {
+    opacity: 0.45;
+}
+
+.shared-stat-dot.hidden,
+.shared-stat-elev.hidden {
+    display: none;
+}
+
+.shared-route-stops-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    margin-top: 12px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.shared-route-stops-card.hidden {
+    display: none;
+}
+
+.shared-stop-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 12.5px;
+    color: var(--text-primary);
+    min-width: 0;
+}
+
+.shared-stop-badge {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 700;
+    flex-shrink: 0;
+}
+
+.shared-stop-badge.start {
+    background: rgba(16, 185, 129, 0.2);
+    color: #34d399;
+    border: 1px solid rgba(52, 211, 153, 0.45);
+}
+
+.shared-stop-badge.stop {
+    background: rgba(255, 179, 0, 0.18);
+    color: #fbbf24;
+    border: 1px solid rgba(251, 191, 36, 0.45);
+}
+
+.shared-stop-badge.end {
+    border-radius: 5px;
+    background: rgba(239, 68, 68, 0.2);
+    color: #f87171;
+    border: 1px solid rgba(248, 113, 113, 0.45);
+}
+
+.shared-stop-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.shared-accordion-chevron {
+    display: none;
+    margin-left: auto;
+    font-size: 10px;
+    transition: transform 0.2s ease;
+}
+
+.shared-viewer-footer {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.shared-viewer-footer.hidden {
+    display: none;
+}
+
+.shared-edit-route-btn {
+    width: 100%;
+    justify-content: center;
+    gap: 8px;
+    padding: 10px 14px;
+    font-size: 13px;
+}
+
+/* Active Shared Route Viewer layout (Desktop + Mobile) */
+body.shared-route-viewer .panel-header,
+body.shared-route-viewer .app-tab-bar,
+body.shared-route-viewer #sec-plan,
+body.shared-route-viewer #sec-instructions,
+body.shared-route-viewer #panel-toggle {
+    display: none !important;
+}
+
+body.shared-route-viewer .control-panel {
+    top: 72px;
+    left: 16px;
+    bottom: auto;
+    width: 356px;
+    height: auto;
+    max-height: calc(100% - 92px);
+    border-radius: 16px;
+}
+
+body.shared-route-viewer .panel-body {
+    padding: 0;
+}
+
+body.shared-route-viewer #route-info {
+    display: flex;
+    flex-direction: column;
+    padding: 16px 18px 18px;
+    border-top: none;
+    background: transparent;
+}
+
+body.shared-route-viewer #route-info.hidden {
+    display: none;
+}
+
+body.shared-route-viewer #route-info .shared-route-header-row { order: 1; }
+body.shared-route-viewer #route-info h2 {
+    order: 2;
+    font-size: 17px;
+    line-height: 1.3;
+    color: var(--text-primary);
+    margin-bottom: 8px;
+}
+body.shared-route-viewer #route-info h2 i {
+    display: none;
+}
+body.shared-route-viewer #shared-route-quick-stats { order: 3; }
+body.shared-route-viewer #route-info-actions {
+    order: 4;
+    margin-top: 0;
+}
+body.shared-route-viewer #route-info .info-grid {
+    display: none;
+}
+body.shared-route-viewer #shared-route-stops-card { order: 5; }
+body.shared-route-viewer #route-legs-summary { order: 6; margin-top: 10px; }
+body.shared-route-viewer #route-elevation-box { order: 7; margin-top: 12px; margin-bottom: 0; }
+body.shared-route-viewer #turn-by-turn-container { order: 8; margin-top: 12px; margin-bottom: 0; }
+body.shared-route-viewer #route-legend-box { order: 9; margin-top: 12px; }
+body.shared-route-viewer #shared-viewer-footer { order: 10; }
+
+/* Compact icon-only Save button inside Shared Viewer action row */
+body.shared-route-viewer #btn-save-route #btn-save-route-label {
+    display: none;
+}
+
+body.shared-route-viewer #btn-save-route,
+body.shared-route-viewer #btn-share-route {
+    width: 44px;
+    padding: 10px 0;
+    justify-content: center;
+}
+
+/* Collapsible cues & legend in Shared Viewer */
+body.shared-route-viewer .shared-accordion-chevron {
+    display: inline-block;
+}
+
+body.shared-route-viewer #turn-by-turn-heading,
+body.shared-route-viewer #route-legend-heading {
+    cursor: pointer;
+    user-select: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 0;
+}
+
+body.shared-route-viewer #turn-by-turn-container.shared-accordion-open #turn-by-turn-heading,
+body.shared-route-viewer #route-legend-box.shared-accordion-open #route-legend-heading {
+    margin-bottom: 8px;
+}
+
+body.shared-route-viewer #turn-by-turn-container.shared-accordion-open .shared-accordion-chevron,
+body.shared-route-viewer #route-legend-box.shared-accordion-open .shared-accordion-chevron {
+    transform: rotate(180deg);
+}
+
+body.shared-route-viewer #turn-by-turn-container:not(.shared-accordion-open) .cue-scroll-wrapper,
+body.shared-route-viewer #route-legend-box:not(.shared-accordion-open) .legend-grid {
+    display: none;
+}
+
+body.shared-route-viewer #route-legend-box {
+    padding: 10px 12px;
+    background: rgba(255, 255, 255, 0.015);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 8px;
+}
+
+/* Hide shared viewer shell completely during active navigation */
+body.shared-route-viewer.nav-session-active .shared-viewer-top-pill,
+body.shared-route-viewer.nav-session-active .control-panel {
+    display: none !important;
+}
+
+/* Mobile Shared Route Viewer: Map-First Peek Card + Expandable Sheet */
+@media (max-width: 767px) {
+    body.shared-route-viewer .shared-viewer-top-pill {
+        top: calc(env(safe-area-inset-top, 0px) + 12px);
+        left: calc(env(safe-area-inset-left, 0px) + 12px);
+        max-width: calc(100vw - 80px);
+    }
+
+    body.shared-route-viewer .shared-viewer-explore-btn {
+        padding: 8px 12px;
+        font-size: 12px;
+    }
+
+    body.shared-route-viewer .maplibregl-ctrl-top-right .maplibregl-ctrl-group {
+        display: none;
+    }
+
+    body.shared-route-viewer .map-floating-btn {
+        top: calc(env(safe-area-inset-top, 0px) + 12px);
+        right: calc(env(safe-area-inset-right, 0px) + 12px);
+        width: 42px;
+        height: 42px;
+    }
+
+    body.shared-route-viewer .map-floating-btn.map-theme-floating-btn {
+        top: calc(env(safe-area-inset-top, 0px) + 62px);
+        bottom: auto;
+    }
+
+    body.shared-route-viewer .control-panel {
+        top: auto;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        width: 100%;
+        height: auto;
+        max-height: 240px;
+        border-radius: 18px 18px 0 0;
+        transition: max-height 0.28s cubic-bezier(0.4, 0, 0.2, 1), transform 0.28s cubic-bezier(0.4, 0, 0.2, 1);
+    }
+
+    body.shared-route-viewer.shared-viewer-expanded .control-panel {
+        max-height: 68vh;
+        max-height: 68dvh;
+    }
+
+    body.shared-route-viewer .grab-bar {
+        display: block;
+        margin: 8px auto 4px;
+    }
+
+    body.shared-route-viewer .panel-body {
+        padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
+    }
+
+    body.shared-route-viewer #route-info {
+        padding: 4px 16px 6px;
+    }
+
+    body.shared-route-viewer #route-info h2 {
+        font-size: 16px;
+        margin-bottom: 6px;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+    }
+
+    body.shared-route-viewer:not(.shared-viewer-expanded) #shared-route-stops-card,
+    body.shared-route-viewer:not(.shared-viewer-expanded) #route-legs-summary,
+    body.shared-route-viewer:not(.shared-viewer-expanded) #route-elevation-box,
+    body.shared-route-viewer:not(.shared-viewer-expanded) #turn-by-turn-container,
+    body.shared-route-viewer:not(.shared-viewer-expanded) #route-legend-box,
+    body.shared-route-viewer:not(.shared-viewer-expanded) #shared-viewer-footer {
+        display: none !important;
+    }
+
+    body.shared-route-viewer.shared-viewer-expanded #btn-shared-toggle-details i {
+        transform: rotate(180deg);
+    }
+}
+
+/* ====================================
+   ZERO-FRICTION NAVIGATION FALLBACK BAR
+   ==================================== */
+
+.nav-top-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    pointer-events: none;
+}
+
+.nav-top-stack > * {
+    pointer-events: auto;
+}
+
+.nav-fallback-bar {
+    margin: 0 16px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: rgba(18, 20, 26, 0.92);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 179, 0, 0.28);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.nav-fallback-bar.hidden {
+    display: none !important;
+}
+
+.nav-fallback-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.nav-fallback-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #ffd573;
+}
+
+.nav-fallback-status i {
+    color: #ffb300;
+    font-size: 12px;
+}
+
+.nav-fallback-status-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.nav-fallback-link-btn {
+    background: rgba(255, 179, 0, 0.12);
+    border: 1px solid rgba(255, 179, 0, 0.35);
+    color: #ffd573;
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.nav-fallback-link-btn:hover {
+    background: rgba(255, 179, 0, 0.24);
+    color: #ffffff;
+}
+
+.nav-fallback-link-btn.hidden {
+    display: none !important;
+}
+
+.nav-fallback-stepper {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.nav-step-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-width: 84px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.nav-step-btn:hover:not(:disabled) {
+    background: rgba(100, 255, 218, 0.14);
+    border-color: var(--accent-color);
+    color: var(--accent-color);
+}
+
+.nav-step-btn:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
+}
+
+.nav-step-counter {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.nav-manual-step-marker {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #ffb300;
+    border: 3px solid #ffffff;
+    box-shadow: 0 0 0 6px rgba(255, 179, 0, 0.28), 0 3px 10px rgba(0, 0, 0, 0.45);
+}
+
+@media (max-width: 767px) {
+    .nav-fallback-bar {
+        margin: 0 12px;
+        padding: 9px 12px;
+    }
+}

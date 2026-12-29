@@ -40,7 +40,11 @@ const Navigation = (() => {
         stopsDrawerOpen: false,
         isPickingStopOnMap: false,
         navSearchTimer: null,
-        navSearchAbort: null
+        navSearchAbort: null,
+        manualFallback: false,
+        fallbackReason: null,
+        manualStepMarker: null,
+        gpsFallbackTimer: null
     };
 
     // --- Constants ---
@@ -50,9 +54,11 @@ const Navigation = (() => {
     const PRE_ANNOUNCE_DIST = 200;  // meters — "In 600 feet..."
     const CONFIRM_DIST = 30;        // meters — "Turn left now"
     const PASSED_MANEUVER_DIST = 20; // meters beyond a maneuver before advancing
+    const GPS_INITIAL_LOCK_FALLBACK_MS = 6000;
     const ANNOUNCED_PRE = new Set();
     const ANNOUNCED_CONFIRM = new Set();
     let navControlsInitialized = false;
+    let navFallbackControlsInitialized = false;
 
     function normalizeNavWaypoints(rawWaypoints) {
         if (!Array.isArray(rawWaypoints)) return [];
@@ -153,14 +159,24 @@ const Navigation = (() => {
         state.isRerouting = false;
         state.stopsDrawerOpen = false;
         state.isPickingStopOnMap = false;
+        state.manualFallback = false;
+        state.fallbackReason = null;
+        clearTimeout(state.gpsFallbackTimer);
+        state.gpsFallbackTimer = null;
+        if (state.manualStepMarker) {
+            state.manualStepMarker.remove();
+            state.manualStepMarker = null;
+        }
         state.sessionToken = (state.sessionToken || 0) + 1;
         const activeSessionToken = state.sessionToken;
         ANNOUNCED_PRE.clear();
         ANNOUNCED_CONFIRM.clear();
 
         initNavStopsControls();
+        initNavFallbackControls();
         setStopsDrawerOpen(false);
         setMapPickMode(false);
+        renderManualFallbackUI();
 
         // Save map state for restore
         state.mapInstance = mapInstance;
@@ -176,29 +192,18 @@ const Navigation = (() => {
         // Show nav overlay
         showOverlay();
 
+        // Immediately display the first turn cue and total trip stats (zero-friction start)
+        if (state.maneuvers.length > 0) {
+            const firstManeuver = state.maneuvers[0];
+            updateManeuverBanner(firstManeuver, firstManeuver.distanceToNext || null);
+        }
+        renderBottomBarStats(computeRouteTotalMeters());
+
         // Wire up permissions fix buttons
         const btnFixGps = document.getElementById('btn-fix-gps');
         if (btnFixGps) {
             btnFixGps.onclick = () => {
-                const requestFn = typeof window.requestBrowserPosition === 'function'
-                    ? window.requestBrowserPosition
-                    : (ok, err, opts) => navigator.geolocation.getCurrentPosition(ok, err, opts);
-                if ('geolocation' in navigator) {
-                    requestFn(
-                        (pos) => {
-                            if (!state.active || state.sessionToken !== activeSessionToken) return;
-                            showToast("GPS location acquired!");
-                            onPositionUpdate(pos, mapInstance);
-                        },
-                        (err) => {
-                            if (!state.active || state.sessionToken !== activeSessionToken) return;
-                            onPositionError(err, mapInstance, activeSessionToken);
-                        },
-                        { enableHighAccuracy: true, maximumAge: 10000, timeout: 8000, fallbackMaximumAge: 15000 }
-                    );
-                } else if (window.showLocationSettingsModal) {
-                    window.showLocationSettingsModal();
-                }
+                retryGpsWatch(activeSessionToken, { explicitRetry: true });
             };
         }
 
@@ -216,52 +221,302 @@ const Navigation = (() => {
             };
         }
 
-        // Zoom in for flat 2D navigation
-        mapInstance.easeTo({ zoom: 17, pitch: 0, duration: 400 });
+        // Zoom in cleanly on the route start in flat 2D navigation
+        const startCoord = state.routeCoords[0];
+        if (startCoord && Number.isFinite(startCoord[0]) && Number.isFinite(startCoord[1])) {
+            mapInstance.easeTo({ center: [startCoord[1], startCoord[0]], zoom: 16.5, bearing: 0, pitch: 0, duration: 400 });
+        } else {
+            mapInstance.easeTo({ zoom: 17, pitch: 0, duration: 400 });
+        }
 
-        // Request wake lock
+        // Request wake lock (best-effort)
         requestWakeLock();
-        
-        // Start route recording
-        startRouteLogging(segments);
 
-        // Start GPS
-        if ('geolocation' in navigator) {
-            const urlParams = new URLSearchParams(window.location?.search || '');
-            const isDebugOrSim = urlParams.has('debug') || urlParams.has('sim');
-            const mockState = isDebugOrSim ? (localStorage.getItem("mock_geolocation_state") || "default") : "default";
-            if (mockState === "default" && !window.isSecureContext) {
-                showToast('Insecure Context: Geolocation requires HTTPS or localhost on mobile.');
-                stop(mapInstance);
-                return;
+        // Start GPS with safe fallback to manual turn-by-turn if unavailable
+        startGpsTrackingWithFallback(mapInstance, activeSessionToken);
+
+        // Start route recording only when GPS tracking is active (lazy-starts if GPS locks later)
+        if (!state.manualFallback) {
+            startRouteLogging(segments);
+        }
+
+        // Request device orientation for compass heading (best-effort)
+        requestDeviceOrientation();
+
+        renderNavStopsUI();
+    }
+
+    function computeRouteTotalMeters() {
+        if (Array.isArray(state.segments) && state.segments.length > 0) {
+            const segSum = state.segments.reduce((acc, seg) => acc + (Number(seg?.length) || 0), 0);
+            if (segSum > 0) return segSum;
+        }
+        let total = 0;
+        for (let i = 0; i < state.routeCoords.length - 1; i++) {
+            total += getDistance(
+                state.routeCoords[i][0], state.routeCoords[i][1],
+                state.routeCoords[i + 1][0], state.routeCoords[i + 1][1]
+            );
+        }
+        return total;
+    }
+
+    function renderBottomBarStats(remainingMeters) {
+        const distEl = document.getElementById('nav-remaining-dist');
+        const etaEl = document.getElementById('nav-eta');
+        if (!Number.isFinite(remainingMeters) || remainingMeters < 0) return;
+
+        const remainingMiles = (remainingMeters / 1609.34).toFixed(1);
+        const etaMinutes = Math.max(0, Math.ceil(remainingMeters / CASUAL_SPEED_MPS / 60));
+
+        if (distEl) distEl.textContent = `${remainingMiles} mi`;
+        if (etaEl) etaEl.textContent = `${etaMinutes} min`;
+    }
+
+    function updateManualStepMarker(coord) {
+        if (!state.mapInstance || !coord || !Number.isFinite(coord[0]) || !Number.isFinite(coord[1])) {
+            if (state.manualStepMarker) {
+                state.manualStepMarker.remove();
+                state.manualStepMarker = null;
             }
-            state.usedLowAccuracyWatchFallback = false;
-            state.lastAcceptedPositionTs = 0;
-            state.watchId = navigator.geolocation.watchPosition(
+            return;
+        }
+        if (typeof maplibregl === 'undefined' || !maplibregl.Marker) return;
+        if (!state.manualStepMarker) {
+            const el = document.createElement('div');
+            el.className = 'nav-manual-step-marker';
+            state.manualStepMarker = new maplibregl.Marker({ element: el, anchor: 'center' })
+                .setLngLat([coord[1], coord[0]])
+                .addTo(state.mapInstance);
+        } else {
+            state.manualStepMarker.setLngLat([coord[1], coord[0]]);
+        }
+    }
+
+    function getFallbackReasonLabel(reason) {
+        switch (reason) {
+            case 'denied':
+                return 'Location blocked \u2014 step through turns manually';
+            case 'unsupported':
+                return 'Location unsupported \u2014 step through turns manually';
+            case 'insecure':
+                return 'Location requires HTTPS \u2014 step through turns manually';
+            case 'timeout':
+                return 'Still locating GPS \u2014 step through turns meanwhile';
+            case 'unavailable':
+            default:
+                return 'Location unavailable \u2014 step through turns manually';
+        }
+    }
+
+    function renderManualFallbackUI() {
+        const bar = document.getElementById('nav-fallback-bar');
+        if (!bar) return;
+
+        if (!state.active || !state.manualFallback) {
+            bar.classList.add('hidden');
+            return;
+        }
+
+        bar.classList.remove('hidden');
+        const reasonEl = document.getElementById('nav-fallback-reason');
+        const retryBtn = document.getElementById('btn-nav-retry-gps');
+        const helpBtn = document.getElementById('btn-nav-gps-help');
+        const prevBtn = document.getElementById('btn-nav-prev-step');
+        const nextBtn = document.getElementById('btn-nav-next-step');
+        const counterEl = document.getElementById('nav-fallback-step-counter');
+
+        if (reasonEl) {
+            reasonEl.textContent = getFallbackReasonLabel(state.fallbackReason);
+        }
+        const canRetry = Boolean(
+            typeof navigator !== 'undefined' &&
+            'geolocation' in navigator &&
+            state.fallbackReason !== 'unsupported' &&
+            state.fallbackReason !== 'insecure'
+        );
+        if (retryBtn) retryBtn.classList.toggle('hidden', !canRetry);
+        if (helpBtn) helpBtn.classList.toggle('hidden', state.fallbackReason !== 'denied');
+
+        const total = state.maneuvers.length;
+        const idx = Math.max(0, Math.min(total - 1, state.currentManeuverIdx));
+        if (counterEl) {
+            counterEl.textContent = total > 0 ? `${idx + 1} / ${total}` : '0 / 0';
+        }
+        if (prevBtn) prevBtn.disabled = total <= 1 || idx <= 0;
+        if (nextBtn) nextBtn.disabled = total <= 1 || idx >= total - 1;
+    }
+
+    function focusManualStep(targetIdx, options = {}) {
+        if (!state.active || state.maneuvers.length === 0) {
+            renderManualFallbackUI();
+            return;
+        }
+        const clamped = Math.max(0, Math.min(state.maneuvers.length - 1, targetIdx));
+        state.currentManeuverIdx = clamped;
+        const maneuver = state.maneuvers[clamped];
+
+        updateManeuverBanner(maneuver, maneuver.distanceToNext > 0 ? maneuver.distanceToNext : null);
+
+        const totalMeters = computeRouteTotalMeters();
+        const remaining = Math.max(0, totalMeters - (Number(maneuver.distanceFromStart) || 0));
+        renderBottomBarStats(remaining);
+
+        if (maneuver.triggerCoord && state.mapInstance && !state.isPickingStopOnMap) {
+            const [lat, lng] = maneuver.triggerCoord;
+            state.mapInstance.easeTo({
+                center: [lng, lat],
+                zoom: 16.5,
+                bearing: 0,
+                pitch: 0,
+                duration: 380
+            });
+            updateManualStepMarker(maneuver.triggerCoord);
+        }
+
+        if (options.announce) {
+            speak(maneuver.instruction);
+        }
+        renderManualFallbackUI();
+    }
+
+    function enterManualFallbackMode(reason, options = {}) {
+        if (!state.active) return;
+        clearTimeout(state.gpsFallbackTimer);
+        state.gpsFallbackTimer = null;
+        state.manualFallback = true;
+        state.fallbackReason = reason || 'unavailable';
+
+        updateNavPermissionsPanel();
+        focusManualStep(state.currentManeuverIdx || 0, { announce: false });
+
+        if (options.toastMessage) {
+            showToast(options.toastMessage);
+        }
+    }
+
+    function exitManualFallbackMode() {
+        clearTimeout(state.gpsFallbackTimer);
+        state.gpsFallbackTimer = null;
+        state.manualFallback = false;
+        state.fallbackReason = null;
+        if (state.manualStepMarker) {
+            state.manualStepMarker.remove();
+            state.manualStepMarker = null;
+        }
+        renderManualFallbackUI();
+    }
+
+    function startGpsTrackingWithFallback(mapInstance, activeSessionToken, options = {}) {
+        if (state.watchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+            navigator.geolocation.clearWatch(state.watchId);
+            state.watchId = null;
+        }
+        clearTimeout(state.gpsFallbackTimer);
+        state.gpsFallbackTimer = null;
+
+        if (typeof navigator === 'undefined' || !('geolocation' in navigator) || !navigator.geolocation) {
+            enterManualFallbackMode('unsupported', {
+                toastMessage: 'Location not supported here \u2014 use Next/Prev to follow turns.'
+            });
+            return;
+        }
+
+        const urlParams = new URLSearchParams(window.location?.search || '');
+        const isDebugOrSim = urlParams.has('debug') || urlParams.has('sim');
+        const mockState = isDebugOrSim ? (localStorage.getItem("mock_geolocation_state") || "default") : "default";
+        if (mockState === "default" && window.isSecureContext === false) {
+            enterManualFallbackMode('insecure', {
+                toastMessage: 'Location requires HTTPS \u2014 step through turns manually.'
+            });
+            return;
+        }
+
+        state.usedLowAccuracyWatchFallback = false;
+        state.lastAcceptedPositionTs = 0;
+
+        // If GPS takes too long for initial lock, seamlessly offer manual stepping while watch stays live
+        state.gpsFallbackTimer = setTimeout(() => {
+            if (state.active && state.sessionToken === activeSessionToken && !state.position && !state.manualFallback) {
+                enterManualFallbackMode('timeout');
+            }
+        }, GPS_INITIAL_LOCK_FALLBACK_MS);
+
+        if (options.explicitRetry) {
+            const requestFn = typeof window.requestBrowserPosition === 'function'
+                ? window.requestBrowserPosition
+                : (ok, err, opts) => navigator.geolocation.getCurrentPosition(ok, err, opts);
+            requestFn(
                 (pos) => {
                     if (!state.active || state.sessionToken !== activeSessionToken) return;
+                    showToast("GPS location acquired!");
                     onPositionUpdate(pos, mapInstance);
                 },
                 (err) => {
                     if (!state.active || state.sessionToken !== activeSessionToken) return;
                     onPositionError(err, mapInstance, activeSessionToken);
                 },
-                {
-                    enableHighAccuracy: true,
-                    maximumAge: 3000,
-                    timeout: 10000
-                }
+                { enableHighAccuracy: true, maximumAge: 10000, timeout: 8000, fallbackMaximumAge: 15000 }
             );
-        } else {
-            showToast('Geolocation is not supported by this browser.');
-            stop(mapInstance);
         }
 
-        // Request device orientation for compass heading (iOS needs permission)
-        requestDeviceOrientation();
+        state.watchId = navigator.geolocation.watchPosition(
+            (pos) => {
+                if (!state.active || state.sessionToken !== activeSessionToken) return;
+                onPositionUpdate(pos, mapInstance);
+            },
+            (err) => {
+                if (!state.active || state.sessionToken !== activeSessionToken) return;
+                onPositionError(err, mapInstance, activeSessionToken);
+            },
+            {
+                enableHighAccuracy: true,
+                maximumAge: 3000,
+                timeout: 10000
+            }
+        );
+    }
 
-        updateBottomBar();
-        renderNavStopsUI();
+    function retryGpsWatch(activeSessionToken = state.sessionToken, options = {}) {
+        if (!state.active || !state.mapInstance) return;
+        startGpsTrackingWithFallback(state.mapInstance, activeSessionToken, { explicitRetry: Boolean(options.explicitRetry) });
+    }
+
+    function initNavFallbackControls() {
+        if (navFallbackControlsInitialized) return;
+        navFallbackControlsInitialized = true;
+
+        const prevBtn = document.getElementById('btn-nav-prev-step');
+        const nextBtn = document.getElementById('btn-nav-next-step');
+        const retryBtn = document.getElementById('btn-nav-retry-gps');
+        const helpBtn = document.getElementById('btn-nav-gps-help');
+
+        if (prevBtn) {
+            prevBtn.addEventListener('click', () => {
+                if (!state.active) return;
+                focusManualStep(state.currentManeuverIdx - 1, { announce: true });
+            });
+        }
+        if (nextBtn) {
+            nextBtn.addEventListener('click', () => {
+                if (!state.active) return;
+                focusManualStep(state.currentManeuverIdx + 1, { announce: true });
+            });
+        }
+        if (retryBtn) {
+            retryBtn.addEventListener('click', () => {
+                if (!state.active) return;
+                showToast('Retrying GPS location...');
+                retryGpsWatch(state.sessionToken, { explicitRetry: true });
+            });
+        }
+        if (helpBtn) {
+            helpBtn.addEventListener('click', () => {
+                if (typeof window.showLocationSettingsModal === 'function') {
+                    window.showLocationSettingsModal();
+                }
+            });
+        }
     }
 
     function stop(mapInstance) {
@@ -269,6 +524,8 @@ const Navigation = (() => {
         state.active = false;
 
         // Stop GPS
+        clearTimeout(state.gpsFallbackTimer);
+        state.gpsFallbackTimer = null;
         if (state.watchId !== null) {
             navigator.geolocation.clearWatch(state.watchId);
             state.watchId = null;
@@ -283,7 +540,7 @@ const Navigation = (() => {
         // Stop compass listener
         window.removeEventListener('deviceorientation', onDeviceOrientation);
 
-        // Remove user marker
+        // Remove user & manual step markers
         if (state.userMarker) {
             state.userMarker.remove();
             state.userMarker = null;
@@ -292,6 +549,13 @@ const Navigation = (() => {
             state.headingConeMarker.remove();
             state.headingConeMarker = null;
         }
+        if (state.manualStepMarker) {
+            state.manualStepMarker.remove();
+            state.manualStepMarker = null;
+        }
+        state.manualFallback = false;
+        state.fallbackReason = null;
+        renderManualFallbackUI();
 
         // Restore map view (including bearing & pitch)
         const targetMap = mapInstance || state.mapInstance;
@@ -398,6 +662,14 @@ const Navigation = (() => {
 
         state.position = { lat: smoothLat, lng: smoothLng, accuracy, speed };
 
+        // Seamlessly exit manual fallback once a live GPS lock is acquired
+        if (state.manualFallback || state.gpsFallbackTimer) {
+            exitManualFallbackMode();
+        }
+        if (!state.routeId && state.segments.length > 0) {
+            startRouteLogging(state.segments);
+        }
+
         // Hide permissions checklist on first position lock
         updateNavPermissionsPanel();
 
@@ -470,11 +742,13 @@ const Navigation = (() => {
             if (typeof window.updateLocateButtonVisuals === 'function') {
                 window.updateLocateButtonVisuals();
             }
-            showToast('Location permission denied. Check Safari & iPhone Location Services.');
-            stop(mapInstance);
-            if (window.showLocationSettingsModal) {
-                window.showLocationSettingsModal(err);
+            if (state.watchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+                navigator.geolocation.clearWatch(state.watchId);
+                state.watchId = null;
             }
+            enterManualFallbackMode('denied', {
+                toastMessage: 'Location blocked \u2014 follow turns manually or tap Help.'
+            });
         } else {
             // If high-accuracy watchPosition times out or is unavailable before first lock,
             // issue a one-shot low-accuracy lookup for a quick initial lock while keeping
@@ -495,7 +769,11 @@ const Navigation = (() => {
                             onPositionUpdate(pos, mapInstance);
                         }
                     },
-                    () => {},
+                    () => {
+                        if (state.active && state.sessionToken === sessionToken && !state.position) {
+                            enterManualFallbackMode(err.code === 3 ? 'timeout' : 'unavailable');
+                        }
+                    },
                     {
                         enableHighAccuracy: false,
                         maximumAge: 15000,
@@ -504,13 +782,9 @@ const Navigation = (() => {
                 );
                 return;
             }
-            // Update banner to inform user
-            const textEl = document.getElementById('nav-maneuver-text');
-            if (textEl && !state.position) {
-                textEl.textContent = 'Waiting for GPS signal...';
+            if (!state.position) {
+                enterManualFallbackMode(err?.code === 3 ? 'timeout' : 'unavailable');
             }
-            showToast(`GPS Error: ${err?.message || 'Unable to acquire location'}`);
-            updateNavPermissionsPanel();
         }
     }
 
@@ -1401,8 +1675,10 @@ const Navigation = (() => {
         const panel = document.getElementById('nav-permissions-panel');
         if (!panel) return;
 
-        // If GPS position is already acquired, hide the permissions checklist completely!
-        if (state.position) {
+        // Keep navigation friction-free: hide the permissions checklist during active GPS or manual fallback
+        const urlParams = new URLSearchParams(window.location?.search || '');
+        const isDebugOrSim = urlParams.has('debug') || urlParams.has('sim');
+        if (state.position || state.manualFallback || !isDebugOrSim) {
             panel.classList.add('hidden');
             return;
         }
@@ -1432,8 +1708,6 @@ const Navigation = (() => {
         }
 
         // 2. Compass Status
-        const urlParams = new URLSearchParams(window.location?.search || '');
-        const isDebugOrSim = urlParams.has('debug') || urlParams.has('sim');
         const compassStateEl = document.getElementById('perm-status-compass');
         const compassBtn = document.getElementById('btn-fix-compass');
         const compassMockState = isDebugOrSim ? (localStorage.getItem("mock_compass_state") || "default") : "default";
@@ -1486,6 +1760,9 @@ const Navigation = (() => {
 
     // --- UI ---
     function showOverlay() {
+        if (document.body) {
+            document.body.classList.add('nav-session-active');
+        }
         const overlay = document.getElementById('nav-overlay');
         if (overlay) {
             overlay.classList.remove('hidden');
@@ -1497,19 +1774,28 @@ const Navigation = (() => {
         const toggle = document.getElementById('panel-toggle');
         if (toggle) toggle.classList.add('hidden');
 
-        // Show permissions checklist
+        // Show permissions checklist (only in debug/sim when awaiting lock)
         updateNavPermissionsPanel();
     }
 
     function hideOverlay() {
+        if (document.body) {
+            document.body.classList.remove('nav-session-active');
+        }
         const overlay = document.getElementById('nav-overlay');
         if (overlay) {
             overlay.classList.remove('visible');
             overlay.classList.add('hidden');
         }
-        // Restore panel toggle
+        const isSharedViewer = typeof window.isSharedRouteViewerActive === 'function' && window.isSharedRouteViewerActive();
+        const panel = document.getElementById('control-panel');
         const toggle = document.getElementById('panel-toggle');
-        if (toggle) toggle.classList.remove('hidden');
+        if (isSharedViewer) {
+            if (panel) panel.classList.remove('collapsed');
+            if (toggle) toggle.classList.add('hidden');
+        } else if (toggle) {
+            toggle.classList.remove('hidden');
+        }
     }
 
     function updateManeuverBanner(maneuver, distance) {
@@ -1898,9 +2184,20 @@ const Navigation = (() => {
 
     async function endRouteLogging() {
         if (!state.routeId) return;
-        
+
         const routeId = state.routeId;
         state.routeId = null;
+
+        // Avoid polluting ride history with empty 0-GPS manual step-through sessions
+        if (
+            state.manualFallback &&
+            !state.position &&
+            !state.localStartRequest?.server_id &&
+            (!Array.isArray(state.localTicksCache) || state.localTicksCache.length === 0)
+        ) {
+            state.localStartRequest = null;
+            return;
+        }
         
         let status = "cancelled";
         let finalLat = null;
@@ -2077,6 +2374,8 @@ const Navigation = (() => {
         start,
         stop,
         toggleMute,
+        stepManeuver: (delta) => focusManualStep(state.currentManeuverIdx + delta, { announce: true }),
+        retryGps: () => retryGpsWatch(state.sessionToken, { explicitRetry: true }),
         handleMapClick,
         addNextStop: addNextStopDuringNavigation,
         removeStop: removeRemainingStopDuringNavigation,
