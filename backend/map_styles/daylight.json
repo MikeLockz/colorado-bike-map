@@ -1599,7 +1599,7 @@
     {
       "id": "road-markings-protected-corner",
       "type": "line",
-      "source": "bike_routes",
+      "source": "bike-routes",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1697,7 +1697,7 @@
     {
       "id": "road-markings-protected-island-curb",
       "type": "line",
-      "source": "bike_routes",
+      "source": "bike-routes",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1747,7 +1747,7 @@
     {
       "id": "road-markings-protected-island",
       "type": "fill",
-      "source": "bike_routes",
+      "source": "bike-routes",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1781,7 +1781,7 @@
     {
       "id": "road-markings-bike-merge-zone",
       "type": "line",
-      "source": "bike_routes",
+      "source": "bike-routes",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1883,7 +1883,7 @@
     {
       "id": "road-markings-bike-merge-dash",
       "type": "line",
-      "source": "bike_routes",
+      "source": "bike-routes",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1940,7 +1940,7 @@
     {
       "id": "road-markings-bike-box",
       "type": "fill",
-      "source": "bike_routes",
+      "source": "bike-routes",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1974,7 +1974,7 @@
     {
       "id": "road-markings-bike-box-border",
       "type": "line",
-      "source": "bike_routes",
+      "source": "bike-routes",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -2226,7 +2226,7 @@
     {
       "id": "road-markings-stop-bar",
       "type": "line",
-      "source": "bike_routes",
+      "source": "bike-routes",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -2549,7 +2549,7 @@
     {
       "id": "road-markings-bike-box-icon",
       "type": "symbol",
-      "source": "bike_routes",
+      "source": "bike-routes",
       "source-layer": "road_markings",
       "minzoom": 17,
       "filter": [

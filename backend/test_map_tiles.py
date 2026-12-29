@@ -2151,6 +2151,14 @@ class RawGisNormalizationTests(unittest.TestCase):
             style_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map_styles", f"{theme}.json")
             with open(style_path, "r", encoding="utf-8") as handle:
                 doc = json.load(handle)
+            valid_sources = set((doc.get("sources") or {}).keys())
+            for layer in doc["layers"]:
+                if "source" in layer:
+                    self.assertIn(
+                        layer["source"],
+                        valid_sources,
+                        f"{theme} layer {layer['id']} references unknown source {layer['source']!r}",
+                    )
             by_id = {l["id"]: l for l in doc["layers"]}
             for lid, def_m in expected_defaults.items():
                 lw = by_id[lid]["paint"]["line-width"]
