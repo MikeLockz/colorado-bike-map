@@ -5,13 +5,14 @@ smoothly to ``z20``) from our cached Front Range OSM road network and surveyed
 DRCOG pavement curbs:
 
 - ``center_yellow``: double-yellow centerline (or dual lines flanking a center
-  two-way left-turn lane) on undivided 2-way arterials/collectors.
+  two-way left-turn lane) on undivided 2-way arterials/collectors, with smooth
+  cubic S-curve tapers across mid-block lane/centerline transitions.
 - ``lane_dash``: dashed white lane dividers between same-direction travel lanes,
-  trimmed cleanly back from real cross-street intersections.
+  trimmed cleanly back from real cross-street intersections and lane-shift tapers.
 - ``lane_solid``: solid white turn-pocket divider near intersection approaches.
-- ``turn_arrow``: meter-accurate vector turn-lane arrows (``left``, ``through``,
-  ``right``, ``through;right``, ``left;through``, ``merge_to_left``, etc.)
-  centered inside each lane before the stop bar — zero font/collision drops.
+- ``turn_arrow``: rotated ``Point`` features referencing crisp retina SDF sprite
+  icons (``arrow_icon``, ``arrow_bearing``) centered inside each lane before the
+  stop bar — zero z15 tile-grid quantization jank and zero symbol collision drops.
 - ``crosswalk``: marked/signalized OSM crosswalk centerlines rendered with
   ground-proportional zebra dash strokes.
 """
@@ -19,7 +20,6 @@ DRCOG pavement curbs:
 from __future__ import annotations
 
 from collections import defaultdict
-import glob
 import json
 import math
 import os
@@ -27,7 +27,6 @@ from statistics import median
 
 from .pavement import (
     _FINE_CELL_DEG,
-    _build_curb_segment_index,
     _compute_vertex_tangents,
     _grid_cells_for_bbox,
     _meters_per_deg,
@@ -73,6 +72,7 @@ _MIN_LANE_WIDTH_M = 2.25
 _MAX_LANE_WIDTH_M = 4.5
 _CURB_GUTTER_M = 0.35
 _BIKE_LANE_RESERVE_M = 1.65
+_TAPER_HALF_M = 8.0
 
 
 def default_osm_paths(backend_dir: str = BACKEND_DIR) -> list[str]:
@@ -90,7 +90,6 @@ def _parse_int_tag(val) -> int | None:
     s = str(val).strip()
     if not s:
         return None
-    # Handle occasional "2;3" or "2.0"
     if ";" in s:
         s = s.split(";", 1)[0].strip()
     try:
@@ -134,7 +133,58 @@ def _is_oneway(tags: dict) -> int:
     return 0
 
 
-def _load_osm_elements(osm_paths: list[str] | None = None, osm_data: dict | None = None) -> tuple[dict[int, tuple[float, float]], list[dict]]:
+def map_turn_spec_to_icon(turn_spec: str) -> str | None:
+    """Map an OSM ``turn:lanes`` lane specification to one of our 13 SDF sprite icon IDs."""
+    tokens = {tok.strip().lower() for tok in str(turn_spec or "").split(";") if tok.strip()}
+    tokens.discard("none")
+    if not tokens:
+        return None
+
+    has_through = "through" in tokens
+    has_left = "left" in tokens or "sharp_left" in tokens
+    has_right = "right" in tokens or "sharp_right" in tokens
+    has_slight_left = "slight_left" in tokens or "merge_to_left" in tokens
+    has_slight_right = "slight_right" in tokens or "merge_to_right" in tokens
+    has_reverse = "reverse" in tokens
+
+    if has_left and has_reverse and not has_through and not has_right:
+        return "turn_left_reverse"
+    if has_reverse and not has_left and not has_through and not has_right:
+        return "turn_reverse"
+    if has_left and has_through and has_right:
+        return "turn_left_through_right"
+    if has_left and has_right:
+        return "turn_left_right"
+    if has_through and has_left:
+        return "turn_through_left"
+    if has_through and has_right:
+        return "turn_through_right"
+    if has_through and has_slight_left:
+        return "turn_through_slight_left"
+    if has_through and has_slight_right:
+        return "turn_through_slight_right"
+    if has_left:
+        return "turn_left"
+    if has_right:
+        return "turn_right"
+    if has_slight_left:
+        return "turn_slight_left"
+    if has_slight_right:
+        return "turn_slight_right"
+    if has_through:
+        return "turn_through"
+    return None
+
+
+def _bearing_deg(tx: float, ty: float) -> float:
+    """Clockwise compass bearing in degrees (0 = North, 90 = East, 180 = South, 270 = West)."""
+    return round((math.degrees(math.atan2(tx, ty)) + 360.0) % 360.0, 1)
+
+
+def _load_osm_elements(
+    osm_paths: list[str] | None = None,
+    osm_data: dict | None = None,
+) -> tuple[dict[int, tuple[float, float]], list[dict]]:
     nodes: dict[int, tuple[float, float]] = {}
     ways_by_id: dict[int, dict] = {}
 
@@ -171,7 +221,7 @@ def _find_intersection_nodes(
     """Identify true road-intersection nodes and map each to its stop-bar setback (meters).
 
     Nodes where only 2 collinear ways meet (e.g., mid-block lane-count transitions)
-    are NOT treated as intersections so lane dividers remain continuous across them.
+    are NOT treated as intersections so lane dividers can transition smoothly across them.
     """
     node_dirs: dict[int, list[tuple[float, float, str]]] = defaultdict(list)
 
@@ -205,7 +255,6 @@ def _find_intersection_nodes(
     for nid, dirs in node_dirs.items():
         if len(dirs) < 3:
             continue
-        # Check whether any pair of incident branches forms a transverse crossing (> 35 deg)
         is_transverse = False
         max_hw_major = False
         for i in range(len(dirs)):
@@ -298,80 +347,6 @@ def _offset_local_to_lonlat(
     return out
 
 
-def _build_turn_arrow_strokes(
-    cx: float,
-    cy: float,
-    tx: float,
-    ty: float,
-    turn_spec: str,
-    lon0: float,
-    lat0: float,
-    mx: float,
-    my: float,
-) -> list[list[list[float]]]:
-    """Build crisp real-world meter-scale vector strokes for an OSM turn:lanes spec.
-
-    Local frame: ``f`` = forward along travel (``T``), ``r`` = right of travel (``(ty, -tx)``).
-    Arrow occupies ~3.4 m along the lane and ~1.5 m across the lane.
-    """
-    tokens = {tok.strip() for tok in turn_spec.split(";") if tok.strip()}
-    tokens.discard("none")
-    if not tokens:
-        return []
-
-    nx, ny = ty, -tx
-
-    def _to_ll(f_m: float, r_m: float) -> list[float]:
-        x = cx + tx * f_m + nx * r_m
-        y = cy + ty * f_m + ny * r_m
-        return [round(lon0 + x / mx, 6), round(lat0 + y / my, 6)]
-
-    def _stroke(local_pts: list[tuple[float, float]]) -> list[list[float]]:
-        return [_to_ll(f_m, r_m) for f_m, r_m in local_pts]
-
-    strokes: list[list[list[float]]] = []
-    has_through = "through" in tokens
-    has_left = "left" in tokens or "sharp_left" in tokens
-    has_right = "right" in tokens or "sharp_right" in tokens
-    has_slight_left = "slight_left" in tokens or "merge_to_left" in tokens
-    has_slight_right = "slight_right" in tokens or "merge_to_right" in tokens
-    has_reverse = "reverse" in tokens
-
-    if not any((has_through, has_left, has_right, has_slight_left, has_slight_right, has_reverse)):
-        return []
-
-    # Base vertical stem
-    if has_through:
-        strokes.append(_stroke([(-1.7, 0.0), (1.7, 0.0)]))
-        strokes.append(_stroke([(1.05, -0.52), (1.7, 0.0), (1.05, 0.52)]))
-    else:
-        strokes.append(_stroke([(-1.7, 0.0), (0.35, 0.0)]))
-
-    if has_left:
-        # Smooth 90° left turn branch + arrowhead
-        strokes.append(_stroke([(0.0, 0.0), (0.65, -0.15), (0.95, -0.55), (0.95, -1.05)]))
-        strokes.append(_stroke([(1.40, -0.60), (0.95, -1.05), (0.50, -0.60)]))
-
-    if has_right:
-        strokes.append(_stroke([(0.0, 0.0), (0.65, 0.15), (0.95, 0.55), (0.95, 1.05)]))
-        strokes.append(_stroke([(1.40, 0.60), (0.95, 1.05), (0.50, 0.60)]))
-
-    if has_slight_left:
-        strokes.append(_stroke([(-0.1, 0.0), (1.35, -0.78)]))
-        strokes.append(_stroke([(0.68, -0.82), (1.35, -0.78), (1.10, -0.18)]))
-
-    if has_slight_right:
-        strokes.append(_stroke([(-0.1, 0.0), (1.35, 0.78)]))
-        strokes.append(_stroke([(0.68, 0.82), (1.35, 0.78), (1.10, 0.18)]))
-
-    if has_reverse:
-        # U-turn hook on the left
-        strokes.append(_stroke([(0.1, 0.0), (0.95, -0.25), (0.95, -0.85), (0.1, -0.95), (-0.55, -0.95)]))
-        strokes.append(_stroke([(-0.15, -1.32), (-0.55, -0.95), (-0.15, -0.58)]))
-
-    return strokes
-
-
 def _measure_curb_half_widths(
     pts: list[tuple[float, float]],
     cum: list[float],
@@ -390,7 +365,6 @@ def _measure_curb_half_widths(
     raw_r: list[float | None] = []
     raw_l: list[float | None] = []
     for (px, py), (tx, ty) in zip(pts, tangents):
-        # Right normal = (ty, -tx); Left normal = (-ty, tx)
         raw_r.append(_raycast_curb_distance(px, py, tx, ty, ty, -tx, lon0, lat0, mx, my, curb_grid))
         raw_l.append(_raycast_curb_distance(px, py, tx, ty, -ty, tx, lon0, lat0, mx, my, curb_grid))
 
@@ -471,6 +445,55 @@ def _emit_marking(coords: list[list[float]], mark_kind: str, layer_name: str = M
     }
 
 
+def _emit_turn_arrow_point(
+    lon: float,
+    lat: float,
+    arrow_icon: str,
+    arrow_bearing: float,
+    layer_name: str = MARKINGS_LAYER_NAME,
+) -> dict:
+    return {
+        "type": "Feature",
+        "properties": {
+            "mark_kind": "turn_arrow",
+            "arrow_icon": arrow_icon,
+            "arrow_bearing": arrow_bearing,
+        },
+        "geometry": {"type": "Point", "coordinates": [round(lon, 6), round(lat, 6)]},
+        "tippecanoe": {
+            "layer": layer_name,
+            "minzoom": MARKINGS_MIN_ZOOM,
+            "maxzoom": MARKINGS_MAX_ZOOM,
+        },
+    }
+
+
+def _build_hermite_taper(
+    p0: list[float],
+    p1: list[float],
+    t_dir: tuple[float, float],
+    steps: int = 12,
+) -> list[list[float]]:
+    """Build a smooth S-curve taper between two lane endpoints along travel tangent ``t_dir``."""
+    lon0, lat0 = float(p0[0]), float(p0[1])
+    mx, my = _meters_per_deg(lat0)
+    dx = (float(p1[0]) - lon0) * mx
+    dy = (float(p1[1]) - lat0) * my
+    tx, ty = t_dir
+    nx, ny = ty, -tx
+    along = dx * tx + dy * ty
+    across = dx * nx + dy * ny
+
+    pts: list[list[float]] = []
+    for i in range(steps + 1):
+        u = i / float(steps)
+        s_lat = u * u * (3.0 - 2.0 * u)  # cubic smoothstep
+        x = tx * (along * u) + nx * (across * s_lat)
+        y = ty * (along * u) + ny * (across * s_lat)
+        pts.append([round(lon0 + x / mx, 6), round(lat0 + y / my, 6)])
+    return pts
+
+
 def build_road_markings_features(
     pavement_features: list[dict] | None = None,
     *,
@@ -478,14 +501,13 @@ def build_road_markings_features(
     osm_data: dict | None = None,
     layer_name: str = MARKINGS_LAYER_NAME,
 ) -> tuple[list[dict], dict]:
-    """Build Apple-Maps-style lane dividers, centerlines, turn arrows, and crosswalks."""
+    """Build Apple-Maps-style lane dividers, tapered centerlines, crisp turn arrows, and crosswalks."""
     nodes, ways = _load_osm_elements(osm_paths=osm_paths, osm_data=osm_data)
     if not nodes or not ways:
         return [], {"marking_features": 0}
 
     intersections = _find_intersection_nodes(nodes, ways)
 
-    # First pass: gather candidate marked road ways & their bboxes for curb indexing
     road_candidates: list[tuple[dict, list[int], list[list[float]]]] = []
     road_bboxes: list[tuple[float, float, float, float]] = []
     crosswalk_candidates: list[list[list[float]]] = []
@@ -499,7 +521,6 @@ def build_road_markings_features(
             continue
 
         hw = str(tags.get("highway") or "").strip().lower()
-        # Marked/signalized crosswalks
         is_crossing = (
             str(tags.get("footway") or "").strip().lower() == "crossing"
             or str(tags.get("cycleway") or "").strip().lower() == "crossing"
@@ -531,7 +552,7 @@ def build_road_markings_features(
 
     curb_grid = _build_road_curb_index_for_markings(pavement_features or [], road_bboxes)
 
-    # Spatial index of true intersection coordinates so turn arrows & lane dashes never land inside an intersection box
+    # Spatial index of true intersection coordinates so turn arrows never land inside an intersection box
     inter_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)
     for iid, setback_m in intersections.items():
         ipt = nodes.get(iid)
@@ -548,7 +569,6 @@ def build_road_markings_features(
                     return True
         return False
 
-    # Dedupe arrow clusters so OSM crosswalk/midblock splits never emit back-to-back rows of arrows
     arrow_cluster_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
 
     def _claim_arrow_cluster(lon: float, lat: float, tx: float, ty: float, min_spacing_m: float = 28.0) -> bool:
@@ -562,8 +582,10 @@ def build_road_markings_features(
             arrow_cluster_grid[cell].append((lon, lat, tx, ty))
         return True
 
-    features: list[dict] = []
-    counts = defaultdict(int)
+    # Pass 1: Compute lane geometry for every marked road way so we can detect
+    # mid-block centerline / lane-count shifts across shared non-intersection nodes.
+    road_specs: list[dict] = []
+    node_incident: dict[int, list[tuple[int, str]]] = defaultdict(list)  # nid -> [(spec_idx, "start"|"end")]
 
     for w, nds, coords in road_candidates:
         tags = w.get("tags") or {}
@@ -606,7 +628,6 @@ def build_road_markings_features(
         tl_fwd = _parse_turn_lanes(tags.get("turn:lanes:forward")) if not ow else tl_main
         tl_bwd = _parse_turn_lanes(tags.get("turn:lanes:backward")) if not ow else None
 
-        # Skip 1-lane oneway with no turn arrows (nothing to paint)
         if ow and n_fwd == 1 and not tl_fwd:
             continue
 
@@ -620,13 +641,6 @@ def build_road_markings_features(
         if total_len < 12.0:
             continue
 
-        # Determine setbacks at start/end true intersections so lines stop at the stop bar
-        start_setback = intersections.get(nds[0], 0.0)
-        end_setback = intersections.get(nds[-1], 0.0)
-        s0 = min(total_len * 0.35, start_setback)
-        s1 = max(s0, total_len - min(total_len * 0.35, end_setback))
-
-        # Measure surveyed left & right curbs along the full way
         tangents_full = _compute_vertex_tangents(pts)
         fallback_half = max(2.8, 0.5 * n_tot * _LANE_WIDTH_DEFAULT_M)
         curb_r, curb_l = _measure_curb_half_widths(
@@ -638,14 +652,11 @@ def build_road_markings_features(
         right_res = _BIKE_LANE_RESERVE_M if _has_bike_lane_on_side(tags, "right") else _CURB_GUTTER_M
         left_res = _BIKE_LANE_RESERVE_M if _has_bike_lane_on_side(tags, "left") else _CURB_GUTTER_M
 
-        # Effective drivable span in signed right-normal coordinates [x_L, x_R]
         x_l = -(med_l - left_res)
         x_r = +(med_r - right_res)
         w_drive = x_r - x_l
-        # Clamp to realistic roadway width around expected lane count so wide intersections don't distort
         expected_w = n_tot * _LANE_WIDTH_DEFAULT_M
         if w_drive < n_tot * _MIN_LANE_WIDTH_M:
-            # Too narrow for this lane count -> clamp lane count or skip dividers
             w_drive = min(max(w_drive, n_tot * _MIN_LANE_WIDTH_M), expected_w)
             center_shift = 0.5 * (x_l + x_r)
             x_l = center_shift - 0.5 * w_drive
@@ -658,86 +669,189 @@ def build_road_markings_features(
 
         lane_w = w_drive / float(n_tot)
 
-        # Slice polyline cleanly between intersection stop bars for painted lines
-        if s1 - s0 >= 8.0:
-            sub_pts = _slice_local_polyline(pts, cum, s0, s1)
+        # Compute signed right-normal offsets for yellow lines and white lane dividers
+        yellow_offs: list[float] = []
+        dash_offs: list[tuple[float, str]] = []
+        if not ow:
+            if n_both == 1:
+                yellow_offs = [x_l + n_bwd * lane_w, x_l + (n_bwd + 1) * lane_w]
+            else:
+                y_mid = x_l + n_bwd * lane_w
+                yellow_offs = [y_mid - 0.12, y_mid + 0.12]
+            for k in range(1, n_bwd):
+                dash_offs.append((x_l + k * lane_w, "lane_dash"))
+            fwd_start = x_l + (n_bwd + n_both) * lane_w
+            for k in range(1, n_fwd):
+                dash_offs.append((fwd_start + k * lane_w, "lane_dash"))
+        else:
+            for k in range(1, n_fwd):
+                y_pos = x_l + k * lane_w
+                is_pocket = False
+                if tl_fwd and len(tl_fwd) == n_fwd:
+                    left_tok = tl_fwd[k - 1]
+                    right_tok = tl_fwd[k]
+                    if (left_tok == "left" and "left" not in right_tok) or (
+                        right_tok == "right" and "right" not in left_tok
+                    ):
+                        is_pocket = True
+                dash_offs.append((y_pos, "lane_solid" if (is_pocket and total_len <= 70.0) else "lane_dash"))
+
+        spec_idx = len(road_specs)
+        road_specs.append({
+            "nds": nds,
+            "ow": ow,
+            "n_fwd": n_fwd,
+            "n_bwd": n_bwd,
+            "n_both": n_both,
+            "tl_fwd": tl_fwd,
+            "tl_bwd": tl_bwd,
+            "lon0": lon0,
+            "lat0": lat0,
+            "mx": mx,
+            "my": my,
+            "pts": pts,
+            "cum": cum,
+            "tangents": tangents_full,
+            "total_len": total_len,
+            "x_l": x_l,
+            "lane_w": lane_w,
+            "yellow_offs": yellow_offs,
+            "dash_offs": dash_offs,
+            "start_setback": intersections.get(nds[0], 0.0),
+            "end_setback": intersections.get(nds[-1], 0.0),
+            "start_taper": 0.0,
+            "end_taper": 0.0,
+        })
+        if nds[0] not in intersections:
+            node_incident[nds[0]].append((spec_idx, "start"))
+        if nds[-1] not in intersections:
+            node_incident[nds[-1]].append((spec_idx, "end"))
+
+    # Pass 2: Detect mid-block lane/centerline transitions at shared non-intersection nodes
+    # and plan smooth S-curve tapers connecting mismatched yellow centerlines & lane dividers.
+    taper_pairs: list[tuple[int, str, int, str]] = []
+    for nid, inc in node_incident.items():
+        if len(inc) != 2:
+            continue
+        (i_a, end_a), (i_b, end_b) = inc
+        if i_a == i_b:
+            continue
+        sa = road_specs[i_a]
+        sb = road_specs[i_b]
+        if sa["ow"] != sb["ow"]:
+            continue
+        # Outward unit tangents pointing AWAY from shared node nid
+        ta_raw = sa["tangents"][0] if end_a == "start" else (-sa["tangents"][-1][0], -sa["tangents"][-1][1])
+        tb_raw = sb["tangents"][0] if end_b == "start" else (-sb["tangents"][-1][0], -sb["tangents"][-1][1])
+        # Collinear continuation means their outward vectors point in opposite directions (dot <= -0.80)
+        if (ta_raw[0] * tb_raw[0] + ta_raw[1] * tb_raw[1]) > -0.80:
+            continue
+
+        # Check if yellow centerline offsets or lane divider offsets differ meaningfully (> 0.22 m)
+        def _world_pts_at_node(spec: dict, which: str, offs: list[float]) -> list[list[float]]:
+            s_val = 0.0 if which == "start" else spec["total_len"]
+            (px, py), (tx, ty) = _sample_at_s(spec["pts"], spec["cum"], spec["tangents"], s_val)
+            nx, ny = ty, -tx
+            return [
+                [spec["lon0"] + (px + nx * o) / spec["mx"], spec["lat0"] + (py + ny * o) / spec["my"]]
+                for o in offs
+            ]
+
+        needs_taper = False
+        if sa["yellow_offs"] and sb["yellow_offs"]:
+            ya = _world_pts_at_node(sa, end_a, sa["yellow_offs"])
+            yb = _world_pts_at_node(sb, end_b, sb["yellow_offs"])
+            # Minimum pairing distance between the two yellow-line pairs
+            d_direct = max(
+                math.hypot((ya[0][0] - yb[0][0]) * sa["mx"], (ya[0][1] - yb[0][1]) * sa["my"]),
+                math.hypot((ya[1][0] - yb[1][0]) * sa["mx"], (ya[1][1] - yb[1][1]) * sa["my"]),
+            )
+            d_swap = max(
+                math.hypot((ya[0][0] - yb[1][0]) * sa["mx"], (ya[0][1] - yb[1][1]) * sa["my"]),
+                math.hypot((ya[1][0] - yb[0][0]) * sa["mx"], (ya[1][1] - yb[0][1]) * sa["my"]),
+            )
+            if min(d_direct, d_swap) > 0.25:
+                needs_taper = True
+
+        if not needs_taper and (len(sa["dash_offs"]) != len(sb["dash_offs"])):
+            needs_taper = True
+        elif not needs_taper and sa["dash_offs"] and sb["dash_offs"]:
+            da_n = _world_pts_at_node(sa, end_a, [o for o, _ in sa["dash_offs"]])
+            db_n = _world_pts_at_node(sb, end_b, [o for o, _ in sb["dash_offs"]])
+            for pa in da_n:
+                min_d = min(
+                    math.hypot((pa[0] - pb[0]) * sa["mx"], (pa[1] - pb[1]) * sa["my"])
+                    for pb in db_n
+                )
+                if 0.25 < min_d <= 1.65:
+                    needs_taper = True
+                    break
+
+        if needs_taper:
+            taper_a = min(_TAPER_HALF_M, sa["total_len"] * 0.32)
+            taper_b = min(_TAPER_HALF_M, sb["total_len"] * 0.32)
+            if end_a == "start":
+                sa["start_taper"] = max(sa["start_taper"], taper_a)
+            else:
+                sa["end_taper"] = max(sa["end_taper"], taper_a)
+            if end_b == "start":
+                sb["start_taper"] = max(sb["start_taper"], taper_b)
+            else:
+                sb["end_taper"] = max(sb["end_taper"], taper_b)
+            taper_pairs.append((i_a, end_a, i_b, end_b))
+
+    features: list[dict] = []
+    counts = defaultdict(int)
+
+    # Pass 3: Emit road lane markings and rotated Point turn-lane arrow symbols
+    for spec in road_specs:
+        pts = spec["pts"]
+        cum = spec["cum"]
+        tangents_full = spec["tangents"]
+        total_len = spec["total_len"]
+        lon0, lat0, mx, my = spec["lon0"], spec["lat0"], spec["mx"], spec["my"]
+
+        s0_line = max(min(total_len * 0.35, spec["start_setback"]), spec["start_taper"])
+        s1_line = total_len - max(min(total_len * 0.35, spec["end_setback"]), spec["end_taper"])
+
+        if s1_line - s0_line >= 4.0:
+            sub_pts = _slice_local_polyline(pts, cum, s0_line, s1_line)
             if len(sub_pts) >= 2:
                 sub_t = _compute_vertex_tangents(sub_pts)
                 m_n = len(sub_pts)
+                for y_off in spec["yellow_offs"]:
+                    features.append(_emit_marking(
+                        _offset_local_to_lonlat(sub_pts, sub_t, [y_off] * m_n, lon0, lat0, mx, my),
+                        "center_yellow",
+                        layer_name,
+                    ))
+                    counts["center_yellow"] += 1
+                for d_off, mk in spec["dash_offs"]:
+                    features.append(_emit_marking(
+                        _offset_local_to_lonlat(sub_pts, sub_t, [d_off] * m_n, lon0, lat0, mx, my),
+                        mk,
+                        layer_name,
+                    ))
+                    counts[mk] += 1
 
-                if not ow:
-                    # Centerline(s)
-                    if n_both == 1:
-                        # Dual yellow lines flanking center two-way left-turn lane
-                        y_left = x_l + n_bwd * lane_w
-                        y_right = x_l + (n_bwd + 1) * lane_w
-                        for y_pos in (y_left, y_right):
-                            features.append(_emit_marking(
-                                _offset_local_to_lonlat(sub_pts, sub_t, [y_pos] * m_n, lon0, lat0, mx, my),
-                                "center_yellow",
-                                layer_name,
-                            ))
-                            counts["center_yellow"] += 1
-                    else:
-                        # Double yellow centerline (two parallel lines 0.24 m apart)
-                        y_mid = x_l + n_bwd * lane_w
-                        for dy in (-0.12, 0.12):
-                            features.append(_emit_marking(
-                                _offset_local_to_lonlat(sub_pts, sub_t, [y_mid + dy] * m_n, lon0, lat0, mx, my),
-                                "center_yellow",
-                                layer_name,
-                            ))
-                            counts["center_yellow"] += 1
+        # Turn-lane arrows: forward lanes (rotated Point SDF icon)
+        tl_fwd = spec["tl_fwd"]
+        n_fwd = spec["n_fwd"]
+        n_bwd = spec["n_bwd"]
+        n_both = spec["n_both"]
+        x_l = spec["x_l"]
+        lane_w = spec["lane_w"]
+        end_setback = spec["end_setback"]
+        start_setback = spec["start_setback"]
+        s0_inter = min(total_len * 0.35, start_setback)
+        s1_inter = max(s0_inter, total_len - min(total_len * 0.35, end_setback))
 
-                    # Backward same-direction lane dividers
-                    for k in range(1, n_bwd):
-                        y_pos = x_l + k * lane_w
-                        features.append(_emit_marking(
-                            _offset_local_to_lonlat(sub_pts, sub_t, [y_pos] * m_n, lon0, lat0, mx, my),
-                            "lane_dash",
-                            layer_name,
-                        ))
-                        counts["lane_dash"] += 1
-
-                    # Forward same-direction lane dividers
-                    fwd_start = x_l + (n_bwd + n_both) * lane_w
-                    for k in range(1, n_fwd):
-                        y_pos = fwd_start + k * lane_w
-                        features.append(_emit_marking(
-                            _offset_local_to_lonlat(sub_pts, sub_t, [y_pos] * m_n, lon0, lat0, mx, my),
-                            "lane_dash",
-                            layer_name,
-                        ))
-                        counts["lane_dash"] += 1
-                else:
-                    # One-way carriageway: n_fwd - 1 white dividers
-                    for k in range(1, n_fwd):
-                        y_pos = x_l + k * lane_w
-                        # Solid white divider on exclusive turn pockets near approach end
-                        is_pocket = False
-                        if tl_fwd and len(tl_fwd) == n_fwd:
-                            left_tok = tl_fwd[k - 1]
-                            right_tok = tl_fwd[k]
-                            if (left_tok == "left" and "left" not in right_tok) or (
-                                right_tok == "right" and "right" not in left_tok
-                            ):
-                                is_pocket = True
-                        mk = "lane_solid" if (is_pocket and (s1 - s0) <= 55.0) else "lane_dash"
-                        features.append(_emit_marking(
-                            _offset_local_to_lonlat(sub_pts, sub_t, [y_pos] * m_n, lon0, lat0, mx, my),
-                            mk,
-                            layer_name,
-                        ))
-                        counts[mk] += 1
-
-        # Turn-lane arrows: forward lanes (cleanly behind the stop bar, outside any intersection box)
         if tl_fwd and len(tl_fwd) == n_fwd and total_len >= 16.0:
             arrow_positions = []
-            # Place 4.5 m behind the stop bar (or ~14 m before end when no intersection setback)
-            s_arrow = max(4.0, s1 - 4.5) if end_setback > 0 else max(4.0, total_len - 12.0)
-            if s_arrow > 2.5 and s_arrow < total_len - 1.5:
+            s_arrow = max(4.0, s1_inter - 4.5) if end_setback > 0 else max(4.0, total_len - 12.0)
+            if 2.5 < s_arrow < total_len - 1.5:
                 arrow_positions.append(s_arrow)
-            if total_len >= 85.0 and s_arrow - 42.0 >= s0 + 10.0:
+            if total_len >= 85.0 and s_arrow - 42.0 >= s0_inter + 10.0:
                 arrow_positions.append(s_arrow - 42.0)
 
             fwd_start = x_l + (n_bwd + n_both) * lane_w
@@ -750,23 +864,31 @@ def build_road_markings_features(
                 if not _claim_arrow_cluster(a_lon, a_lat, atx, aty):
                     continue
                 anx, any_ = aty, -atx
-                for lane_i, spec in enumerate(tl_fwd):
-                    if not spec or spec == "none":
+                bearing = _bearing_deg(atx, aty)
+                for lane_i, turn_spec in enumerate(tl_fwd):
+                    icon = map_turn_spec_to_icon(turn_spec)
+                    if not icon:
                         continue
                     lat_off = fwd_start + (lane_i + 0.5) * lane_w
                     cx = apx + anx * lat_off
                     cy = apy + any_ * lat_off
-                    for stroke in _build_turn_arrow_strokes(cx, cy, atx, aty, spec, lon0, lat0, mx, my):
-                        features.append(_emit_marking(stroke, "turn_arrow", layer_name))
-                        counts["turn_arrow"] += 1
+                    features.append(_emit_turn_arrow_point(
+                        lon0 + cx / mx,
+                        lat0 + cy / my,
+                        icon,
+                        bearing,
+                        layer_name,
+                    ))
+                    counts["turn_arrow"] += 1
 
-        # Turn-lane arrows: backward lanes (near start intersection, pointing backward)
-        if tl_bwd and len(tl_bwd) == n_bwd and not ow and total_len >= 16.0:
+        # Turn-lane arrows: backward lanes (pointing backward)
+        tl_bwd = spec["tl_bwd"]
+        if tl_bwd and len(tl_bwd) == n_bwd and not spec["ow"] and total_len >= 16.0:
             arrow_positions = []
-            s_arrow = min(total_len - 4.0, s0 + 4.5) if start_setback > 0 else min(total_len - 4.0, 12.0)
-            if s_arrow > 1.5 and s_arrow < total_len - 2.5:
+            s_arrow = min(total_len - 4.0, s0_inter + 4.5) if start_setback > 0 else min(total_len - 4.0, 12.0)
+            if 1.5 < s_arrow < total_len - 2.5:
                 arrow_positions.append(s_arrow)
-            if total_len >= 85.0 and s_arrow + 42.0 <= s1 - 10.0:
+            if total_len >= 85.0 and s_arrow + 42.0 <= s1_inter - 10.0:
                 arrow_positions.append(s_arrow + 42.0)
 
             for s_pos in arrow_positions:
@@ -778,18 +900,80 @@ def build_road_markings_features(
                     continue
                 if not _claim_arrow_cluster(a_lon, a_lat, btx, bty):
                     continue
-                anx, any_ = aty, -atx  # forward-right normal
-                for lane_i, spec in enumerate(tl_bwd):
-                    if not spec or spec == "none":
+                anx, any_ = aty, -atx
+                bearing = _bearing_deg(btx, bty)
+                for lane_i, turn_spec in enumerate(tl_bwd):
+                    icon = map_turn_spec_to_icon(turn_spec)
+                    if not icon:
                         continue
                     lat_off = x_l + (n_bwd - 0.5 - lane_i) * lane_w
                     cx = apx + anx * lat_off
                     cy = apy + any_ * lat_off
-                    for stroke in _build_turn_arrow_strokes(cx, cy, btx, bty, spec, lon0, lat0, mx, my):
-                        features.append(_emit_marking(stroke, "turn_arrow", layer_name))
-                        counts["turn_arrow"] += 1
+                    features.append(_emit_turn_arrow_point(
+                        lon0 + cx / mx,
+                        lat0 + cy / my,
+                        icon,
+                        bearing,
+                        layer_name,
+                    ))
+                    counts["turn_arrow"] += 1
 
-    # Emit marked crosswalk centerlines (skip tiny < 2.5 m or overly long > 45 m anomalies)
+    # Pass 4: Emit smooth S-curve tapers across mid-block lane/centerline transitions
+    for i_a, end_a, i_b, end_b in taper_pairs:
+        sa = road_specs[i_a]
+        sb = road_specs[i_b]
+
+        def _end_pts(spec: dict, which: str, offs: list[float]) -> tuple[list[list[float]], tuple[float, float]]:
+            s_val = spec["start_taper"] if which == "start" else (spec["total_len"] - spec["end_taper"])
+            (px, py), (tx, ty) = _sample_at_s(spec["pts"], spec["cum"], spec["tangents"], s_val)
+            nx, ny = ty, -tx
+            world = [
+                [spec["lon0"] + (px + nx * o) / spec["mx"], spec["lat0"] + (py + ny * o) / spec["my"]]
+                for o in offs
+            ]
+            # Direction pointing INTO the shared transition node
+            t_in = (-tx, -ty) if which == "start" else (tx, ty)
+            return world, t_in
+
+        if sa["yellow_offs"] and sb["yellow_offs"]:
+            ya, t_a_in = _end_pts(sa, end_a, sa["yellow_offs"])
+            yb, _t_b_in = _end_pts(sb, end_b, sb["yellow_offs"])
+            d_direct = (
+                math.hypot((ya[0][0] - yb[0][0]) * sa["mx"], (ya[0][1] - yb[0][1]) * sa["my"])
+                + math.hypot((ya[1][0] - yb[1][0]) * sa["mx"], (ya[1][1] - yb[1][1]) * sa["my"])
+            )
+            d_swap = (
+                math.hypot((ya[0][0] - yb[1][0]) * sa["mx"], (ya[0][1] - yb[1][1]) * sa["my"])
+                + math.hypot((ya[1][0] - yb[0][0]) * sa["mx"], (ya[1][1] - yb[0][1]) * sa["my"])
+            )
+            pairs = [(ya[0], yb[0]), (ya[1], yb[1])] if d_direct <= d_swap else [(ya[0], yb[1]), (ya[1], yb[0])]
+            for p_start, p_end in pairs:
+                features.append(_emit_marking(_build_hermite_taper(p_start, p_end, t_a_in), "center_yellow", layer_name))
+                counts["center_yellow_tapers"] += 1
+
+        # Also smoothly connect matching white lane dividers within <= 1.6 m laterally across the taper
+        if sa["dash_offs"] and sb["dash_offs"]:
+            da, t_a_in = _end_pts(sa, end_a, [o for o, _ in sa["dash_offs"]])
+            db, _t_b_in = _end_pts(sb, end_b, [o for o, _ in sb["dash_offs"]])
+            used_b: set[int] = set()
+            for pa in da:
+                best_j = None
+                best_lat = 1.65
+                for j, pb in enumerate(db):
+                    if j in used_b:
+                        continue
+                    dx = (pb[0] - pa[0]) * sa["mx"]
+                    dy = (pb[1] - pa[1]) * sa["my"]
+                    lat = abs(dx * t_a_in[1] - dy * t_a_in[0])
+                    if lat <= best_lat:
+                        best_lat = lat
+                        best_j = j
+                if best_j is not None:
+                    used_b.add(best_j)
+                    features.append(_emit_marking(_build_hermite_taper(pa, db[best_j], t_a_in), "lane_dash", layer_name))
+                    counts["lane_dash_tapers"] += 1
+
+    # Emit marked crosswalk centerlines
     for cw_coords in crosswalk_candidates:
         if len(cw_coords) < 2:
             continue
@@ -805,7 +989,9 @@ def build_road_markings_features(
     stats = {
         "marking_features": len(features),
         "center_yellow": counts["center_yellow"],
+        "center_yellow_tapers": counts["center_yellow_tapers"],
         "lane_dash": counts["lane_dash"],
+        "lane_dash_tapers": counts["lane_dash_tapers"],
         "lane_solid": counts["lane_solid"],
         "turn_arrow": counts["turn_arrow"],
         "crosswalk": counts["crosswalk"],

@@ -188,6 +188,7 @@ test("map styles, tilejson, vector tiles, health, and fail-closed paths", async 
       `https://bike.lockdev.com/tiles/${version}/bike-routes/tilejson.json?fmt=mvt`,
     );
     assert.equal(style.sources.openmaptiles.url, "https://tiles.openfreemap.org/planet");
+    assert.equal(style.sprite, "https://bike.lockdev.com/map-sprites/cbm");
 
     // 304 ETag check
     const etag = resp.headers.get("ETag");

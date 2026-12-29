@@ -220,6 +220,8 @@ def render_style_json(theme_id, base_url, tile_store=None):
     if "bike-routes" in sources:
         sources["bike-routes"]["url"] = bike_routes_tilejson_url
     style["sources"] = sources
+    if style.get("sprite") == "{{SPRITE_URL}}":
+        style["sprite"] = f"{base_url}/map-sprites/cbm"
     return style
 
 
@@ -353,6 +355,34 @@ def create_map_tiles_blueprint():
         if _etag_matches(request.headers.get("If-None-Match"), etag):
             return Response(status=304, headers=headers)
         return Response(payload, mimetype="application/json", headers=headers)
+
+    @bp.route("/map-sprites/<filename>", methods=["GET", "HEAD"])
+    def get_map_sprite(filename):
+        allowed = {
+            "cbm.json": "application/json",
+            "cbm.png": "image/png",
+            "cbm@2x.json": "application/json",
+            "cbm@2x.png": "image/png",
+        }
+        mime = allowed.get(filename)
+        if not mime:
+            return jsonify({"error": "unknown_map_sprite"}), 404
+        sprites_dir = os.path.join(os.path.dirname(BACKEND_DIR), "frontend", "map-sprites")
+        sprite_path = os.path.join(sprites_dir, filename)
+        if not os.path.isfile(sprite_path):
+            return jsonify({"error": "map_sprite_unavailable"}), 404
+        with open(sprite_path, "rb") as handle:
+            data = handle.read()
+        etag = f'"{hashlib.sha256(data).hexdigest()[:24]}"'
+        headers = {
+            "ETag": etag,
+            "Cache-Control": STYLE_CACHE_CONTROL,
+        }
+        if _etag_matches(request.headers.get("If-None-Match"), etag):
+            return Response(status=304, headers=headers)
+        if request.method == "HEAD":
+            return Response(status=200, mimetype=mime, headers=headers)
+        return Response(data, mimetype=mime, headers=headers)
 
     @bp.route("/tiles/<version>/bike-routes/<int:z>/<int:x>/<int:y>.pbf", methods=["GET"])
     def get_bike_routes_tile(version, z, x, y):

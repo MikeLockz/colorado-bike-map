@@ -334,7 +334,7 @@ class MapTilesEndpointTests(unittest.TestCase):
                 f"http://localhost:8081/tiles/{self.version}/bike-routes/tilejson.json",
             )
             self.assertTrue(style["glyphs"].startswith("https://"))
-            self.assertTrue(style["sprite"].startswith("https://"))
+            self.assertEqual(style["sprite"], "http://localhost:8081/map-sprites/cbm")
 
             # Verify 100% vector (no raster sources)
             for src in style["sources"].values():

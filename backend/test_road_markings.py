@@ -40,8 +40,7 @@ def _rect_pave(x0: float, y0: float, x1: float, y1: float) -> dict:
 
 
 class TestRoadMarkings(unittest.TestCase):
-    def test_oneway_three_lane_approach_with_turn_pocket_and_arrows(self):
-        # 3-lane eastbound arterial ending at a transverse N-S intersection at x=80
+    def test_oneway_three_lane_approach_emits_crisp_point_turn_arrows(self):
         osm = {
             "elements": [
                 _node(1, 0, 0),
@@ -61,21 +60,25 @@ class TestRoadMarkings(unittest.TestCase):
         pave = [_rect_pave(-5, -6.5, 85, 5.5)]
         feats, stats = road_markings.build_road_markings_features(pave, osm_data=osm)
         self.assertGreater(stats["marking_features"], 0)
-        # 2 lane dividers for 3 lanes: exclusive left pocket -> lane_solid or lane_dash
         self.assertEqual(stats["lane_dash"] + stats["lane_solid"], 2)
-        # 3 turn lanes (left, through, through;right) produce multiple vector arrow strokes
-        self.assertGreaterEqual(stats["turn_arrow"], 6)
+        self.assertEqual(stats["turn_arrow"], 3)
 
-        # Lane dividers must stop short of the intersection at x=80 (setback >= 7 m)
+        arrows = [f for f in feats if f["properties"]["mark_kind"] == "turn_arrow"]
+        self.assertEqual(len(arrows), 3)
+        icons = [a["properties"]["arrow_icon"] for a in arrows]
+        self.assertEqual(icons, ["turn_left", "turn_through", "turn_through_right"])
+        for a in arrows:
+            self.assertEqual(a["geometry"]["type"], "Point")
+            # Traveling east -> compass bearing 90 deg
+            self.assertAlmostEqual(a["properties"]["arrow_bearing"], 90.0, delta=1.0)
+            self.assertEqual(a["tippecanoe"]["layer"], "road_markings")
+
         for f in feats:
             if f["properties"]["mark_kind"] in ("lane_dash", "lane_solid"):
                 max_x = max((pt[0] - LON0) * M_PER_DEG_LON for pt in f["geometry"]["coordinates"])
-                self.assertLess(max_x, 73.0)
-            self.assertEqual(f["tippecanoe"]["layer"], "road_markings")
-            self.assertEqual(f["tippecanoe"]["minzoom"], 15)
+                self.assertLess(max_x, 70.0)
 
-    def test_undivided_two_way_with_center_turn_lane_and_asymmetric_turns(self):
-        # 3-lane arterial with center two-way left-turn lane (e.g. Folsom St) + marked crosswalk
+    def test_undivided_two_way_with_center_turn_lane_and_crosswalk(self):
         osm = {
             "elements": [
                 _node(1, 0, 0),
@@ -101,17 +104,48 @@ class TestRoadMarkings(unittest.TestCase):
         }
         feats, stats = road_markings.build_road_markings_features([], osm_data=osm)
         self.assertEqual(stats["center_yellow"], 2)
-        self.assertGreaterEqual(stats["turn_arrow"], 4)
+        self.assertEqual(stats["turn_arrow"], 4)  # 2 per direction on 100 m approach (>= 85 m repeat)
         self.assertEqual(stats["crosswalk"], 1)
+        arrows = [f for f in feats if f["properties"]["mark_kind"] == "turn_arrow"]
+        self.assertEqual({a["properties"]["arrow_icon"] for a in arrows}, {"turn_through_right", "turn_through_left"})
+
+    def test_midblock_centerline_shift_generates_smooth_yellow_tapers(self):
+        # Reproduces Main St where a 3-lane center-turn road (y=-60..0) meets a 4-lane
+        # asymmetric approach (1 fwd / 3 bwd, y=0..60) at non-intersection node 2.
+        osm = {
+            "elements": [
+                _node(1, 0, -60),
+                _node(2, 0, 0),
+                _node(3, 0, 60),
+                _way(10, [1, 2], {
+                    "highway": "secondary",
+                    "oneway": "no",
+                    "lanes": "3",
+                    "lanes:forward": "1",
+                    "lanes:backward": "1",
+                    "lanes:both_ways": "1",
+                }),
+                _way(11, [2, 3], {
+                    "highway": "secondary",
+                    "oneway": "no",
+                    "lanes": "4",
+                    "lanes:forward": "1",
+                    "lanes:backward": "3",
+                }),
+            ]
+        }
+        feats, stats = road_markings.build_road_markings_features([], osm_data=osm)
+        self.assertEqual(stats["center_yellow_tapers"], 2)
+        yellows = [f for f in feats if f["properties"]["mark_kind"] == "center_yellow"]
+        # 2 yellow lines on south + 2 on north + 2 smooth S-curve tapers = 6 lines
+        self.assertEqual(len(yellows), 6)
 
     def test_crosswalk_split_never_duplicates_arrow_rows_or_paints_inside_intersection(self):
-        # Reproduces Folsom St & Arapahoe Ave where OSM splits a road at a crosswalk node 10 m before
-        # the intersection center (x=80) with identical turn:lanes on both ways.
         osm = {
             "elements": [
                 _node(1, 0, 0),
-                _node(2, 68, 0),   # crosswalk split node 12 m before intersection
-                _node(3, 80, 0),   # true intersection center
+                _node(2, 68, 0),
+                _node(3, 80, 0),
                 _node(4, 80, -40),
                 _node(5, 80, 40),
                 _way(10, [1, 2], {"highway": "secondary", "oneway": "yes", "lanes": "2", "turn:lanes": "left|through"}),
@@ -121,12 +155,10 @@ class TestRoadMarkings(unittest.TestCase):
         }
         feats, stats = road_markings.build_road_markings_features([], osm_data=osm)
         arrows = [f for f in feats if f["properties"]["mark_kind"] == "turn_arrow"]
-        # Exactly one row of arrows (left + through = 4-5 strokes) and NONE inside x > 66 m intersection box
-        self.assertGreater(len(arrows), 0)
-        self.assertLessEqual(len(arrows), 6)
-        for f in arrows:
-            for lon, _lat in f["geometry"]["coordinates"]:
-                self.assertLess((lon - LON0) * M_PER_DEG_LON, 66.0)
+        self.assertEqual(len(arrows), 2)
+        for a in arrows:
+            lon = a["geometry"]["coordinates"][0]
+            self.assertLess((lon - LON0) * M_PER_DEG_LON, 66.0)
 
     def test_residential_streets_are_not_cluttered_with_lane_markings(self):
         osm = {

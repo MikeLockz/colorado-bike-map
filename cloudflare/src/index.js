@@ -168,6 +168,9 @@ async function handleMapStyle(request, env, ctx, theme) {
   if (style.sources?.["bike-routes"]) {
     style.sources["bike-routes"].url = bikeRoutesTileJsonUrl;
   }
+  if (style.sprite === "{{SPRITE_URL}}") {
+    style.sprite = `${origin}/map-sprites/cbm`;
+  }
 
   const payload = JSON.stringify(style);
   const etag = `"${await shortSha256Hex(payload)}"`;
