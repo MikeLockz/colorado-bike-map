@@ -6080,7 +6080,11 @@ function syncAutoRegion({
 
     autoRegionSource = resolvedSource;
     if (resolvedRegion && regionsConfig[resolvedRegion] && resolvedRegion !== activeRegionId) {
-        switchRegion(resolvedRegion, { manual: false, preserveCamera, preserveRouteState: true });
+        switchRegion(resolvedRegion, {
+            manual: false,
+            preserveCamera,
+            preserveRouteState: resolvedSource === "route"
+        });
         return true;
     }
     syncRegionSelectorUI();
@@ -6116,13 +6120,18 @@ function selectInitialRegionFromLocation() {
                 Boolean(startMarker) ||
                 Boolean(endMarker);
             if (!userOrRouteTookOver && coordsOrNull) {
-                const regionId = resolveNamedRegionForCoords(coordsOrNull.lat, coordsOrNull.lng);
+                const exactRegionId = getMostSpecificNamedRegionForCoords(coordsOrNull.lat, coordsOrNull.lng);
+                const regionId = exactRegionId || resolveNamedRegionForCoords(coordsOrNull.lat, coordsOrNull.lng);
                 if (regionId) {
                     autoRegionSource = "location";
+                    const isCorridorFallback = !exactRegionId;
                     if (regionId !== activeRegionId) {
-                        switchRegion(regionId, { manual: false });
+                        switchRegion(regionId, { manual: false, preserveCamera: isCorridorFallback });
                     } else {
                         syncRegionSelectorUI();
+                    }
+                    if (isCorridorFallback && map && typeof map.easeTo === "function") {
+                        map.easeTo({ center: [coordsOrNull.lng, coordsOrNull.lat], zoom: ZOOM_LEVEL, duration: 500 });
                     }
                 }
             }

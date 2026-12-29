@@ -127,8 +127,10 @@ test('syncAutoRegion reacts to user location, route location, manual override, a
     assert.equal(sandbox.autoRegionSource, 'location');
 
     // Explicit Locate Me prioritizes fresh user location even before stale startMarker is replaced
+    // and does not bypass isolated-graph cleanup (preserveRouteState is false for location switches)
     sandbox.startMarker = { lat: 40.015, lng: -105.24 };
     sandbox.recordUserLocationForRegion(39.885, -105.055, { forceAuto: true, preserveCamera: true });
     assert.equal(sandbox.activeRegionId, 'westminster');
     assert.equal(sandbox.autoRegionSource, 'location');
+    assert.equal(switched.at(-1).opts.preserveRouteState, false);
 });

@@ -238,9 +238,12 @@ struct MainMapView: View {
                 DispatchQueue.main.async {
                     viewModel.currentLocation = loc.coordinate
                     viewModel.syncAutomaticRegion(isNavigating: navigationManager.isActive)
-                    // Auto-initialize starting point to current location if not set yet
-                    if viewModel.startLocation == nil,
-                       viewModel.isWithinServiceArea(loc.coordinate) {
+                    // Auto-initialize starting point to current location if not set yet.
+                    // When a region is manually selected, require the GPS fix to be inside that region.
+                    let canAutoInitStart = viewModel.hasManualRegionSelection
+                        ? (viewModel.routingRegions.first(where: { $0.id == viewModel.activeRegionId })?.contains(loc.coordinate) == true)
+                        : viewModel.isWithinServiceArea(loc.coordinate)
+                    if viewModel.startLocation == nil, canAutoInitStart {
                         viewModel.setStartLocation(
                             loc.coordinate,
                             startName: nil,

@@ -572,7 +572,7 @@ class MapViewModel {
 
         let targetId = resolvedRegionId ?? (routingRegions.contains(where: { $0.id == defaultRegionId }) ? defaultRegionId : activeRegionId)
         regionSelectionSource = resolvedSource
-        setActiveRegion(targetId, manual: false, preserveRouteState: true)
+        setActiveRegion(targetId, manual: false, preserveRouteState: resolvedSource == .autoRoute)
     }
 
     func setActiveRegion(_ regionId: String, manual: Bool = true, preserveRouteState: Bool = false) {
