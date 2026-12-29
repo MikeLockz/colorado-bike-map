@@ -7,7 +7,7 @@
   "compressed_bytes": 14907495,
   "uncompressed_bytes": 123702428,
   "files": {
-    "bike-routes.pmtiles": "f57cb298722f10606c93dba7ba874e6b96989c02310f3d95e396330dc55f6c59",
+    "bike-routes.pmtiles": "a04e3f585518b5e9fc22a2556a889bb3cf3d25cc8c08333fb5472adc0d06ccf6",
     "boulder_bike_offstreet_data.json": "b97ea760e06edf478c8212d905087c5fa035ee1996e5c2ea9911103865609e5c",
     "boulder_bike_stress_data.json": "468bf6dcc46fc358845eb39cd4f253becfa52e62427c7be9e3aaaf8103394fe8",
     "boulder_county_bike_offstreet_data.json": "1108b4d910c868dabe5da1fda7b864df26ec7ce5cd81a498f18c9bdf5df71336",
@@ -30,10 +30,10 @@
     "front_range_elevation_grid.bin": "c77f1a03d071ea0546882745fb5bc155d7e0655e25454b70f04874d16d0e113f"
   },
   "pmtiles": {
-    "tag": "bike-tiles-2026-12-29-v5",
-    "asset": "bike-tiles-2026-12-29-v5.pmtiles",
-    "url": "https://github.com/MikeLockz/colorado-bike-map/releases/download/bike-tiles-2026-12-29-v5/bike-tiles-2026-12-29-v5.pmtiles",
-    "sha256": "f57cb298722f10606c93dba7ba874e6b96989c02310f3d95e396330dc55f6c59",
-    "bytes": 5986677
+    "tag": "bike-tiles-2026-12-29-v6",
+    "asset": "bike-tiles-2026-12-29-v6.pmtiles",
+    "url": "https://github.com/MikeLockz/colorado-bike-map/releases/download/bike-tiles-2026-12-29-v6/bike-tiles-2026-12-29-v6.pmtiles",
+    "sha256": "a04e3f585518b5e9fc22a2556a889bb3cf3d25cc8c08333fb5472adc0d06ccf6",
+    "bytes": 5972246
   }
 }

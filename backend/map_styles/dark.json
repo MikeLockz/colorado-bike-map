@@ -6737,7 +6737,7 @@
                 "get",
                 "width_m"
               ],
-              1.35
+              1.0
             ],
             2.19
           ],
@@ -6750,7 +6750,7 @@
                 "get",
                 "width_m"
               ],
-              1.35
+              1.0
             ],
             4.37
           ],
@@ -6763,7 +6763,7 @@
                 "get",
                 "width_m"
               ],
-              1.35
+              1.0
             ],
             8.75
           ],
@@ -6776,7 +6776,7 @@
                 "get",
                 "width_m"
               ],
-              1.35
+              1.0
             ],
             17.49
           ]
@@ -6977,7 +6977,7 @@
                 "get",
                 "width_m"
               ],
-              1.25
+              0.85
             ],
             2.19
           ],
@@ -6990,7 +6990,7 @@
                 "get",
                 "width_m"
               ],
-              1.25
+              0.85
             ],
             4.37
           ],
@@ -7003,7 +7003,7 @@
                 "get",
                 "width_m"
               ],
-              1.25
+              0.85
             ],
             8.75
           ],
@@ -7016,7 +7016,7 @@
                 "get",
                 "width_m"
               ],
-              1.25
+              0.85
             ],
             17.49
           ]
@@ -7092,7 +7092,7 @@
         ],
         "line-dasharray": [
           2.2,
-          1.5
+          1.6
         ]
       }
     },
@@ -7647,7 +7647,7 @@
       ],
       "layout": {
         "symbol-placement": "line",
-        "symbol-spacing": 350,
+        "symbol-spacing": 750,
         "text-field": [
           "case",
           [
@@ -7681,7 +7681,7 @@
         "text-font": [
           "Noto Sans Regular"
         ],
-        "text-max-angle": 40,
+        "text-max-angle": 18,
         "text-pitch-alignment": "viewport",
         "text-rotation-alignment": "map",
         "text-size": [
@@ -7698,7 +7698,8 @@
           11.5,
           17,
           13.0
-        ]
+        ],
+        "text-padding": 14
       },
       "paint": {
         "text-color": "#d1d5db",

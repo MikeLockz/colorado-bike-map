@@ -1852,6 +1852,22 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             if len(active) > 1:
                 stats["agency_overlap_merges"] += len(active) - 1
             merged_props, mz = _merge_claim_properties([p for p, _ in active], min_zoom=min_zoom, layer_name=layer_name)
+            # Suppress unverified regional GIS "On-Street Bike Lane" claims on major state
+            # highways (primary/trunk, e.g. SH 128 / West 120th Ave & Sheridan at 120th) where
+            # OSM has no cycleway lane/track/shoulder tag. Genuine primary bike lanes (e.g.
+            # Sheridan further north, Interlocken Loop, 144th) carry explicit OSM cycleway tags.
+            if (
+                edge.way_class == "road"
+                and edge.highway in ("primary", "trunk")
+                and str(merged_props.get("route_category") or "") == "lanes"
+                and str(merged_props.get("source_region") or "").strip().lower() != "boulder"
+                and not any(
+                    v in ("lane", "track", "buffered_lane", "opposite_lane", "opposite_track", "shoulder")
+                    for v in (edge.cycleway, edge.cycleway_left, edge.cycleway_right, edge.cycleway_both)
+                )
+            ):
+                stats["suppressed_phantom_primary_lanes"] += 1
+                continue
             side_hints: set[str] | None = None
             if edge.way_class == "road" and str(merged_props.get("route_category") or "") in ("lanes", "protected"):
                 raw_sides = edge_claim_sides.get(eid)
@@ -2324,8 +2340,15 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         for dcx in (-1, 0, 1):
             for dcy in (-1, 0, 1):
                 for ex, ey in fb_anchor_grid.get((ncx + dcx, ncy + dcy), ()):
-                    if point_distance_m(nlon, nlat, ex, ey) <= 2.5:
+                    if point_distance_m(nlon, nlat, ex, ey) <= 5.5:
                         return True
+        return False
+
+    def _node_touches_osm_crossing(nid: int) -> bool:
+        for oeid in osm.node_edges.get(nid, ()):
+            oe = osm.edges[oeid]
+            if oe.footway == "crossing" or oe.highway == "crossing":
+                return True
         return False
 
     for eid in list(spans_by_edge.keys()):
@@ -2340,13 +2363,20 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 and sp["max_gis_len"] > 60.0
                 and not str(sp["props"].get("featured_route") or "").strip()
             ):
-                # Check if truly dangling at one end and anchored at the other
+                # Check if truly dangling at one end and anchored at the other; never prune an
+                # off-street crosswalk approach ramp terminating at an OSM crossing!
                 deg_start = len(node_matched_ends.get(edge.u, ())) if sp["s0"] <= 1e-3 else 1
                 deg_end = len(node_matched_ends.get(edge.v, ())) if (edge.length_m - sp["s1"]) <= 1e-3 else 1
-                if deg_start == 1 and sp["s0"] <= 1e-3 and _node_anchored_by_fallback(edge.u):
-                    deg_start += 1
-                if deg_end == 1 and (edge.length_m - sp["s1"]) <= 1e-3 and _node_anchored_by_fallback(edge.v):
-                    deg_end += 1
+                if deg_start == 1 and sp["s0"] <= 1e-3:
+                    if _node_anchored_by_fallback(edge.u) or (
+                        edge.way_class == "offstreet" and _node_touches_osm_crossing(edge.u)
+                    ):
+                        deg_start += 1
+                if deg_end == 1 and (edge.length_m - sp["s1"]) <= 1e-3:
+                    if _node_anchored_by_fallback(edge.v) or (
+                        edge.way_class == "offstreet" and _node_touches_osm_crossing(edge.v)
+                    ):
+                        deg_end += 1
                 if (deg_start == 1 and deg_end >= 2) or (deg_end == 1 and deg_start >= 2):
                     stats["pruned_conflation_whiskers"] += 1
                     continue
@@ -2365,6 +2395,79 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 node_matched_ends[edge.u].append((eid, sp, edge.start_tangent))
             if edge.length_m - sp["s1"] <= 1e-3:
                 node_matched_ends[edge.v].append((eid, sp, edge.end_tangent))
+
+    # 4d. Bridge dead-end paved off-street trail endpoints along short (<= 35 m, <= 3 hops)
+    #     connected OSM off-street paths/sidewalks directly to the nearest intersection crosswalk
+    #     (or existing matched bike node) so trails like 120th Ave Trail never stop in mid-air
+    #     a few meters short of the intersection crosswalk.
+    trail_bridge_adds: list[tuple[int, dict]] = []
+    for nid, ends in list(node_matched_ends.items()):
+        if len(ends) != 1 or _node_touches_osm_crossing(nid):
+            continue
+        src_eid, src_sp, _src_tan = ends[0]
+        src_edge = osm.edges[src_eid]
+        src_props = src_sp["props"]
+        if src_edge.way_class != "offstreet":
+            continue
+        if str(src_props.get("route_category") or "") != "paths":
+            continue
+        if str(src_props.get("path_subtype") or "paved") != "paved":
+            continue
+        # Shortest 1..3 hop path <= 35 m over unclaimed off-street approach edges to a crossing
+        best_path: tuple[float, list[int]] | None = None
+        stack: list[tuple[int, float, list[int], set[int]]] = [(nid, 0.0, [], {nid})]
+        while stack:
+            cur_n, cur_d, path_eids, visited_n = stack.pop()
+            if path_eids and (
+                _node_touches_osm_crossing(cur_n)
+                or len(node_matched_ends.get(cur_n, ())) >= 1
+                or _node_anchored_by_fallback(cur_n)
+            ):
+                if best_path is None or cur_d < best_path[0]:
+                    best_path = (cur_d, list(path_eids))
+                continue
+            if len(path_eids) >= 3:
+                continue
+            for oeid in osm.node_edges.get(cur_n, ()):
+                if oeid in spans_by_edge or oeid in path_eids:
+                    continue
+                oe = osm.edges[oeid]
+                if oe.way_class != "offstreet" or oe.layer != src_edge.layer:
+                    continue
+                if oe.footway == "crossing" or oe.highway not in ("path", "footway", "cycleway"):
+                    continue
+                nxt_n = oe.v if oe.u == cur_n else oe.u
+                if nxt_n in visited_n:
+                    continue
+                nd = cur_d + oe.length_m
+                if nd > 35.0:
+                    continue
+                if best_path is not None and nd >= best_path[0]:
+                    continue
+                stack.append((nxt_n, nd, path_eids + [oeid], visited_n | {nxt_n}))
+        if best_path is not None:
+            for beid in best_path[1]:
+                be = osm.edges[beid]
+                bprops = dict(src_props)
+                bprops["width_m"] = resolve_bike_route_width_m(bprops, osm_width_m=be.osm_width_m)
+                trail_bridge_adds.append((beid, {
+                    "edge_id": beid,
+                    "s0": 0.0,
+                    "s1": be.length_m,
+                    "props": bprops,
+                    "minzoom": src_sp["minzoom"],
+                    "bridged": True,
+                    "full_edge": True,
+                    "max_gis_len": src_sp["max_gis_len"],
+                }))
+
+    for beid, bsp in trail_bridge_adds:
+        if beid not in spans_by_edge:
+            spans_by_edge[beid] = [bsp]
+            be = osm.edges[beid]
+            node_matched_ends[be.u].append((beid, bsp, be.start_tangent))
+            node_matched_ends[be.v].append((beid, bsp, be.end_tangent))
+            stats["trail_crosswalk_bridges"] += 1
 
     # 5. Snap genuinely dangling fallback endpoints (<= 15 m) onto layer-compatible OSM
     #    bike-network nodes (or matched OSM bike segments if no bike node is closer).
