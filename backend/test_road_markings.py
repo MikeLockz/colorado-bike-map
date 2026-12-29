@@ -172,6 +172,51 @@ class TestRoadMarkings(unittest.TestCase):
         self.assertEqual(feats, [])
         self.assertEqual(stats["marking_features"], 0)
 
+    def test_node_tagged_bike_zebra_plain_road_crossings_and_standalone_zebra_nodes(self):
+        # 1. Iris & 15th pattern: footway=crossing way with zebra+bicycle=designated on interior node
+        # 2. 13th & Spruce pattern: footway=crossing way with plain highway=crossing road node
+        # 3. Standalone zebra crossing node with no footway=crossing way -> synthesized curb-to-curb
+        # 4. Explicitly unmarked crossing (crossing=unmarked / crossing:markings=no) -> skipped
+        osm = {
+            "elements": [
+                _node(1, 0, 0),
+                _node(2, 30, 0),
+                _node(3, 60, 0),
+                _node(4, 90, 0),
+                _node(5, 120, 0),
+                _node(6, 150, 0),
+                # Interior crossing node #2 with zebra + bicycle=designated (Iris & 15th)
+                {**_node(2, 30, 0), "tags": {"highway": "crossing", "crossing": "marked", "crossing:markings": "zebra", "bicycle": "designated", "flashing_lights": "button"}},
+                # Plain highway=crossing node #3 (13th & Spruce)
+                {**_node(3, 60, 0), "tags": {"highway": "crossing"}},
+                # Standalone zebra node #4 (no footway=crossing way)
+                {**_node(4, 90, 0), "tags": {"highway": "crossing", "crossing:markings": "zebra"}},
+                # Unmarked crossing node #5 (must NOT emit)
+                {**_node(5, 120, 0), "tags": {"highway": "crossing", "crossing": "unmarked", "crossing:markings": "no"}},
+                _node(20, 30, -8),
+                _node(21, 30, 8),
+                _node(30, 60, -7),
+                _node(31, 60, 7),
+                _node(50, 120, -7),
+                _node(51, 120, 7),
+                _way(10, [1, 2, 3, 4, 5, 6], {"highway": "secondary", "lanes": "2"}),
+                _way(200, [20, 2, 21], {"highway": "path", "footway": "crossing", "bicycle": "designated"}),
+                _way(201, [30, 3, 31], {"highway": "footway", "footway": "crossing"}),
+                _way(202, [50, 5, 51], {"highway": "footway", "footway": "crossing"}),
+            ]
+        }
+        feats, stats = road_markings.build_road_markings_features([], osm_data=osm)
+        cws = [f for f in feats if f["properties"]["mark_kind"] == "crosswalk"]
+        bike_cws = [f for f in feats if f["properties"]["mark_kind"] == "bike_crosswalk"]
+        # 3 crosswalks (Iris-style node-tagged, Spruce-style plain road crossing, standalone zebra node), unmarked skipped
+        self.assertEqual(len(cws), 3)
+        self.assertEqual(len(bike_cws), 1)
+        self.assertEqual(stats["crosswalk_node_synthesized"], 1)
+        for cw in cws:
+            self.assertEqual(cw["properties"].get("width_m"), 2.5)
+        for bcw in bike_cws:
+            self.assertEqual(bcw["properties"].get("width_m"), 1.6)
+
 
 if __name__ == "__main__":
     unittest.main()

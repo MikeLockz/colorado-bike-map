@@ -1063,6 +1063,157 @@ class OsmConflationTests(unittest.TestCase):
         for feat in oneway_lanes:
             self.assertGreater(polyline_length_m(feat["geometry"]["coordinates"]), 50.0)
 
+    def test_asymmetric_dual_facility_and_single_side_curb_inference_and_split_bike_crossing(self):
+        # 1. Reproduces 13th St north of Spruce: cycleway:right=lane + cycleway:left=shared_lane
+        #    -> keeps right bike lane AND emits z15 companion sharrow!
+        # 2. Reproduces 13th St across Spruce: oneway=no, cycleway=shared_lane, GIS lane strictly
+        #    on LEFT side (-3.5 m) -> infers lane_side='left' (not 'both'!) + companion sharrow.
+        # 3. Reproduces Iris & 15th: footway=crossing split at arterial median node where GIS only
+        #    claims north half -> completes south half + bicycle=designated ramp into 15th St!
+        osm = _make_osm(
+            {
+                # 13th St N-S corridor at x=0
+                1: (0, 0),
+                2: (0, 20),
+                3: (0, 60),
+                # Iris & 15th at x=200
+                10: (140, 100),
+                11: (200, 100),  # median crossing node on Iris
+                12: (260, 100),
+                13: (200, 110),  # north MUP node
+                14: (200, 90),   # south curb of Iris crossing
+                15: (204, 80),   # 15th St connection node
+                16: (204, 20),   # 15th St south
+            },
+            [
+                (100, [1, 2], {"highway": "residential", "oneway": "no", "cycleway": "shared_lane", "name": "13th St"}),
+                (101, [2, 3], {"highway": "tertiary", "cycleway:right": "lane", "cycleway:left": "shared_lane", "name": "13th St"}),
+                (102, [10, 11, 12], {"highway": "secondary", "cycleway:both": "lane", "name": "Iris Ave"}),
+                (103, [13, 11, 14], {"highway": "path", "footway": "crossing", "bicycle": "designated"}),
+                (104, [14, 15], {"highway": "path", "bicycle": "designated"}),
+                (105, [15, 16], {"highway": "residential", "cycleway:both": "shared_lane", "name": "15th St"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                # Left-offset GIS bike lane on way 100 (x=-3.5m -> left of 0->20 northbound!)
+                _make_feature([(-3.5, 0), (-3.5, 20)], route_category="lanes", facility_type="On-Street Bike Lane", label_name="13th St"),
+                _make_feature([(3.5, 20), (3.5, 60)], route_category="lanes", facility_type="On-Street Bike Lane", label_name="13th St"),
+                # Iris Ave bike lane + 15th St sharrow + north MUP crossing stub only (y=110->108)
+                _make_feature([(140, 100), (260, 100)], route_category="lanes", facility_type="On-Street Bike Lane", label_name="Iris Ave"),
+                _make_feature([(204, 80), (204, 20)], route_category="designated", facility_type="Designated Bike Route", label_name="15th St"),
+                _make_feature([(200, 110), (200, 108)], route_category="paths", path_subtype="paved", facility_type="Multi-Use Path", label_name="Iris Ave"),
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        # Single-side curb inference on way 100: lane_side == 'left', NOT 'both'
+        lanes_13 = [f for f in out["features"] if f["properties"].get("label_name") == "13th St" and f["properties"].get("route_category") == "lanes"]
+        sides_13 = sorted(f["properties"].get("lane_side") for f in lanes_13)
+        self.assertEqual(sides_13, ["left", "right"])
+        # Dual-facility companion sharrows preserved through post-hygiene!
+        sharrows_13 = [f for f in out["features"] if f["properties"].get("label_name") == "13th St" and f["properties"].get("onroad_subtype") == "sharrow"]
+        self.assertGreaterEqual(len(sharrows_13), 1)
+        # Split bike crossing completed all the way from y=110 down to 15th St at y=80!
+        self.assertGreaterEqual(stats.get("split_bike_crossing_completed", 0), 2)
+        iris_paths = [f for f in out["features"] if f["properties"].get("route_category") == "paths"]
+        min_y = min((pt[1] - LAT0) * M_PER_DEG_LAT for f in iris_paths for pt in f["geometry"]["coordinates"])
+        self.assertAlmostEqual(min_y, 80.0, delta=1.5)
+
+    def test_protected_contraflow_matches_separate_osm_cycleway_and_twoway_sharrows_split(self):
+        # Reproduces 13th St south of Spruce:
+        # - Physical contraflow highway=cycleway (oneway=yes, southbound) at x = -7 m (west of median)
+        # - Parallel northbound oneway car roadway at x = 0 m with cycleway:right=shared_lane
+        # - Plus a two-way sharrow street at x = 60 m -> must split into 2 opposing z15 sharrow lanes!
+        from tile_pipeline.pavement import prepare_curb_snapped_bike_features
+
+        osm = _make_osm(
+            {
+                1: (-7, 100), 2: (-7, 0),   # southbound contraflow cycleway (west of median)
+                3: (0, 0),    4: (0, 100),  # northbound oneway car roadway
+                5: (60, 0),   6: (60, 100), # two-way sharrow street
+            },
+            [
+                (10, [1, 2], {"highway": "cycleway", "oneway": "yes"}),
+                (11, [3, 4], {"highway": "residential", "oneway": "yes", "cycleway:left": "separate", "cycleway:right": "shared_lane", "name": "13th St"}),
+                (12, [5, 6], {"highway": "residential", "cycleway:both": "shared_lane", "name": "15th St"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(-7, 100), (-7, 0)], route_category="protected", facility_type="Contra Flow Bike Lane", label_name="13th St"),
+                _make_feature([(0, 0), (0, 100)], route_category="designated", facility_type="Designated Bike Route", label_name="13th St"),
+                _make_feature([(60, 0), (60, 100)], route_category="designated", facility_type="Designated Bike Route", label_name="15th St"),
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertEqual(stats.get("protected_matched_separate_cycleway"), 1)
+
+        snapped, pstats = prepare_curb_snapped_bike_features(out["features"], [])
+        z15_feats = [f for f in snapped if (f.get("tippecanoe") or {}).get("maxzoom", 15) >= 15]
+
+        # Contraflow stays on exact x = -7 m cycleway west of median (NOT pulled to x = 0!), southbound!
+        prot = [f for f in z15_feats if f["properties"].get("route_category") == "protected"]
+        self.assertEqual(len(prot), 1)
+        self.assertTrue(prot[0]["properties"].get("separate_cycleway"))
+        self.assertTrue(prot[0]["properties"].get("is_oneway"))
+        xs = [(pt[0] - LON0) * M_PER_DEG_LON for pt in prot[0]["geometry"]["coordinates"]]
+        self.assertTrue(all(abs(x - (-7.0)) < 0.5 for x in xs), f"Expected x≈-7, got {xs}")
+        self.assertLess(prot[0]["geometry"]["coordinates"][-1][1], prot[0]["geometry"]["coordinates"][0][1])
+
+        # One-way 13th St car roadway stays a SINGLE northbound sharrow at x ≈ 0
+        sh_13 = [f for f in z15_feats if f["properties"].get("label_name") == "13th St" and f["properties"].get("onroad_subtype") == "sharrow"]
+        self.assertEqual(len(sh_13), 1)
+        self.assertTrue(sh_13[0]["properties"].get("is_oneway"))
+
+        # Two-way 15th St splits into TWO opposing z15 sharrow lanes (one NB east of 60, one SB west of 60)!
+        sh_15 = [f for f in z15_feats if f["properties"].get("label_name") == "15th St" and f["properties"].get("onroad_subtype") == "sharrow"]
+        self.assertEqual(len(sh_15), 2)
+        dirs_15 = sorted(1 if f["geometry"]["coordinates"][-1][1] > f["geometry"]["coordinates"][0][1] else -1 for f in sh_15)
+        self.assertEqual(dirs_15, [-1, 1])
+        self.assertGreaterEqual(pstats.get("sharrow_lane_features", 0), 2)
+
+    def test_width_m_resolution_precedence_osm_parsing_and_clamping(self):
+        from tile_pipeline.common import parse_osm_width_m, resolve_bike_route_width_m
+
+        self.assertAlmostEqual(parse_osm_width_m("3.2 m"), 3.2, places=3)
+        self.assertAlmostEqual(parse_osm_width_m("10 ft"), 3.048, places=3)
+        self.assertAlmostEqual(parse_osm_width_m("8'"), 2.4384, places=3)
+        self.assertIsNone(parse_osm_width_m("wide"))
+        self.assertIsNone(parse_osm_width_m(-2))
+
+        # Precedence: explicit width_m > width_ft > OSM width > MUTCD/NACTO default, with clamping
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "lanes"}), 1.55)
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "protected"}), 1.85)
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "paved"}), 3.0)
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "sidepath"}), 2.4)
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "soft"}), 1.8)
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "width_ft": 8.0}), 2.44)
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "lanes", "width_m": 2.1, "width_ft": 5.0}), 2.1)
+        # Anomalous 40 ft width tagged on a bike lane must clamp cleanly to 2.6 m max
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "lanes", "width_ft": 40.0}), 2.6)
+
+        # OSM cycleway:width and off-street path width propagate into conflated width_m
+        osm = _make_osm(
+            {1: (0, 0), 2: (100, 0), 3: (0, 40), 4: (100, 40)},
+            [
+                (10, [1, 2], {"highway": "secondary", "cycleway": "lane", "cycleway:width": "1.9 m"}),
+                (11, [3, 4], {"highway": "cycleway", "width": "12 ft"}),
+            ],
+        )
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature([(0, 0), (100, 0)], route_category="lanes", facility_type="On-Street Bike Lane"),
+                _make_feature([(0, 40), (100, 40)], route_category="paths", path_subtype="paved", facility_type="Multi-Use Path"),
+            ],
+        }
+        out, _ = osm_conflation.run(fc, {"osm_data": osm})
+        by_cat = {f["properties"]["route_category"]: f["properties"] for f in out["features"]}
+        self.assertAlmostEqual(by_cat["lanes"]["width_m"], 1.9, places=2)
+        self.assertAlmostEqual(by_cat["paths"]["width_m"], 3.66, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

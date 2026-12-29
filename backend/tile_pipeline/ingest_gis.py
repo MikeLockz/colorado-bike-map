@@ -19,6 +19,7 @@ from .common import (
     DEFAULT_MIN_ZOOM,
     DEFAULT_TIER_MIN_ZOOM,
     copy_geojson,
+    resolve_bike_route_width_m,
 )
 
 DEFAULT_CONFIG: dict = {
@@ -45,7 +46,11 @@ def attach_base_tippecanoe_zooms(
 
     floor_zoom = int(min_zoom)
     for feat in geojson.get("features") or []:
-        props = feat.get("properties") or {}
+        props = feat.get("properties")
+        if not isinstance(props, dict):
+            props = {}
+            feat["properties"] = props
+        props["width_m"] = resolve_bike_route_width_m(props)
         try:
             tier = int(props.get("bike_tier") or 4)
         except (TypeError, ValueError):

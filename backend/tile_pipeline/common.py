@@ -10,6 +10,21 @@ DEFAULT_LAYER_NAME = "bike_routes"
 DEFAULT_MIN_ZOOM = 8
 DEFAULT_MAX_ZOOM = 15
 
+# Ground-scale physical widths (meters) aligned with MUTCD/NACTO standards and DRCOG pavement curbs.
+DEFAULT_BIKE_LANE_WIDTH_M = 1.55
+DEFAULT_PROTECTED_LANE_WIDTH_M = 1.85
+DEFAULT_PAVED_PATH_WIDTH_M = 3.00
+DEFAULT_SIDEPATH_WIDTH_M = 2.40
+DEFAULT_SOFT_TRAIL_WIDTH_M = 1.80
+DEFAULT_CONNECTOR_WIDTH_M = 1.80
+DEFAULT_CROSSWALK_WIDTH_M = 2.50
+DEFAULT_BIKE_CROSSWALK_WIDTH_M = 1.60
+
+_WIDTH_VALUE_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(m|meter|meters|metre|metres|ft|feet|foot|'|in|inch|inches|\")?\s*$",
+    re.IGNORECASE,
+)
+
 DEFAULT_TIER_MIN_ZOOM: dict[int, int] = {
     1: 8,
     2: 10,
@@ -471,3 +486,87 @@ def canonical_line_key(coords: list) -> tuple[tuple[float, float], ...]:
     fwd = tuple((round(float(p[0]), 6), round(float(p[1]), 6)) for p in coords)
     rev = fwd[::-1]
     return fwd if fwd <= rev else rev
+
+
+def parse_osm_width_m(raw_value) -> float | None:
+    """Parse an OSM or GIS width string/number (m, ft, in) into meters, or None if invalid."""
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    if isinstance(raw_value, (int, float)):
+        val = float(raw_value)
+        return val if val > 0.0 else None
+    text = str(raw_value).strip()
+    if not text:
+        return None
+    # Handle semicolon-delimited multi-values by taking the first parseable entry
+    if ";" in text:
+        text = text.split(";", 1)[0].strip()
+    m = _WIDTH_VALUE_RE.match(text)
+    if not m:
+        return None
+    num = float(m.group(1))
+    if num <= 0.0:
+        return None
+    unit = (m.group(2) or "m").lower()
+    if unit in ("ft", "feet", "foot", "'"):
+        return num * 0.3048
+    if unit in ("in", "inch", "inches", '"'):
+        return num * 0.0254
+    return num
+
+
+def resolve_bike_route_width_m(props: dict, *, osm_width_m: float | None = None) -> float:
+    """Return a physically realistic ground width in meters for any bike_routes feature.
+
+    Precedence:
+      1. Explicit positive ``props["width_m"]`` (e.g., aerial-measured override)
+      2. Positive GIS ``props["width_ft"]`` converted to meters
+      3. Matched OSM ``width`` / ``cycleway*:width`` in meters
+      4. MUTCD/NACTO default for the facility category/subtype
+
+    Values are clamped to realistic per-facility physical bounds so anomalous GIS/OSM tags
+    (such as full roadway width tagged on a bike lane) never distort map rendering.
+    """
+    cat = str(props.get("route_category") or "").strip().lower()
+    onroad_sub = str(props.get("onroad_subtype") or "").strip().lower()
+    path_sub = str(props.get("path_subtype") or "").strip().lower()
+
+    if cat == "protected" or onroad_sub == "protected":
+        default_m, lo_m, hi_m = DEFAULT_PROTECTED_LANE_WIDTH_M, 1.20, 3.20
+    elif cat == "lanes" or onroad_sub == "lane":
+        default_m, lo_m, hi_m = DEFAULT_BIKE_LANE_WIDTH_M, 1.00, 2.60
+    elif cat == "paths" and path_sub == "soft":
+        default_m, lo_m, hi_m = DEFAULT_SOFT_TRAIL_WIDTH_M, 0.90, 4.00
+    elif cat == "paths" and path_sub == "sidepath":
+        default_m, lo_m, hi_m = DEFAULT_SIDEPATH_WIDTH_M, 1.50, 4.20
+    elif cat == "paths":
+        default_m, lo_m, hi_m = DEFAULT_PAVED_PATH_WIDTH_M, 1.80, 5.00
+    elif cat == "connectors":
+        default_m, lo_m, hi_m = DEFAULT_CONNECTOR_WIDTH_M, 1.20, 3.50
+    elif cat == "featured":
+        default_m, lo_m, hi_m = DEFAULT_PAVED_PATH_WIDTH_M, 2.00, 5.00
+    else:
+        default_m, lo_m, hi_m = DEFAULT_BIKE_LANE_WIDTH_M, 1.00, 3.00
+
+    candidate: float | None = None
+    try:
+        wm = float(props.get("width_m") or 0.0)
+        if wm > 0.0:
+            candidate = wm
+    except (TypeError, ValueError):
+        pass
+
+    if candidate is None:
+        try:
+            wft = float(props.get("width_ft") or 0.0)
+            if wft > 0.0:
+                candidate = wft * 0.3048
+        except (TypeError, ValueError):
+            pass
+
+    if candidate is None and osm_width_m is not None and osm_width_m > 0.0:
+        candidate = float(osm_width_m)
+
+    if candidate is None:
+        return round(default_m, 2)
+    return round(max(lo_m, min(hi_m, candidate)), 2)

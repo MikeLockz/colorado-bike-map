@@ -7322,6 +7322,16 @@ function getCrossingTypeMeta(type) {
             shortPlural: "Bike Signals"
         };
     }
+    if (type === "flashing_beacon") {
+        return {
+            iconClass: "fa-bolt",
+            color: ROUTE_QUALITY_COLORS.great,
+            singular: "Flashing Beacon Crossing",
+            plural: "Flashing Beacon Crossings",
+            shortSingular: "Flashing Beacon",
+            shortPlural: "Flashing Beacons"
+        };
+    }
     if (type === "stop_light") {
         return {
             iconClass: "fa-traffic-light",
@@ -7347,20 +7357,25 @@ function resolveCrossingSeverityMeta(item, fallbackType = "stop_light") {
     const typeMeta = getCrossingTypeMeta(type);
     const sev = window.CrossingClustering?.inferMemberSeverity
         ? window.CrossingClustering.inferMemberSeverity({ ...item, crossing_type: type })
-        : (String(item?.severity || "").toLowerCase() || (type === "crosswalk" ? "poor" : type === "bike_signal" ? "great" : "fair"));
+        : (String(item?.severity || "").toLowerCase() || (type === "crosswalk" ? "poor" : (type === "bike_signal" || type === "flashing_beacon") ? "great" : "fair"));
     const color = item?.quality_color || ROUTE_QUALITY_COLORS[sev] || typeMeta.color;
     const majorCount = Number(item?.major_road_count) || 0;
     const maxSpeed = Number(item?.max_speed_mph) || 0;
     const roadNames = Array.isArray(item?.road_names) ? item.road_names.filter(Boolean) : [];
+    const customDesc = String(item?.description || "").trim();
     let severityLabel = ROUTE_QUALITY_LABELS[sev] || "Moderate";
-    if (type === "crosswalk") {
-        severityLabel = majorCount >= 1 ? "Unsignalized Major Crossing" : "Unsignalized Crosswalk";
+    if (type === "bike_signal") {
+        severityLabel = customDesc || "Dedicated Bike Signal";
+    } else if (type === "flashing_beacon") {
+        severityLabel = customDesc || "Flashing Beacon Crossing";
+    } else if (type === "crosswalk") {
+        severityLabel = customDesc && customDesc !== "Unsignalized Crosswalk"
+            ? customDesc
+            : (majorCount >= 1 ? "Unsignalized Major Crossing" : "Unsignalized Crosswalk");
     } else if (majorCount >= 2) {
         severityLabel = "2× Major Road Intersection";
     } else if (majorCount === 1) {
         severityLabel = maxSpeed >= 40 ? "Major Arterial Crossing" : "Collector Road Signal";
-    } else if (type === "bike_signal") {
-        severityLabel = "Dedicated Bike Signal";
     } else {
         severityLabel = "Calm Street Signal";
     }

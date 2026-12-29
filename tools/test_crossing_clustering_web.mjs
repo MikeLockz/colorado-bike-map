@@ -217,3 +217,19 @@ test('index.html and app.js wire CrossingClustering cleanly without signal count
     assert.ok(appSource.includes('resolveCrossingSeverityMeta'));
     assert.ok(appSource.includes('resolveSegmentQuality'));
 });
+
+test('flashing_beacon ranks between bike_signal and stop_light with safe severity', () => {
+    const tieBeaconVsStop = [
+        makeControl(601, 0, 0, 'stop_light'),
+        makeControl(602, 4, 0, 'flashing_beacon', 'Flashing Beacon Crossing (RRFB · Type D)')
+    ];
+    const cluster = CC.clusterCrossings(tieBeaconVsStop, 15)[0];
+    assert.equal(cluster.crossing_type, 'flashing_beacon');
+    assert.equal(CC.inferMemberSeverity({ crossing_type: 'flashing_beacon', major_road_count: 1 }), 'fair');
+    assert.equal(CC.inferMemberSeverity({ crossing_type: 'flashing_beacon', major_road_count: 0 }), 'great');
+    const tieBikeVsBeacon = [
+        makeControl(603, 0, 0, 'flashing_beacon'),
+        makeControl(604, 4, 0, 'bike_signal')
+    ];
+    assert.equal(CC.clusterCrossings(tieBikeVsBeacon, 15)[0].crossing_type, 'bike_signal');
+});

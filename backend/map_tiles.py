@@ -328,6 +328,7 @@ def create_map_tiles_blueprint():
                     "osm_network": "String",
                     "daily_bikes": "Number",
                     "width_ft": "Number",
+                    "width_m": "Number",
                 },
             }
         ]
