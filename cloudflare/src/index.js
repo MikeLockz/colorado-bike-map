@@ -504,7 +504,7 @@ async function handleRootWithSharedPreview(request, env, url) {
   headers.delete("Content-Length");
   headers.delete("ETag");
   headers.set("Content-Type", "text/html; charset=utf-8");
-  headers.set("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
+  headers.set("Cache-Control", "public, max-age=0, must-revalidate");
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
     headers.set(k, v);
   }

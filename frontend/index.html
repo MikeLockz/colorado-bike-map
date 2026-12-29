@@ -24,7 +24,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     
     <!-- Custom Style -->
-    <link rel="stylesheet" href="style.css?v=20261229-shared-viewer">
+    <link rel="stylesheet" href="style.css?v=20261229-shared-viewer-2">
 </head>
 <body>
     <div class="app-container">
@@ -283,6 +283,12 @@
                                     <span class="switch-slider"></span>
                                 </div>
                             </label>
+                        </div>
+
+                        <div class="map-locate-menu-group">
+                            <button type="button" id="btn-locate-map" class="btn btn-secondary map-locate-menu-btn" title="Find my location">
+                                <i class="fa-solid fa-location-crosshairs"></i> <span>Center on My Location</span>
+                            </button>
                         </div>
                         
                         <!-- Collapsible Legend for Official Bike Routes -->
@@ -965,14 +971,6 @@
             </div>
         </div>
 
-        <!-- Floating Map Style & Locate Me Buttons on Map -->
-        <button id="btn-toggle-map-theme" class="map-floating-btn map-theme-floating-btn" title="Switch between Dark and Daylight map">
-            <i class="fa-solid fa-sun"></i>
-        </button>
-        <button id="btn-locate-map" class="map-floating-btn" title="Find my location">
-            <i class="fa-solid fa-location-crosshairs"></i>
-        </button>
-
         <div id="home-map-editor" class="home-map-editor hidden">
             <div>
                 <strong>Set Home</strong>
@@ -995,9 +993,9 @@
     <script src="mock-permissions.js?v=20261227-mobile-geo"></script>
     <script src="vendor/pocketbase.umd.js"></script>
     <script src="crossingClustering.js?v=20261228-crossing-clusters"></script>
-    <script src="app.js?v=20261229-shared-viewer"></script>
+    <script src="app.js?v=20261229-shared-viewer-2"></script>
     <script src="sim.js"></script>
     <script src="navigationMetricsFilter.js"></script>
-    <script src="navigation.js?v=20261229-shared-viewer"></script>
+    <script src="navigation.js?v=20261229-shared-viewer-2"></script>
 </body>
 </html>

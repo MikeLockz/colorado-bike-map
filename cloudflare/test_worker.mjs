@@ -321,6 +321,7 @@ test("shared route URLs inject Open Graph and iMessage image preview meta tags",
   const tokenResp = await worker.fetch(new Request("https://bike.lockdev.com/?share=AbCdEf123456"), env);
   assert.equal(tokenResp.status, 200);
   assert.equal(tokenResp.headers.get("X-Bike-Edge"), "cloudflare-shared-og");
+  assert.equal(tokenResp.headers.get("Cache-Control"), "public, max-age=0, must-revalidate");
   const tokenHtml = await tokenResp.text();
   assert.ok(tokenHtml.includes('property="og:image" content="https://bike.lockdev.com/api/shared-routes/AbCdEf123456/preview.png"'));
   assert.ok(tokenHtml.includes('name="twitter:card" content="summary_large_image"'));
