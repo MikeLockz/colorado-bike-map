@@ -596,49 +596,71 @@ def _load_drapp2022_tile_index(cache_dir: str) -> list[tuple[tuple[float, float,
                 raw_tiles = json.load(handle)
         else:
             min_lat, min_lon, max_lat, max_lon = UNIFIED_SERVICE_BBOX
-            params = urllib.parse.urlencode({
-                "geometry": f"{min_lon},{min_lat},{max_lon},{max_lat}",
-                "geometryType": "esriGeometryEnvelope",
-                "inSR": "4326",
-                "spatialRel": "esriSpatialRelIntersects",
-                "outFields": "tile,path",
-                "returnGeometry": "true",
-                "outSR": "4326",
-                "f": "json",
-            })
-            req = urllib.request.Request(
-                f"{OIT_DRAPP2022_INDEX_QUERY_URL}?{params}",
-                headers={"User-Agent": "ColoradoBikeMapBatchExtractor/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
             raw_tiles = []
-            for feat in data.get("features") or []:
-                attrs = feat.get("attributes") or {}
-                path_url = str(attrs.get("path") or "").strip()
-                rings = (feat.get("geometry") or {}).get("rings") or []
-                if not path_url or not rings:
-                    continue
-                xs = [float(pt[0]) for ring in rings for pt in ring]
-                ys = [float(pt[1]) for ring in rings for pt in ring]
-                raw_tiles.append({
-                    "bbox": [min(xs), min(ys), max(xs), max(ys)],
-                    "path": path_url,
+            offset = 0
+            page_size = 1000
+            while True:
+                params = urllib.parse.urlencode({
+                    "geometry": f"{min_lon},{min_lat},{max_lon},{max_lat}",
+                    "geometryType": "esriGeometryEnvelope",
+                    "inSR": "4326",
+                    "spatialRel": "esriSpatialRelIntersects",
+                    "outFields": "tile,path",
+                    "returnGeometry": "true",
+                    "outSR": "4326",
+                    "resultOffset": str(offset),
+                    "resultRecordCount": str(page_size),
+                    "f": "json",
                 })
-            with open(idx_path, "w", encoding="utf-8") as handle:
+                req = urllib.request.Request(
+                    f"{OIT_DRAPP2022_INDEX_QUERY_URL}?{params}",
+                    headers={"User-Agent": "ColoradoBikeMapBatchExtractor/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if "error" in data:
+                    raise RuntimeError(f"OIT DRAPP2022 tile index query error: {data['error']}")
+                feats = data.get("features") or []
+                for feat in feats:
+                    attrs = feat.get("attributes") or {}
+                    path_url = str(attrs.get("path") or "").strip()
+                    rings = (feat.get("geometry") or {}).get("rings") or []
+                    if not path_url or not rings:
+                        continue
+                    xs = [float(pt[0]) for ring in rings for pt in ring]
+                    ys = [float(pt[1]) for ring in rings for pt in ring]
+                    raw_tiles.append({
+                        "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                        "path": path_url,
+                    })
+                if not data.get("exceededTransferLimit") or not feats:
+                    break
+                offset += len(feats)
+            if not raw_tiles:
+                raise RuntimeError("OIT DRAPP2022 tile index query returned 0 tiles")
+            tmp_path = idx_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as handle:
                 json.dump(raw_tiles, handle, separators=(",", ":"))
+            os.replace(tmp_path, idx_path)
         _DRAPP2022_TILE_INDEX = [(tuple(t["bbox"]), t["path"]) for t in raw_tiles]
         return _DRAPP2022_TILE_INDEX
 
 
 def _fetch_drapp2022_s3_crop(proj: CropProjection, cache_dir: str) -> Image.Image | None:
-    """Crop & reproject 3-inch DRAPP 2022 GeoTIFF(s) from unsigned AWS Open Data S3 into EPSG:3857."""
+    """Crop & reproject 3-inch DRAPP 2022 GeoTIFF(s) from unsigned AWS Open Data S3 into EPSG:3857.
+
+    Raises RuntimeError on missing optional dependencies (``rasterio``/``pyproj``) or transient
+    S3/GDAL read failures so callers treat them as retryable rather than caching ``.blank``.
+    Returns ``None`` only when the tile index genuinely has no coverage or clean reads are blank.
+    """
     try:
         import rasterio
         from rasterio.warp import Resampling, reproject
         from pyproj import Transformer
-    except ImportError:
-        return None
+    except ImportError as exc:
+        raise RuntimeError(
+            "drapp_2022_3in_s3 provider requires optional packages 'rasterio' and 'pyproj'"
+        ) from exc
 
     tiles = _load_drapp2022_tile_index(cache_dir)
     matching_urls = [
@@ -653,6 +675,7 @@ def _fetch_drapp2022_s3_crop(proj: CropProjection, cache_dir: str) -> Image.Imag
     dst_transform = rasterio.transform.from_bounds(
         proj.min_x, proj.min_y, proj.max_x, proj.max_y, proj.img_size, proj.img_size
     )
+    read_errors: list[str] = []
 
     with rasterio.Env(
         GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
@@ -691,10 +714,13 @@ def _fetch_drapp2022_s3_crop(proj: CropProjection, cache_dir: str) -> Image.Imag
                     if np.any(write_mask):
                         dst[:, write_mask] = part[:, write_mask]
                         filled |= write_mask
-            except Exception:
+            except Exception as exc:
+                read_errors.append(f"{tif_url}: {exc}")
                 continue
 
     if float(filled.mean()) < 0.80:
+        if read_errors:
+            raise RuntimeError(f"Transient DRAPP2022 S3 read failure(s): {'; '.join(read_errors)}")
         return None
     rgb = np.transpose(dst, (1, 2, 0))
     if float(rgb.std()) < 8.0:
@@ -735,6 +761,7 @@ def fetch_or_load_cached_aerial(
     """
     os.makedirs(cache_dir, exist_ok=True)
     lat, lon = proj.center_lat, proj.center_lon
+    coord_key = f"{lat:.5f}_{lon:.5f}".replace("-", "m").replace(".", "p")
 
     for provider in providers:
         # Fast spatial pre-filter to avoid useless HTTP calls outside known service extents
@@ -743,10 +770,15 @@ def fetch_or_load_cached_aerial(
         if provider == "drcog_2024_3in" and not _in_bbox(lat, lon, DRCOG_2024_SERVER_BBOX):
             continue
 
-        # Reuse legacy Boulder cache ({slug}.png) seamlessly for boulder_2024_3in
-        legacy_path = os.path.join(cache_dir, f"{slug}.png") if provider == "boulder_2024_3in" else None
-        prov_path = os.path.join(cache_dir, f"{slug}__{provider}.png")
-        blank_path = os.path.join(cache_dir, f"{slug}__{provider}.blank")
+        # Key cache files by coordinates + provider so same-named intersections in different towns
+        # can never collide; only reuse legacy Boulder {slug}.png inside BOULDER_AERIAL_BBOX.
+        legacy_path = (
+            os.path.join(cache_dir, f"{slug}.png")
+            if (provider == "boulder_2024_3in" and _in_bbox(lat, lon, BOULDER_AERIAL_BBOX))
+            else None
+        )
+        prov_path = os.path.join(cache_dir, f"{slug}__{coord_key}__{provider}.png")
+        blank_path = os.path.join(cache_dir, f"{slug}__{coord_key}__{provider}.blank")
 
         if os.path.isfile(blank_path):
             continue
@@ -777,7 +809,7 @@ def fetch_or_load_cached_aerial(
             else:
                 raise ValueError(f"Unknown aerial imagery provider: {provider}")
         except Exception:
-            # Transient error: do not write blank sentinel so next run can retry
+            # Transient error or unavailable optional dependency: never write a blank sentinel
             continue
 
         if img is None:
