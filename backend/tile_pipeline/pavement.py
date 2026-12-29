@@ -145,6 +145,25 @@ def _is_curb_snap_candidate(feat: dict) -> bool:
     return geom.get("type") in ("LineString", "MultiLineString")
 
 
+def _is_sharrow_lane_candidate(feat: dict) -> bool:
+    """True for z15+ two-way or single-side sharrows that should offset into their travel lane(s)."""
+    props = feat.get("properties") or {}
+    if props.get("divided_overview"):
+        return False
+    tip = feat.get("tippecanoe") or {}
+    if tip.get("maxzoom") is not None and int(tip["maxzoom"]) < 15:
+        return False
+    if str(props.get("onroad_subtype") or "").strip().lower() != "sharrow":
+        return False
+    # One-way streets keep a single centered sharrow pointing along travel direction unless
+    # explicitly constrained to one side.
+    lane_side = str(props.get("lane_side") or "").strip().lower()
+    if bool(props.get("is_oneway")) and lane_side not in ("left", "right"):
+        return False
+    geom = feat.get("geometry") or {}
+    return geom.get("type") in ("LineString", "MultiLineString")
+
+
 def _extract_linestrings(geom: dict) -> list[list[list[float]]]:
     gtype = geom.get("type")
     coords = geom.get("coordinates") or []
@@ -165,7 +184,7 @@ def _build_curb_segment_index(
 
     active_coarse: set[tuple[int, int]] = set()
     for feat in bike_features:
-        if not _is_curb_snap_candidate(feat):
+        if not (_is_curb_snap_candidate(feat) or _is_sharrow_lane_candidate(feat)):
             continue
         for line in _extract_linestrings(feat["geometry"]):
             lons = [pt[0] for pt in line]
@@ -461,13 +480,59 @@ def snap_polyline_to_curb(
     curb_dists, used_pavement = _smooth_curb_distances(raw_hits, cum_lens, fallback_m)
 
     subtype = str(props.get("onroad_subtype") or "").strip().lower()
-    inset_m = _PROTECTED_CURB_INSET_M if subtype == "protected" else _LANE_CURB_INSET_M
+    raw_wm = props.get("width_m")
+    try:
+        wm = float(raw_wm) if raw_wm is not None else 0.0
+    except (TypeError, ValueError):
+        wm = 0.0
+    if subtype == "protected":
+        inset_m = max(0.95, 0.5 * wm + 0.125) if wm > 0.0 else _PROTECTED_CURB_INSET_M
+    else:
+        inset_m = max(0.75, 0.5 * wm + 0.075) if wm > 0.0 else _LANE_CURB_INSET_M
 
     snapped: list[list[float]] = []
     for (px, py), (tx, ty), d_curb in zip(pts, tangents, curb_dists):
         nx = sign * ty
         ny = -sign * tx
         offset_m = max(_MIN_CENTERLINE_OFFSET_M, d_curb - inset_m)
+        ox = px + nx * offset_m
+        oy = py + ny * offset_m
+        snapped.append([round(lon0 + ox / mx, 6), round(lat0 + oy / my, 6)])
+
+    return snapped, used_pavement
+
+
+def snap_polyline_to_travel_lane(
+    coords: list[list[float]],
+    props: dict,
+    curb_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]],
+) -> tuple[list[list[float]], bool]:
+    """Offset a directed sharrow polyline into the center of its right-hand travel lane."""
+    if len(coords) < 2:
+        return coords, False
+
+    mid = coords[len(coords) // 2]
+    lon0, lat0 = float(mid[0]), float(mid[1])
+    mx, my = _meters_per_deg(lat0)
+
+    pts, cum_lens = _resample_polyline_local(coords, lon0, lat0, mx, my)
+    if len(pts) < 2:
+        return coords, False
+    tangents = _compute_vertex_tangents(pts)
+
+    raw_hits: list[float | None] = []
+    for (px, py), (tx, ty) in zip(pts, tangents):
+        hit = _raycast_curb_distance(px, py, tx, ty, ty, -tx, lon0, lat0, mx, my, curb_grid)
+        raw_hits.append(hit)
+
+    fallback_m = _fallback_curb_distance_m(props)
+    curb_dists, used_pavement = _smooth_curb_distances(raw_hits, cum_lens, fallback_m)
+
+    snapped: list[list[float]] = []
+    for (px, py), (tx, ty), d_curb in zip(pts, tangents, curb_dists):
+        nx, ny = ty, -tx
+        # Place sharrow near the middle of the travel lane (inside parking/curb, clear of centerline)
+        offset_m = max(1.35, min(2.45, 0.45 * d_curb))
         ox = px + nx * offset_m
         oy = py + ny * offset_m
         snapped.append([round(lon0 + ox / mx, 6), round(lat0 + oy / my, 6)])
@@ -829,8 +894,50 @@ def prepare_curb_snapped_bike_features(
     curb_grid = _build_curb_segment_index(pavement_features, bike_features)
     passthrough: list[dict] = []
     directed_pieces: list[dict] = []
+    sharrow_pieces: list[dict] = []
 
     for feat in bike_features:
+        if _is_sharrow_lane_candidate(feat):
+            props = feat.get("properties") or {}
+            tip = dict(feat.get("tippecanoe") or {})
+            orig_minzoom = int(tip.get("minzoom", 12))
+            lane_side = str(props.get("lane_side") or "").strip().lower()
+            lines = _extract_linestrings(feat["geometry"])
+            if not lines:
+                passthrough.append(feat)
+                continue
+            if orig_minzoom < 15:
+                passthrough.append({
+                    "type": "Feature",
+                    "properties": dict(props),
+                    "geometry": feat["geometry"],
+                    "tippecanoe": {**tip, "minzoom": orig_minzoom, "maxzoom": 14},
+                })
+            s_chain_key = (
+                "sharrow_lane",
+                int(props.get("bike_tier") or 4),
+            )
+            emit_fwd = lane_side in ("right", "both", "center", "")
+            emit_rev = lane_side in ("left", "both", "center", "")
+            for line in lines:
+                if emit_fwd:
+                    sharrow_pieces.append({
+                        "coords": [list(pt[:2]) for pt in line],
+                        "props": dict(props),
+                        "tip": dict(tip),
+                        "orig_minzoom": orig_minzoom,
+                        "chain_key": s_chain_key,
+                    })
+                if emit_rev:
+                    sharrow_pieces.append({
+                        "coords": [list(pt[:2]) for pt in reversed(line)],
+                        "props": dict(props),
+                        "tip": dict(tip),
+                        "orig_minzoom": orig_minzoom,
+                        "chain_key": s_chain_key,
+                    })
+            continue
+
         if not _is_curb_snap_candidate(feat):
             passthrough.append(feat)
             continue
@@ -910,7 +1017,31 @@ def prepare_curb_snapped_bike_features(
     post_welds = _weld_shared_node_endpoints(snapped_records)
     t_trims = _trim_t_intersection_overshoots(snapped_records)
 
-    out = passthrough + [rec["feature"] for rec in snapped_records]
+    chained_sharrows, _sh_merges = _chain_directed_curb_pieces(sharrow_pieces)
+    sharrow_records: list[dict] = []
+    for pc in chained_sharrows:
+        s_line, _used_pave = snap_polyline_to_travel_lane(pc["coords"], pc["props"], curb_grid)
+        if len(s_line) < 2:
+            continue
+        new_props = dict(pc["props"])
+        new_props["lane_side"] = "right"
+        new_props["sharrow_lane"] = True
+        new_tip = {**pc["tip"], "minzoom": max(15, int(pc["orig_minzoom"]))}
+        new_tip.pop("maxzoom", None)
+        sharrow_records.append({
+            "feature": {
+                "type": "Feature",
+                "properties": new_props,
+                "geometry": {"type": "LineString", "coordinates": s_line},
+                "tippecanoe": new_tip,
+            },
+            "orig_start_key": pc["orig_start_key"],
+            "orig_end_key": pc["orig_end_key"],
+        })
+    if sharrow_records:
+        _weld_shared_node_endpoints(sharrow_records, max_weld_m=4.5)
+
+    out = passthrough + [rec["feature"] for rec in snapped_records] + [rec["feature"] for rec in sharrow_records]
     stats = {
         "curb_snapped_features": len(snapped_records),
         "curb_snapped_from_pavement": from_pavement,
@@ -918,6 +1049,7 @@ def prepare_curb_snapped_bike_features(
         "curb_chains_merged": pre_merges,
         "curb_endpoints_welded": post_welds,
         "curb_t_overshoots_trimmed": t_trims,
+        "sharrow_lane_features": len(sharrow_records),
         "indexed_curb_cells": len(curb_grid),
     }
     return out, stats

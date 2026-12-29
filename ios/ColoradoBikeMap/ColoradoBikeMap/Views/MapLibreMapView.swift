@@ -943,7 +943,7 @@ struct MapLibreMapView: UIViewRepresentable {
         }
 
         private static func crossingBadgeImageName(type: String, quality: RouteQualityTier) -> String {
-            let normalizedType = (type == "bike_signal" || type == "crosswalk") ? type : "stop_light"
+            let normalizedType = (type == "bike_signal" || type == "flashing_beacon" || type == "crosswalk") ? type : "stop_light"
             return "cbm-crossing-\(normalizedType)-\(quality.rawValue)"
         }
 
@@ -951,15 +951,21 @@ struct MapLibreMapView: UIViewRepresentable {
             let types: [(String, String)] = [
                 ("stop_light", "lightbulb.fill"),
                 ("bike_signal", "bicycle"),
+                ("flashing_beacon", "bolt.fill"),
                 ("crosswalk", "figure.walk")
             ]
             let size = CGSize(width: 24, height: 24)
             let renderer = UIGraphicsImageRenderer(size: size)
 
             for (typeKey, fallbackSymbol) in types {
-                let symbolName = typeKey == "stop_light"
-                    ? (UIImage(systemName: "trafficlight.fill") != nil ? "trafficlight.fill" : fallbackSymbol)
-                    : fallbackSymbol
+                let symbolName: String
+                if typeKey == "stop_light" {
+                    symbolName = UIImage(systemName: "trafficlight.fill") != nil ? "trafficlight.fill" : fallbackSymbol
+                } else if typeKey == "flashing_beacon" {
+                    symbolName = UIImage(systemName: "light.beacon.max.fill") != nil ? "light.beacon.max.fill" : fallbackSymbol
+                } else {
+                    symbolName = fallbackSymbol
+                }
                 for tier in RouteQualityTier.allCases {
                     let imgName = Self.crossingBadgeImageName(type: typeKey, quality: tier)
                     if style.image(forName: imgName) != nil { continue }

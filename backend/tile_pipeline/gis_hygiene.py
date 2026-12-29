@@ -238,10 +238,12 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             stats["dropped_degenerate"] += 1
             continue
 
-        # Exact duplicate geometry check (order-invariant; keep official_loop & distinct featured routes distinct)
+        # Exact duplicate geometry check (order-invariant; keep official_loop, distinct featured routes,
+        # and explicit z15 dual-facility companion sharrows distinct)
         is_loop = str(props.get("source_region") or "").strip().lower() == "official_loop"
         feat_slug = str(props.get("featured_route") or "").strip()
-        key = (canonical_line_key(unfolded), is_loop, feat_slug)
+        is_dual_companion = bool(props.get("dual_facility_companion"))
+        key = (canonical_line_key(unfolded), is_loop, feat_slug, is_dual_companion)
         existing_pos = exact_by_key.get(key)
         if existing_pos is not None:
             stats["dropped_exact_duplicates"] += 1

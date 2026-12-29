@@ -25,6 +25,7 @@ import math
 import os
 from statistics import median
 
+from .common import DEFAULT_BIKE_CROSSWALK_WIDTH_M, DEFAULT_CROSSWALK_WIDTH_M
 from .pavement import (
     _FINE_CELL_DEG,
     _compute_vertex_tangents,
@@ -66,7 +67,17 @@ _DEFAULT_OSM_GLOBS = (
 )
 
 _BIKE_LANE_TAGS = frozenset({"lane", "track", "opposite_lane", "opposite_track", "buffered_lane"})
-_MARKED_CROSSING_VALUES = frozenset({"marked", "zebra", "traffic_signals", "uncontrolled"})
+_MARKED_CROSSING_VALUES = frozenset({
+    "marked",
+    "zebra",
+    "traffic_signals",
+    "uncontrolled",
+    "toucan",
+    "pelican",
+    "controlled",
+})
+_BIKE_CROSSING_MARKINGS = frozenset({"surface", "pictograms", "dashes"})
+_BIKE_POSITIVE_VALUES = frozenset({"yes", "designated"})
 _LANE_WIDTH_DEFAULT_M = 3.25
 _MIN_LANE_WIDTH_M = 2.25
 _MAX_LANE_WIDTH_M = 4.5
@@ -184,8 +195,9 @@ def _bearing_deg(tx: float, ty: float) -> float:
 def _load_osm_elements(
     osm_paths: list[str] | None = None,
     osm_data: dict | None = None,
-) -> tuple[dict[int, tuple[float, float]], list[dict]]:
+) -> tuple[dict[int, tuple[float, float]], dict[int, dict], list[dict]]:
     nodes: dict[int, tuple[float, float]] = {}
+    node_tags: dict[int, dict] = {}
     ways_by_id: dict[int, dict] = {}
 
     sources = []
@@ -205,13 +217,22 @@ def _load_osm_elements(
                 lon = el.get("lon")
                 lat = el.get("lat")
                 if nid is not None and lon is not None and lat is not None:
-                    nodes[int(nid)] = (float(lon), float(lat))
+                    nid_i = int(nid)
+                    nodes[nid_i] = (float(lon), float(lat))
+                    tags = el.get("tags")
+                    if isinstance(tags, dict) and tags:
+                        if nid_i in node_tags:
+                            merged = dict(node_tags[nid_i])
+                            merged.update(tags)
+                            node_tags[nid_i] = merged
+                        else:
+                            node_tags[nid_i] = tags
             elif etype == "way":
                 wid = el.get("id")
                 if wid is not None and int(wid) not in ways_by_id:
                     ways_by_id[int(wid)] = el
 
-    return nodes, list(ways_by_id.values())
+    return nodes, node_tags, list(ways_by_id.values())
 
 
 def _find_intersection_nodes(
@@ -432,10 +453,19 @@ def _build_road_curb_index_for_markings(
     return curb_grid
 
 
-def _emit_marking(coords: list[list[float]], mark_kind: str, layer_name: str = MARKINGS_LAYER_NAME) -> dict:
+def _emit_marking(
+    coords: list[list[float]],
+    mark_kind: str,
+    layer_name: str = MARKINGS_LAYER_NAME,
+    *,
+    width_m: float | None = None,
+) -> dict:
+    props: dict = {"mark_kind": mark_kind}
+    if width_m is not None and width_m > 0.0:
+        props["width_m"] = round(float(width_m), 2)
     return {
         "type": "Feature",
-        "properties": {"mark_kind": mark_kind},
+        "properties": props,
         "geometry": {"type": "LineString", "coordinates": coords},
         "tippecanoe": {
             "layer": layer_name,
@@ -502,15 +532,42 @@ def build_road_markings_features(
     layer_name: str = MARKINGS_LAYER_NAME,
 ) -> tuple[list[dict], dict]:
     """Build Apple-Maps-style lane dividers, tapered centerlines, crisp turn arrows, and crosswalks."""
-    nodes, ways = _load_osm_elements(osm_paths=osm_paths, osm_data=osm_data)
+    nodes, node_tags, ways = _load_osm_elements(osm_paths=osm_paths, osm_data=osm_data)
     if not nodes or not ways:
         return [], {"marking_features": 0}
 
     intersections = _find_intersection_nodes(nodes, ways)
 
+    # Index road nodes + local road tangents so we can identify road-crossing nodes and
+    # synthesize curb-to-curb zebra crosswalks for standalone crossing nodes without a footway way.
+    road_node_tangents: dict[int, tuple[float, float, str]] = {}
+    for w in ways:
+        tags = w.get("tags") or {}
+        if str(tags.get("tunnel") or "").strip().lower() == "yes":
+            continue
+        hw = str(tags.get("highway") or "").strip().lower()
+        if hw not in _ALL_ROAD_HIGHWAYS:
+            continue
+        nds = [int(n) for n in (w.get("nodes") or []) if int(n) in nodes]
+        if len(nds) < 2:
+            continue
+        for idx, nid in enumerate(nds):
+            if nid in road_node_tangents:
+                continue
+            pt = nodes[nid]
+            mx_n, my_n = _meters_per_deg(pt[1])
+            p_prev = nodes[nds[idx - 1]] if idx > 0 else pt
+            p_next = nodes[nds[idx + 1]] if idx + 1 < len(nds) else pt
+            dx = (p_next[0] - p_prev[0]) * mx_n
+            dy = (p_next[1] - p_prev[1]) * my_n
+            d = math.hypot(dx, dy)
+            if d > 1e-3:
+                road_node_tangents[nid] = (dx / d, dy / d, hw)
+
     road_candidates: list[tuple[dict, list[int], list[list[float]]]] = []
     road_bboxes: list[tuple[float, float, float, float]] = []
-    crosswalk_candidates: list[list[list[float]]] = []
+    crosswalk_candidates: list[tuple[list[list[float]], bool]] = []
+    crossing_way_node_ids: set[int] = set()
 
     for w in ways:
         tags = w.get("tags") or {}
@@ -521,17 +578,63 @@ def build_road_markings_features(
             continue
 
         hw = str(tags.get("highway") or "").strip().lower()
-        is_crossing = (
-            str(tags.get("footway") or "").strip().lower() == "crossing"
-            or str(tags.get("cycleway") or "").strip().lower() == "crossing"
-            or str(tags.get("path") or "").strip().lower() == "crossing"
-        )
+        fw_tag = str(tags.get("footway") or "").strip().lower()
+        cw_tag = str(tags.get("cycleway") or "").strip().lower()
+        pth_tag = str(tags.get("path") or "").strip().lower()
+        is_crossing = fw_tag == "crossing" or cw_tag == "crossing" or pth_tag == "crossing"
         if is_crossing:
+            crossing_way_node_ids.update(nds)
             c_tag = str(tags.get("crossing") or "").strip().lower()
             c_mark = str(tags.get("crossing:markings") or "").strip().lower()
-            if c_tag in _MARKED_CROSSING_VALUES or (c_mark and c_mark != "no"):
+            way_unmarked = c_tag == "unmarked" or c_mark == "no"
+            way_marked = c_tag in _MARKED_CROSSING_VALUES or (bool(c_mark) and c_mark != "no")
+
+            node_marked = False
+            node_unmarked = False
+            node_has_crossing_hw = False
+            node_bike = False
+            for n in nds:
+                nt = node_tags.get(n)
+                if not nt:
+                    continue
+                nc_hw = str(nt.get("highway") or "").strip().lower()
+                nc_tag = str(nt.get("crossing") or "").strip().lower()
+                nc_mark = str(nt.get("crossing:markings") or "").strip().lower()
+                if nc_hw == "crossing":
+                    node_has_crossing_hw = True
+                if nc_tag in _MARKED_CROSSING_VALUES or (bool(nc_mark) and nc_mark != "no"):
+                    node_marked = True
+                elif nc_tag == "unmarked" or nc_mark == "no":
+                    node_unmarked = True
+                if (
+                    str(nt.get("bicycle") or "").strip().lower() in _BIKE_POSITIVE_VALUES
+                    or str(nt.get("crossing:bicycle") or "").strip().lower() in _BIKE_POSITIVE_VALUES
+                    or nc_mark in _BIKE_CROSSING_MARKINGS
+                ):
+                    node_bike = True
+
+            way_bike = (
+                cw_tag == "crossing"
+                or str(tags.get("bicycle") or "").strip().lower() in _BIKE_POSITIVE_VALUES
+                or str(tags.get("crossing:bicycle") or "").strip().lower() in _BIKE_POSITIVE_VALUES
+                or c_mark in _BIKE_CROSSING_MARKINGS
+            )
+            is_bike_cw = way_bike or node_bike
+            crosses_road = any(n in road_node_tangents for n in nds)
+
+            # Respect explicit unmarked tagging on way or node, while picking up both way-tagged,
+            # node-tagged (e.g. Iris & 15th), and plain highway=crossing road crosswalks (e.g. 13th & Spruce).
+            is_marked_cw = (
+                not way_unmarked
+                and (
+                    way_marked
+                    or node_marked
+                    or (node_has_crossing_hw and not node_unmarked and (crosses_road or is_bike_cw))
+                )
+            )
+            if is_marked_cw:
                 coords = [[round(nodes[n][0], 6), round(nodes[n][1], 6)] for n in nds]
-                crosswalk_candidates.append(coords)
+                crosswalk_candidates.append((coords, is_bike_cw))
             continue
 
         if hw not in _MARKED_HIGHWAYS:
@@ -549,6 +652,37 @@ def build_road_markings_features(
         lats = [pt[1] for pt in coords]
         road_bboxes.append((min(lons), min(lats), max(lons), max(lats)))
         road_candidates.append((w, nds, coords))
+
+    # Also include bboxes around standalone marked/zebra crossing nodes so their curbs get indexed
+    standalone_crossing_nodes: list[tuple[int, tuple[float, float], tuple[float, float, str], bool]] = []
+    for nid, nt in node_tags.items():
+        if nid in crossing_way_node_ids:
+            continue
+        if str(nt.get("highway") or "").strip().lower() != "crossing":
+            continue
+        rt = road_node_tangents.get(nid)
+        pt = nodes.get(nid)
+        if rt is None or pt is None:
+            continue
+        nc_tag = str(nt.get("crossing") or "").strip().lower()
+        nc_mark = str(nt.get("crossing:markings") or "").strip().lower()
+        if nc_tag == "unmarked" or nc_mark == "no":
+            continue
+        is_explicit_marked = (
+            "zebra" in nc_tag
+            or "zebra" in nc_mark
+            or nc_tag in {"marked", "traffic_signals", "toucan", "pelican", "controlled"}
+            or (bool(nc_mark) and nc_mark != "no")
+        )
+        if not is_explicit_marked:
+            continue
+        is_bike_node = (
+            str(nt.get("bicycle") or "").strip().lower() in _BIKE_POSITIVE_VALUES
+            or str(nt.get("crossing:bicycle") or "").strip().lower() in _BIKE_POSITIVE_VALUES
+            or nc_mark in _BIKE_CROSSING_MARKINGS
+        )
+        standalone_crossing_nodes.append((nid, pt, rt, is_bike_node))
+        road_bboxes.append((pt[0] - 0.0003, pt[1] - 0.0003, pt[0] + 0.0003, pt[1] + 0.0003))
 
     curb_grid = _build_road_curb_index_for_markings(pavement_features or [], road_bboxes)
 
@@ -973,8 +1107,8 @@ def build_road_markings_features(
                     features.append(_emit_marking(_build_hermite_taper(pa, db[best_j], t_a_in), "lane_dash", layer_name))
                     counts["lane_dash_tapers"] += 1
 
-    # Emit marked crosswalk centerlines
-    for cw_coords in crosswalk_candidates:
+    # Emit marked crosswalk centerlines (and green bike-crossing stripes when bike-designated)
+    for cw_coords, is_bike_cw in crosswalk_candidates:
         if len(cw_coords) < 2:
             continue
         mx, my = _meters_per_deg(cw_coords[0][1])
@@ -983,8 +1117,30 @@ def build_road_markings_features(
             for i in range(len(cw_coords) - 1)
         )
         if 2.5 <= clen <= 45.0:
-            features.append(_emit_marking(cw_coords, "crosswalk", layer_name))
+            features.append(_emit_marking(cw_coords, "crosswalk", layer_name, width_m=DEFAULT_CROSSWALK_WIDTH_M))
             counts["crosswalk"] += 1
+            if is_bike_cw:
+                features.append(_emit_marking(cw_coords, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
+                counts["bike_crosswalk"] += 1
+
+    # Synthesize perpendicular curb-to-curb zebra crosswalks for standalone marked/zebra OSM nodes
+    for _nid, (nlon, nlat), (tx, ty, hw), is_bike_node in standalone_crossing_nodes:
+        mx, my = _meters_per_deg(nlat)
+        fallback_half = 5.5 if hw in ("primary", "secondary") else (4.5 if hw == "tertiary" else 3.8)
+        hit_r = _raycast_curb_distance(0.0, 0.0, tx, ty, ty, -tx, nlon, nlat, mx, my, curb_grid)
+        hit_l = _raycast_curb_distance(0.0, 0.0, tx, ty, -ty, tx, nlon, nlat, mx, my, curb_grid)
+        half_r = max(2.2, min(11.0, (hit_r - 0.3) if hit_r is not None else fallback_half))
+        half_l = max(2.2, min(11.0, (hit_l - 0.3) if hit_l is not None else fallback_half))
+        nx, ny = ty, -tx
+        p_left = [round(nlon - nx * half_l / mx, 6), round(nlat - ny * half_l / my, 6)]
+        p_right = [round(nlon + nx * half_r / mx, 6), round(nlat + ny * half_r / my, 6)]
+        cw_coords = [p_left, p_right]
+        features.append(_emit_marking(cw_coords, "crosswalk", layer_name, width_m=DEFAULT_CROSSWALK_WIDTH_M))
+        counts["crosswalk"] += 1
+        counts["crosswalk_node_synthesized"] += 1
+        if is_bike_node:
+            features.append(_emit_marking(cw_coords, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
+            counts["bike_crosswalk"] += 1
 
     stats = {
         "marking_features": len(features),
@@ -995,5 +1151,7 @@ def build_road_markings_features(
         "lane_solid": counts["lane_solid"],
         "turn_arrow": counts["turn_arrow"],
         "crosswalk": counts["crosswalk"],
+        "bike_crosswalk": counts["bike_crosswalk"],
+        "crosswalk_node_synthesized": counts["crosswalk_node_synthesized"],
     }
     return features, stats

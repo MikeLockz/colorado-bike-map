@@ -984,21 +984,68 @@ pub fn build_graph_from_files(
         if highway == "crossing" || highway == "traffic_signals" {
             let is_safe = safe_crossing_nodes.contains(&nid);
             if four_lane_nodes.contains(&nid) || is_safe {
-                let (crossing_type, description) = if is_safe {
-                    let bike = node.tags.get("bicycle").map(|s| s.as_str()).unwrap_or("");
-                    let cbike = node
-                        .tags
-                        .get("crossing:bicycle")
-                        .map(|s| s.as_str())
-                        .unwrap_or("");
-                    if matches!(bike, "yes" | "designated") || matches!(cbike, "yes" | "designated")
-                    {
-                        ("bike_signal", "Dedicated Bike Signal")
+                let crossing_val = node.tags.get("crossing").map(|s| s.as_str()).unwrap_or("");
+                let ts_val = node
+                    .tags
+                    .get("traffic_signals")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                // Only classify as bike_signal when OSM explicitly tags a bicycle-specific signal.
+                let has_explicit_bike_signal = crossing_val == "toucan"
+                    || matches!(ts_val, "cyclist_crossing" | "bicycle_crossing")
+                    || node.tags.get("crossing:signals:bicycle").map(|s| s.as_str()) == Some("yes")
+                    || node.tags.get("traffic_signals:bicycle").map(|s| s.as_str()) == Some("yes")
+                    || node.tags.get("bicycle:signal").map(|s| s.as_str()) == Some("yes")
+                    || node.tags.get("signal:bicycle").map(|s| s.as_str()) == Some("yes");
+                let flash = node
+                    .tags
+                    .get("flashing_lights")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let has_flash = matches!(flash, "yes" | "button");
+                let has_signal = highway == "traffic_signals"
+                    || matches!(
+                        crossing_val,
+                        "traffic_signals" | "toucan" | "pelican" | "pegasus" | "controlled"
+                    )
+                    || node.tags.get("crossing:signals").map(|s| s.as_str()) == Some("yes")
+                    || node.tags.get("crossing:signals:pedestrian").map(|s| s.as_str()) == Some("yes");
+                let enhanced = stress_idx
+                    .as_ref()
+                    .and_then(|s| s.match_enhanced_crossing_near(node.lat, node.lon, 18.0));
+
+                let (crossing_type, description): (&str, String) = if is_safe {
+                    if has_explicit_bike_signal {
+                        ("bike_signal", "Dedicated Bike Signal".to_string())
+                    } else if has_signal {
+                        let desc = if enhanced == Some("E") {
+                            "Signalized Crossing (Enhanced Type E)".to_string()
+                        } else {
+                            "Signalized Crossing (Stop Light)".to_string()
+                        };
+                        ("stop_light", desc)
+                    } else if has_flash || enhanced == Some("D") || enhanced == Some("E") {
+                        let desc = match enhanced {
+                            Some("E") => "Hybrid Beacon Crossing (HAWK · Type E)".to_string(),
+                            Some("D") => "Flashing Beacon Crossing (RRFB · Type D)".to_string(),
+                            Some(t) => format!("Flashing Beacon Crossing (Enhanced Type {})", t),
+                            None => "Flashing Beacon Crossing".to_string(),
+                        };
+                        ("flashing_beacon", desc)
                     } else {
-                        ("stop_light", "Signalized Crossing (Stop Light)")
+                        let desc = match enhanced {
+                            Some("B") => "Enhanced Crosswalk · Refuge Island (Type B)".to_string(),
+                            Some(t) => format!("Enhanced Marked Crosswalk (Type {})", t),
+                            None => "Marked Crosswalk".to_string(),
+                        };
+                        ("crosswalk", desc)
                     }
                 } else {
-                    ("crosswalk", "Unsignalized Crosswalk")
+                    let desc = match enhanced {
+                        Some(t) => format!("Enhanced Crosswalk (Type {})", t),
+                        None => "Unsignalized Crosswalk".to_string(),
+                    };
+                    ("crosswalk", desc)
                 };
 
                 let tags_id = *node_tags_id.entry(nid).or_insert_with(|| {
@@ -1257,11 +1304,31 @@ fn classify_edge_segment(
             .map(|s| s.eq_ignore_ascii_case("sidewalk"))
             .unwrap_or(false);
 
+    let has_separate_cycleway = ["cycleway", "cycleway:left", "cycleway:right", "cycleway:both"]
+        .iter()
+        .any(|k| {
+            way.tags
+                .get(*k)
+                .map(|s| s.trim().eq_ignore_ascii_case("separate"))
+                .unwrap_or(false)
+        });
+    let is_dedicated_cycleway = way
+        .tags
+        .get("highway")
+        .map(|s| s.trim().eq_ignore_ascii_case("cycleway"))
+        .unwrap_or(false);
+
     let (mut stress_str, mut facility_str) = if is_roadway {
         if let Some(ref idx) = stress_idx {
             let (s, f) = idx.match_stress_for_edge(nu.lat, nu.lon, nv.lat, nv.lon);
             let mut fac = f.to_string();
-            if fac != "Contra Flow Bike Lane"
+            if has_separate_cycleway && fac == "Contra Flow Bike Lane" {
+                // When OSM maps the contraflow bikeway as a separate highway=cycleway way,
+                // keep the one-way car roadway strictly one-way so southbound routing takes
+                // the real separated cycleway instead of riding wrong-way down the car lane.
+                fac = "None".to_string();
+            } else if !has_separate_cycleway
+                && fac != "Contra Flow Bike Lane"
                 && matches!(oneway_raw, "yes" | "1" | "true")
                 && idx.has_nearby_facility(
                     nu.lat,
@@ -1283,12 +1350,22 @@ fn classify_edge_segment(
         ("None".to_string(), "None".to_string())
     };
 
-    let (mut offstreet_str, bicycles_allowed, ebike_allowed) = if let Some(ref idx) = offstreet_idx {
+    let (mut offstreet_str, mut bicycles_allowed, mut ebike_allowed) = if let Some(ref idx) = offstreet_idx {
         let (o, b, e) = idx.match_offstreet_for_edge(nu.lat, nu.lon, nv.lat, nv.lon);
         (o.to_string(), b.to_string(), e.to_string())
     } else {
         ("None".to_string(), "Yes".to_string(), "Yes".to_string())
     };
+
+    // Dedicated OSM highway=cycleway ways and car roadways must never inherit a downtown
+    // "no bikes on sidewalks" prohibition from an adjacent pedestrian Sidewalk GIS segment.
+    if (is_dedicated_cycleway || is_roadway)
+        && crate::spatial::PEDESTRIAN_ONLY_TYPES.contains(&offstreet_str.as_str())
+    {
+        offstreet_str = "None".to_string();
+        bicycles_allowed = "Yes".to_string();
+        ebike_allowed = "Yes".to_string();
+    }
 
     let offstreet_code = OffstreetCode::from_str(&offstreet_str);
     if is_roadway && offstreet_code.is_trail() {

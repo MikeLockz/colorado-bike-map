@@ -24,7 +24,8 @@
     };
 
     const TYPE_PRIORITY = {
-        bike_signal: 3,
+        bike_signal: 4,
+        flashing_beacon: 3,
         stop_light: 2,
         crosswalk: 1
     };
@@ -54,7 +55,7 @@
         if (type === "crosswalk") {
             return (majorCount >= 1 || maxSpeed >= 35) ? "poor" : "caution";
         }
-        if (type === "bike_signal") {
+        if (type === "bike_signal" || type === "flashing_beacon") {
             if (majorCount >= 2) return "caution";
             if (majorCount === 1) return "fair";
             return "great";

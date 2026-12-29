@@ -1597,11 +1597,108 @@
       }
     },
     {
+      "id": "road-markings-bike-crosswalk",
+      "type": "line",
+      "source": "bike-routes",
+      "source-layer": "road_markings",
+      "minzoom": 16,
+      "filter": [
+        "==",
+        [
+          "get",
+          "mark_kind"
+        ],
+        "bike_crosswalk"
+      ],
+      "layout": {
+        "line-cap": "butt",
+        "line-join": "miter"
+      },
+      "paint": {
+        "line-color": "#059669",
+        "line-width": [
+          "interpolate",
+          [
+            "exponential",
+            2
+          ],
+          [
+            "zoom"
+          ],
+          17,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.6
+            ],
+            2.19
+          ],
+          18,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.6
+            ],
+            4.37
+          ],
+          19,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.6
+            ],
+            8.75
+          ],
+          20,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.6
+            ],
+            17.49
+          ]
+        ],
+        "line-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          16.0,
+          0.0,
+          17.0,
+          0.28
+        ]
+      }
+    },
+    {
       "id": "road-markings-crosswalk",
       "type": "line",
       "source": "bike-routes",
       "source-layer": "road_markings",
-      "minzoom": 16.5,
+      "minzoom": 16,
       "filter": [
         "==",
         [
@@ -1615,10 +1712,10 @@
         "line-join": "miter"
       },
       "paint": {
-        "line-color": "#94a3b8",
+        "line-color": "#64748b",
         "line-dasharray": [
-          0.35,
-          0.35
+          0.22,
+          0.28
         ],
         "line-width": [
           "interpolate",
@@ -1630,13 +1727,57 @@
             "zoom"
           ],
           17,
-          2.6,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              2.5
+            ],
+            2.19
+          ],
           18,
-          5.2,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              2.5
+            ],
+            4.37
+          ],
           19,
-          10.4,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              2.5
+            ],
+            8.75
+          ],
           20,
-          20.8
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              2.5
+            ],
+            17.49
+          ]
         ],
         "line-opacity": [
           "interpolate",
@@ -1646,10 +1787,10 @@
           [
             "zoom"
           ],
-          16.8,
+          16.0,
           0.0,
-          17.6,
-          0.48
+          17.0,
+          0.58
         ]
       }
     },
@@ -2795,17 +2936,17 @@
           14,
           2.2,
           15,
-          4.2,
+          4.4,
           16,
-          6.2,
+          7.0,
           17,
-          10.0,
+          11.5,
           18,
-          16.5,
+          19.5,
           19,
-          28.0,
+          34.0,
           20,
-          48.0
+          58.0
         ],
         "line-opacity": [
           "interpolate",
@@ -2853,7 +2994,7 @@
       ],
       "layout": {
         "symbol-placement": "line",
-        "symbol-spacing": 56,
+        "symbol-spacing": 52,
         "text-field": "\u00bb",
         "text-font": [
           "Noto Sans Bold"
@@ -2867,13 +3008,13 @@
             "zoom"
           ],
           15,
-          11.5,
+          13.0,
           17,
-          14.5,
+          17.5,
           19,
-          19.0,
+          24.0,
           20,
-          24.0
+          30.0
         ],
         "text-rotation-alignment": "map",
         "text-pitch-alignment": "map",
@@ -3689,7 +3830,7 @@
             ],
             "center",
             3.6,
-            1.9
+            2.0
           ],
           16,
           [
@@ -3704,67 +3845,59 @@
             ],
             "center",
             4.1,
-            2.3
+            2.4
           ],
           17,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "lane_side"
+                "width_m"
               ],
-              "center"
+              1.55
             ],
-            "center",
-            4.8,
-            3.0
+            2.19
           ],
           18,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "lane_side"
+                "width_m"
               ],
-              "center"
+              1.55
             ],
-            "center",
-            5.8,
-            4.2
+            4.37
           ],
           19,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "lane_side"
+                "width_m"
               ],
-              "center"
+              1.55
             ],
-            "center",
-            7.4,
-            6.4
+            8.75
           ],
           20,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "lane_side"
+                "width_m"
               ],
-              "center"
+              1.55
             ],
-            "center",
-            10.6,
-            10.8
+            17.49
           ]
         ],
         "line-opacity": [
@@ -3844,7 +3977,9 @@
             0.78
           ],
           15.0,
-          0.86
+          0.86,
+          18.5,
+          0.58
         ]
       }
     },
@@ -4029,17 +4164,61 @@
           14.5,
           1.7,
           15,
-          1.9,
+          2.0,
           16,
-          2.3,
+          2.4,
           17,
-          3.0,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.55
+            ],
+            2.19
+          ],
           18,
-          4.2,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.55
+            ],
+            4.37
+          ],
           19,
-          6.4,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.55
+            ],
+            8.75
+          ],
           20,
-          10.8
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.55
+            ],
+            17.49
+          ]
         ],
         "line-opacity": [
           "interpolate",
@@ -4052,7 +4231,9 @@
           14.5,
           0.0,
           15.1,
-          0.86
+          0.86,
+          18.5,
+          0.58
         ]
       }
     },
@@ -4410,9 +4591,31 @@
                 "center"
               ],
               "right",
-              -3.5,
+              [
+                "*",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "width_m"
+                  ],
+                  1.85
+                ],
+                -1.23
+              ],
               "left",
-              3.5,
+              [
+                "*",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "width_m"
+                  ],
+                  1.85
+                ],
+                1.23
+              ],
               0
             ],
             [
@@ -4507,9 +4710,31 @@
                 "center"
               ],
               "right",
-              -5.0,
+              [
+                "*",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "width_m"
+                  ],
+                  1.85
+                ],
+                -2.45
+              ],
               "left",
-              5.0,
+              [
+                "*",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "width_m"
+                  ],
+                  1.85
+                ],
+                2.45
+              ],
               0
             ],
             [
@@ -4604,9 +4829,31 @@
                 "center"
               ],
               "right",
-              -7.6,
+              [
+                "*",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "width_m"
+                  ],
+                  1.85
+                ],
+                -4.9
+              ],
               "left",
-              7.6,
+              [
+                "*",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "width_m"
+                  ],
+                  1.85
+                ],
+                4.9
+              ],
               0
             ],
             [
@@ -4701,9 +4948,31 @@
                 "center"
               ],
               "right",
-              -13.2,
+              [
+                "*",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "width_m"
+                  ],
+                  1.85
+                ],
+                -9.79
+              ],
               "left",
-              13.2,
+              [
+                "*",
+                [
+                  "coalesce",
+                  [
+                    "get",
+                    "width_m"
+                  ],
+                  1.85
+                ],
+                9.79
+              ],
               0
             ],
             [
@@ -5595,63 +5864,55 @@
           ],
           17,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "lane_side"
+                "width_m"
               ],
-              "center"
+              1.85
             ],
-            "center",
-            5.5,
-            3.8
+            2.19
           ],
           18,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "lane_side"
+                "width_m"
               ],
-              "center"
+              1.85
             ],
-            "center",
-            6.6,
-            5.2
+            4.37
           ],
           19,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "lane_side"
+                "width_m"
               ],
-              "center"
+              1.85
             ],
-            "center",
-            8.4,
-            7.8
+            8.75
           ],
           20,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "lane_side"
+                "width_m"
               ],
-              "center"
+              1.85
             ],
-            "center",
-            12.0,
-            13.6
+            17.49
           ]
         ],
         "line-opacity": [
@@ -5665,7 +5926,11 @@
           10,
           0.9,
           11.5,
-          0.96
+          0.96,
+          16.5,
+          0.96,
+          18.5,
+          0.66
         ]
       }
     },
@@ -5839,13 +6104,57 @@
           16,
           3.0,
           17,
-          3.8,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.85
+            ],
+            2.19
+          ],
           18,
-          5.2,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.85
+            ],
+            4.37
+          ],
           19,
-          7.8,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.85
+            ],
+            8.75
+          ],
           20,
-          13.6
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.85
+            ],
+            17.49
+          ]
         ],
         "line-opacity": [
           "interpolate",
@@ -5858,7 +6167,11 @@
           14.5,
           0.0,
           15.1,
-          0.96
+          0.96,
+          16.5,
+          0.96,
+          18.5,
+          0.66
         ]
       }
     },
@@ -5879,17 +6192,39 @@
           "protected"
         ],
         [
-          "==",
+          "any",
           [
-            "get",
-            "curb_snapped"
+            "==",
+            [
+              "get",
+              "curb_snapped"
+            ],
+            true
           ],
-          true
+          [
+            "all",
+            [
+              "==",
+              [
+                "get",
+                "separate_cycleway"
+              ],
+              true
+            ],
+            [
+              "==",
+              [
+                "get",
+                "is_oneway"
+              ],
+              true
+            ]
+          ]
         ]
       ],
       "layout": {
         "symbol-placement": "line",
-        "symbol-spacing": 90,
+        "symbol-spacing": 65,
         "text-field": "\u2192",
         "text-font": [
           "Noto Sans Bold"
@@ -5903,13 +6238,13 @@
             "zoom"
           ],
           16,
-          11.5,
+          12.0,
           17,
-          13.5,
+          14.5,
           19,
-          17.5,
+          19.0,
           20,
-          21.5
+          23.0
         ],
         "text-rotation-alignment": "map",
         "text-pitch-alignment": "map",
@@ -5961,7 +6296,20 @@
         "visibility": "visible"
       },
       "paint": {
-        "line-color": "#475569",
+        "line-color": [
+          "match",
+          [
+            "coalesce",
+            [
+              "get",
+              "path_subtype"
+            ],
+            ""
+          ],
+          "enhanced_crossing",
+          "#0d9488",
+          "#475569"
+        ],
         "line-width": [
           "interpolate",
           [
@@ -6104,63 +6452,55 @@
           ],
           17,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              1.8
             ],
-            3,
-            3.8,
-            3.0
+            2.19
           ],
           18,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              1.8
             ],
-            3,
-            5.4,
-            4.4
+            4.37
           ],
           19,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              1.8
             ],
-            3,
-            8.6,
-            7.2
+            8.75
           ],
           20,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              1.8
             ],
-            3,
-            14.5,
-            12.2
+            17.49
           ]
         ],
         "line-opacity": [
@@ -6352,63 +6692,55 @@
           ],
           17,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              2.4
             ],
-            2,
-            3.5,
-            2.6
+            2.19
           ],
           18,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              2.4
             ],
-            2,
-            4.8,
-            3.7
+            4.37
           ],
           19,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              2.4
             ],
-            2,
-            7.4,
-            5.8
+            8.75
           ],
           20,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              2.4
             ],
-            2,
-            12.4,
-            10.0
+            17.49
           ]
         ],
         "line-opacity": [
@@ -6481,8 +6813,8 @@
           ]
         ],
         "line-dasharray": [
-          3.2,
-          2.2
+          2.2,
+          1.5
         ]
       }
     },
@@ -6637,71 +6969,55 @@
           ],
           17,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              3.0
             ],
-            2,
-            5.3,
-            3,
-            3.9,
-            2.8
+            2.19
           ],
           18,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              3.0
             ],
-            2,
-            7.4,
-            3,
-            5.6,
-            4.4
+            4.37
           ],
           19,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              3.0
             ],
-            2,
-            11.6,
-            3,
-            9.0,
-            7.4
+            8.75
           ],
           20,
           [
-            "match",
+            "*",
             [
               "coalesce",
               [
                 "get",
-                "bike_tier"
+                "width_m"
               ],
-              4
+              3.0
             ],
-            2,
-            19.6,
-            3,
-            15.6,
-            13.2
+            17.49
           ]
         ],
         "line-opacity": [
@@ -6850,13 +7166,57 @@
           14,
           10.2,
           17,
-          13.4,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              3.2
+            ],
+            3.18
+          ],
           18,
-          17.5,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              3.2
+            ],
+            6.34
+          ],
           19,
-          24.5,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              3.2
+            ],
+            12.69
+          ],
           20,
-          38.0
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              3.2
+            ],
+            25.36
+          ]
         ],
         "line-opacity": 0.22,
         "line-blur": 1.2
@@ -6916,13 +7276,57 @@
           14,
           4.8,
           17,
-          6.6,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              3.2
+            ],
+            2.19
+          ],
           18,
-          9.2,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              3.2
+            ],
+            4.37
+          ],
           19,
-          14.0,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              3.2
+            ],
+            8.75
+          ],
           20,
-          23.0
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              3.2
+            ],
+            17.49
+          ]
         ],
         "line-opacity": 0.98
       }

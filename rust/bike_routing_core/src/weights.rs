@@ -583,7 +583,7 @@ pub fn compute_crossing_quality(
                 QualityTier::Caution
             }
         }
-        "bike_signal" => {
+        "bike_signal" | "flashing_beacon" => {
             if major_road_count >= 2 {
                 QualityTier::Caution
             } else if major_road_count == 1 {

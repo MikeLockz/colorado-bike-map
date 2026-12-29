@@ -1837,7 +1837,7 @@ def compute_crossing_quality(crossing_type, major_road_count, max_speed_mph):
     max_speed_mph = int(max_speed_mph or 0)
     if crossing_type == "crosswalk":
         tier = "poor" if (major_road_count >= 1 or max_speed_mph >= 35) else "caution"
-    elif crossing_type == "bike_signal":
+    elif crossing_type in {"bike_signal", "flashing_beacon"}:
         if major_road_count >= 2:
             tier = "caution"
         elif major_road_count == 1:
@@ -1854,6 +1854,45 @@ def compute_crossing_quality(crossing_type, major_road_count, max_speed_mph):
         else:
             tier = "good"
     return tier, QUALITY_COLORS[tier]
+
+
+_ENHANCED_CROSSING_RANK = {
+    "Crossing Enhanced - Type E": (5, "E"),
+    "Crossing Enhanced - Type D": (4, "D"),
+    "Crossing Enhanced - Type B": (3, "B"),
+    "Crossing Enhanced - Type C": (2, "C"),
+    "Crossing Enhanced - Type A": (1, "A"),
+}
+
+
+def match_enhanced_crossing_near(lat, lon, spatial_index, max_dist_meters=18.0):
+    """Return strongest Boulder-style Crossing Enhanced letter ('A'..'E') near (lat, lon)."""
+    if not spatial_index:
+        return None
+    cell_x, cell_y = spatial_index._get_cell(lat, lon)
+    checked = set()
+    best_rank = 0
+    best_dist = max_dist_meters + 1.0
+    best_letter = None
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for lat1, lon1, lat2, lon2, feat_idx, props, _gis_bearing in spatial_index.grid.get((cell_x + dx, cell_y + dy), ()):
+                seg_key = (lat1, lon1, lat2, lon2, feat_idx)
+                if seg_key in checked:
+                    continue
+                checked.add(seg_key)
+                rank_info = _ENHANCED_CROSSING_RANK.get(props.get("FACILITYTYPE"))
+                if not rank_info:
+                    continue
+                dist = point_to_segment_distance((lat, lon), (lat1, lon1), (lat2, lon2))
+                if dist > max_dist_meters:
+                    continue
+                rank, letter = rank_info
+                if rank > best_rank or (rank == best_rank and dist < best_dist):
+                    best_rank = rank
+                    best_dist = dist
+                    best_letter = letter
+    return best_letter
 
 
 def infer_osm_roadway_stress(tags, is_major_way):
@@ -2554,10 +2593,18 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                             dist = haversine_distance((nodes[u]["lat"], nodes[u]["lon"]), (nodes[v]["lat"], nodes[v]["lon"]))
                             edge_infra_type = infra_type
                             edge_base_multiplier = multiplier
+                            has_separate_cycleway = any(
+                                str(tags.get(k, "")).strip().lower() == "separate"
+                                for k in ("cycleway", "cycleway:left", "cycleway:right", "cycleway:both")
+                            )
+                            is_dedicated_cycleway = way_highway == "cycleway"
                             if is_roadway:
                                 stress_level, facility_type = match_stress_for_edge(u, v, nodes, spatial_index)
-                                if (
-                                    facility_type != "Contra Flow Bike Lane"
+                                if has_separate_cycleway and facility_type == "Contra Flow Bike Lane":
+                                    facility_type = "None"
+                                elif (
+                                    not has_separate_cycleway
+                                    and facility_type != "Contra Flow Bike Lane"
                                     and tags.get("oneway") in {"yes", "1", "true"}
                                     and has_nearby_stress_facility_for_edge(u, v, nodes, spatial_index, "Contra Flow Bike Lane")
                                 ):
@@ -2565,6 +2612,8 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                             else:
                                 stress_level, facility_type = "None", "None"
                             offstreet_type, bicycles_allowed, ebike_allowed = match_offstreet_for_edge(u, v, nodes, offstreet_spatial_index)
+                            if (is_dedicated_cycleway or is_roadway) and offstreet_type in PEDESTRIAN_ONLY_OFFSTREET_TYPES:
+                                offstreet_type, bicycles_allowed, ebike_allowed = "None", "Yes", "Yes"
                             if is_roadway and offstreet_type in OFFSTREET_TRAIL_TYPES:
                                 # Car roadways must not inherit off-street path/trail bonuses from parallel trails.
                                 offstreet_type = "None"
@@ -2790,10 +2839,18 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                         dist = haversine_distance((nodes[u]["lat"], nodes[u]["lon"]), (nodes[v]["lat"], nodes[v]["lon"]))
                         edge_infra_type = infra_type
                         edge_base_multiplier = multiplier
+                        has_separate_cycleway = any(
+                            str(tags.get(k, "")).strip().lower() == "separate"
+                            for k in ("cycleway", "cycleway:left", "cycleway:right", "cycleway:both")
+                        )
+                        is_dedicated_cycleway = way_highway == "cycleway"
                         if is_roadway:
                             stress_level, facility_type = match_stress_for_edge(u, v, nodes, spatial_index)
-                            if (
-                                facility_type != "Contra Flow Bike Lane"
+                            if has_separate_cycleway and facility_type == "Contra Flow Bike Lane":
+                                facility_type = "None"
+                            elif (
+                                not has_separate_cycleway
+                                and facility_type != "Contra Flow Bike Lane"
                                 and tags.get("oneway") in {"yes", "1", "true"}
                                 and has_nearby_stress_facility_for_edge(u, v, nodes, spatial_index, "Contra Flow Bike Lane")
                             ):
@@ -2801,6 +2858,8 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                         else:
                             stress_level, facility_type = "None", "None"
                         offstreet_type, bicycles_allowed, ebike_allowed = match_offstreet_for_edge(u, v, nodes, offstreet_spatial_index)
+                        if (is_dedicated_cycleway or is_roadway) and offstreet_type in PEDESTRIAN_ONLY_OFFSTREET_TYPES:
+                            offstreet_type, bicycles_allowed, ebike_allowed = "None", "Yes", "Yes"
                         if is_roadway and offstreet_type in OFFSTREET_TRAIL_TYPES:
                             offstreet_type = "None"
                         if is_roadway and facility_type == "None" and offstreet_type == "On-Street Bike Lane":
@@ -2915,6 +2974,7 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
             ndata["crossing_major_roads"] = cmaj
             ndata["crossing_max_speed_mph"] = cspd
             ndata["crossing_road_names"] = rnames
+            ndata["crossing_enhanced_type"] = match_enhanced_crossing_near(ndata["lat"], ndata["lon"], spatial_index, 18.0)
 
     # Get largest weakly connected component, then prune dead-end one-way sink/source traps
     # by taking the largest strongly connected component when a dominant SCC exists.
@@ -4804,6 +4864,10 @@ def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
     # 2. Deduplicate on-street routes respecting facility hierarchy (protected > lanes > designated)
     #    before agency priority so a city Low_Stress_Network 'designated' route never erases
     #    dedicated 'protected' or 'lanes' infrastructure (e.g. DRCOG/city bike lanes).
+    #    Within the same city inventory (eff_priority <= 10), use a tight 4.5 m radius between
+    #    distinct on-street tiers so a curb/median-separated contraflow or one-sided bike lane
+    #    on one side of a street (e.g. 13th St in Boulder) does not erase the opposing-side
+    #    Designated Bike Route across the median.
     onstreet_cat_rank = {
         "protected": 0,
         "lanes": 1,
@@ -4813,6 +4877,7 @@ def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
         (onstreet_cat_rank.get(item["category"], 2), item["eff_priority"])
         for item in onstreet_candidates
     })
+    onstreet_grid_by_source = {}
     for cat_rank, tier in onstreet_tiers:
         tier_items = [
             item
@@ -4822,24 +4887,46 @@ def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
         tier_kept_onstreet = []
         for item in tier_items:
             line = item["line"]
-            surviving = (
-                _clip_line_against_grid(
-                    line,
-                    onstreet_grid,
-                    BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M,
-                    min_alignment=BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT,
+            src = item.get("source_region", "")
+            if cat_rank == 2 and tier <= 10 and src:
+                # Clip against OTHER agencies at full 25 m radius, and against SAME city at tight 4.5 m radius
+                surviving = [line]
+                for other_src, other_grid in onstreet_grid_by_source.items():
+                    if not other_grid.cells or not surviving:
+                        continue
+                    rad = 4.5 if other_src == src else BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M
+                    next_surv = []
+                    for seg in surviving:
+                        next_surv.extend(
+                            _clip_line_against_grid(
+                                seg,
+                                other_grid,
+                                rad,
+                                min_alignment=BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT,
+                            )
+                        )
+                    surviving = next_surv
+            else:
+                surviving = (
+                    _clip_line_against_grid(
+                        line,
+                        onstreet_grid,
+                        BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M,
+                        min_alignment=BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT,
+                    )
+                    if onstreet_grid.cells
+                    else [line]
                 )
-                if onstreet_grid.cells
-                else [line]
-            )
             for seg in surviving:
                 norm_seg = _normalize_bike_route_line(seg)
                 if not norm_seg:
                     continue
                 kept.append({**item, "line": norm_seg})
-                tier_kept_onstreet.append(norm_seg)
-        for seg in tier_kept_onstreet:
+                tier_kept_onstreet.append((src, norm_seg))
+        for src, seg in tier_kept_onstreet:
             onstreet_grid.add_line(seg)
+            src_grid = onstreet_grid_by_source.setdefault(src, _BikeRouteSpatialGrid())
+            src_grid.add_line(seg)
 
     # 3. Preserve non-deduped categories (connectors, featured loops)
     for item in other_candidates:
@@ -6772,17 +6859,55 @@ def get_crossings():
                 lat = ndata["lat"]
                 lon = ndata["lon"]
                 
-                # Classify type
+                # Classify type (mirrors Rust builder.rs)
+                # Only classify as bike_signal when OSM explicitly tags a bicycle-specific signal.
+                crossing_val = tags.get("crossing", "")
+                ts_val = tags.get("traffic_signals", "")
+                has_explicit_bike_signal = (
+                    crossing_val == "toucan"
+                    or ts_val in ["cyclist_crossing", "bicycle_crossing"]
+                    or tags.get("crossing:signals:bicycle") == "yes"
+                    or tags.get("traffic_signals:bicycle") == "yes"
+                    or tags.get("bicycle:signal") == "yes"
+                    or tags.get("signal:bicycle") == "yes"
+                )
+                has_flash = tags.get("flashing_lights") in ["yes", "button"]
+                has_signal = (
+                    highway == "traffic_signals"
+                    or crossing_val in ["traffic_signals", "toucan", "pelican", "pegasus", "controlled"]
+                    or tags.get("crossing:signals") == "yes"
+                    or tags.get("crossing:signals:pedestrian") == "yes"
+                )
+                enhanced = ndata.get("crossing_enhanced_type")
+
                 if nid in safe_crossing_nodes:
-                    if tags.get("bicycle") in ["yes", "designated"] or tags.get("crossing:bicycle") in ["yes", "designated"]:
+                    if has_explicit_bike_signal:
                         crossing_type = "bike_signal"
                         desc = "Dedicated Bike Signal"
-                    else:
+                    elif has_signal:
                         crossing_type = "stop_light"
-                        desc = "Signalized Crossing (Stop Light)"
+                        desc = "Signalized Crossing (Enhanced Type E)" if enhanced == "E" else "Signalized Crossing (Stop Light)"
+                    elif has_flash or enhanced in ["D", "E"]:
+                        crossing_type = "flashing_beacon"
+                        if enhanced == "E":
+                            desc = "Hybrid Beacon Crossing (HAWK · Type E)"
+                        elif enhanced == "D":
+                            desc = "Flashing Beacon Crossing (RRFB · Type D)"
+                        elif enhanced:
+                            desc = f"Flashing Beacon Crossing (Enhanced Type {enhanced})"
+                        else:
+                            desc = "Flashing Beacon Crossing"
+                    else:
+                        crossing_type = "crosswalk"
+                        if enhanced == "B":
+                            desc = "Enhanced Crosswalk · Refuge Island (Type B)"
+                        elif enhanced:
+                            desc = f"Enhanced Marked Crosswalk (Type {enhanced})"
+                        else:
+                            desc = "Marked Crosswalk"
                 else:
                     crossing_type = "crosswalk"
-                    desc = "Unsignalized Crosswalk"
+                    desc = f"Enhanced Crosswalk (Type {enhanced})" if enhanced else "Unsignalized Crosswalk"
                     
                 major_road_count = int(ndata.get("crossing_major_roads") or (1 if nid in four_lane_nodes else 0))
                 max_speed_mph = int(ndata.get("crossing_max_speed_mph") or 0)

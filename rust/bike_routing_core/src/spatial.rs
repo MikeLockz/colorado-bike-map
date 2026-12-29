@@ -177,6 +177,54 @@ impl StressSpatialIndex {
         (best_stress, best_facility)
     }
 
+    /// Return the strongest Boulder-style `Crossing Enhanced - Type A..E` letter near `(lat, lon)`.
+    pub fn match_enhanced_crossing_near(
+        &self,
+        lat: f64,
+        lon: f64,
+        max_dist_meters: f64,
+    ) -> Option<&'static str> {
+        let (cx, cy) = cell_key(lat, lon, self.cell_size);
+        let mut checked: Vec<u32> = Vec::with_capacity(16);
+        let mut best_rank: u8 = 0;
+        let mut best_dist: f64 = max_dist_meters + 1.0;
+        let mut best_letter: Option<&'static str> = None;
+
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bucket) = self.grid.get(&(cx + dx, cy + dy)) {
+                    for &seg_idx in bucket {
+                        if checked.contains(&seg_idx) {
+                            continue;
+                        }
+                        checked.push(seg_idx);
+                        let seg = &self.segments[seg_idx as usize];
+                        let (rank, letter) = match seg.facility.as_str() {
+                            "Crossing Enhanced - Type E" => (5, "E"),
+                            "Crossing Enhanced - Type D" => (4, "D"),
+                            "Crossing Enhanced - Type B" => (3, "B"),
+                            "Crossing Enhanced - Type C" => (2, "C"),
+                            "Crossing Enhanced - Type A" => (1, "A"),
+                            _ => continue,
+                        };
+                        let dist = point_to_segment_distance(
+                            lat, lon, seg.lat1, seg.lon1, seg.lat2, seg.lon2,
+                        );
+                        if dist > max_dist_meters {
+                            continue;
+                        }
+                        if rank > best_rank || (rank == best_rank && dist < best_dist) {
+                            best_rank = rank;
+                            best_dist = dist;
+                            best_letter = Some(letter);
+                        }
+                    }
+                }
+            }
+        }
+        best_letter
+    }
+
     pub fn has_nearby_facility(
         &self,
         lat_u: f64,

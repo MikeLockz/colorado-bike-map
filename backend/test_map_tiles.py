@@ -352,7 +352,9 @@ class MapTilesEndpointTests(unittest.TestCase):
                 self.assertEqual(layer["source-layer"], "bike_routes")
                 self.assertEqual(layer.get("minzoom"), expected_minzooms[lid], f"{theme}:{lid}")
                 if lid in expected_colors:
-                    self.assertEqual(layer["paint"]["line-color"], expected_colors[lid])
+                    lc = layer["paint"]["line-color"]
+                    actual_hex = lc[-1] if isinstance(lc, list) else lc
+                    self.assertEqual(actual_hex, expected_colors[lid])
                 if lid in tier_driven_layers:
                     self.assertIsInstance(layer["paint"]["line-color"], list)
                     self.assertEqual(layer["paint"]["line-color"][0], "match")
@@ -425,6 +427,7 @@ class MapTilesEndpointTests(unittest.TestCase):
 
             # Verify Apple-Maps-style road markings sit above surveyed pavement and below bike routes
             marking_ids = (
+                "road-markings-bike-crosswalk",
                 "road-markings-crosswalk",
                 "road-markings-center-yellow",
                 "road-markings-lane-dash",
@@ -454,7 +457,8 @@ class MapTilesEndpointTests(unittest.TestCase):
             prot_icon_layer = layers[layer_ids.index("bike-routes-protected-icons")]
             self.assertEqual(prot_icon_layer["layout"]["text-field"], "→")
             self.assertEqual(prot_icon_layer["layout"]["symbol-placement"], "line")
-            self.assertIn(["==", ["get", "curb_snapped"], True], prot_icon_layer["filter"])
+            self.assertIn("curb_snapped", json.dumps(prot_icon_layer["filter"]))
+            self.assertIn("separate_cycleway", json.dumps(prot_icon_layer["filter"]))
 
             # Verify distinct visual differentiation across parallel bike facility types:
             # multi-use paths, roadside sidepaths (dashed + distinct color), protected lanes, and painted lanes
@@ -2061,7 +2065,9 @@ class RawGisNormalizationTests(unittest.TestCase):
             self.assertEqual(palette["loop"], loop_hex, f"{theme} loop")
             self.assertEqual(palette["protected"], layer_by_id(style_doc, "bike-routes-protected")["paint"]["line-color"], f"{theme} protected")
             self.assertEqual(palette["sharrow"], layer_by_id(style_doc, "bike-routes-sharrows-band")["paint"]["line-color"], f"{theme} sharrow")
-            self.assertEqual(palette["connectors"], layer_by_id(style_doc, "bike-routes-connectors")["paint"]["line-color"], f"{theme} connectors")
+            connectors_paint = layer_by_id(style_doc, "bike-routes-connectors")["paint"]["line-color"]
+            connectors_hex = connectors_paint[-1] if isinstance(connectors_paint, list) else connectors_paint
+            self.assertEqual(palette["connectors"], connectors_hex, f"{theme} connectors")
 
             # Check CSS variables exist for both themes
             for var_name, expected_hex in (
@@ -2091,6 +2097,72 @@ class RawGisNormalizationTests(unittest.TestCase):
         self.assertIn('["sharrow", "Sharrow (»)"]', golden_html)
         self.assertIn('["connectors", "Connector"]', golden_html)
         self.assertIn("official_layer_colors_daylight", golden_html)
+
+    def test_onstreet_dedupe_preserves_perpendicular_crossing_approaches(self):
+        # Reproduces Iris Ave & 15th St: an E-W arterial bike lane must NEVER clip 25 m off
+        # a perpendicular N-S Designated Bike Route approaching or crossing the intersection.
+        iris_ew = [[-105.280000, 40.036400], [-105.276000, 40.036400]]
+        st15_ns = [[-105.278370, 40.035000], [-105.278370, 40.036480]]
+        candidates = [
+            {
+                "eff_priority": 10,
+                "category": "lanes",
+                "facility_type": "On-Street Bike Lane",
+                "path_subtype": "",
+                "featured_route": "",
+                "label_name": "Iris Ave",
+                "source_region": "boulder",
+                "line": iris_ew,
+            },
+            {
+                "eff_priority": 10,
+                "category": "designated",
+                "facility_type": "Designated Bike Route",
+                "path_subtype": "",
+                "featured_route": "",
+                "label_name": "15th St",
+                "source_region": "boulder",
+                "line": st15_ns,
+            },
+        ]
+        kept = router._deduplicate_bike_route_candidates(candidates, router._BikeRouteSpatialGrid())
+        st15_kept = [it for it in kept if it["label_name"] == "15th St"]
+        self.assertEqual(len(st15_kept), 1)
+        # Must still reach all the way north to 40.03648 (not chopped back to 40.03615!)
+        max_lat = max(pt[1] for pt in st15_kept[0]["line"])
+        self.assertAlmostEqual(max_lat, 40.036480, places=5)
+
+    def test_ground_scale_width_m_expressions_aligned_in_dark_and_daylight_styles(self):
+        expected_defaults = {
+            "bike-routes-lanes": 1.55,
+            "bike-routes-lanes-opposite": 1.55,
+            "bike-routes-protected": 1.85,
+            "bike-routes-protected-opposite": 1.85,
+            "bike-routes-paths": 3.0,
+            "bike-routes-sidepaths": 2.4,
+            "bike-routes-soft-trails": 1.8,
+            "bike-routes-featured": 3.2,
+            "road-markings-crosswalk": 2.5,
+            "road-markings-bike-crosswalk": 1.6,
+        }
+        expected_px_per_m = {17: 2.19, 18: 4.37, 19: 8.75, 20: 17.49}
+
+        for theme in ("dark", "daylight"):
+            style_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map_styles", f"{theme}.json")
+            with open(style_path, "r", encoding="utf-8") as handle:
+                doc = json.load(handle)
+            by_id = {l["id"]: l for l in doc["layers"]}
+            for lid, def_m in expected_defaults.items():
+                lw = by_id[lid]["paint"]["line-width"]
+                self.assertEqual(lw[0], "interpolate", f"{theme} {lid}")
+                self.assertEqual(lw[1], ["exponential", 2], f"{theme} {lid}")
+                stops = {lw[i]: lw[i + 1] for i in range(3, len(lw), 2)}
+                for z, mult in expected_px_per_m.items():
+                    self.assertEqual(
+                        stops[z],
+                        ["*", ["coalesce", ["get", "width_m"], def_m], mult],
+                        f"{theme} {lid} z{z} must use ground-scale width_m",
+                    )
 
 
 if __name__ == "__main__":
