@@ -1,16 +1,19 @@
 use crate::classify::{
-    bike_edge_direction, compute_is_major_from_tags, get_way_class_and_multiplier,
-    infer_osm_roadway_stress, is_busy_highway_str, is_grade_separated_way,
-    is_non_roadway_highway, is_safe_crossing_node, is_unpaved_surface_tag, parse_lanes_strict,
-    parse_osm_layer, TravelDirection, HW_BUSY_BIT,
+    bike_edge_direction, compute_is_major_from_tags, effective_roadway_speed_mph,
+    get_way_class_and_multiplier, infer_osm_roadway_stress, is_busy_highway_str,
+    is_grade_separated_way, is_non_roadway_highway, is_safe_crossing_node, is_unpaved_surface_tag,
+    normalize_road_corridor_name, parse_lanes_strict, parse_osm_layer, TravelDirection,
+    HW_BUSY_BIT,
 };
 use crate::elevation::{compute_smoothed_edge_grade, ElevationGrid};
 use crate::geo::haversine_distance;
 use crate::graph::{CrossingRecord, Edge, NodeGridIndex, RoutingGraph};
-use crate::spatial::{OffstreetSpatialIndex, StressSpatialIndex};
+use crate::spatial::{OffstreetSpatialIndex, RoadwaySpatialIndex, StressSpatialIndex};
 use crate::weights::{
-    BikeRouteCode, FacilityCode, InfraType, OffstreetCode, RouteWeights, StressCode,
-    FLAG_BICYCLES_PROHIBITED, FLAG_DIVIDED_ARTERIAL_CROSSING, FLAG_EBIKE_PROHIBITED, FLAG_IS_MAJOR,
+    compute_crossing_quality, BikeRouteCode, FacilityCode, InfraType, OffstreetCode, RouteWeights,
+    StressCode, FLAG_ARTERIAL_ADJACENT, FLAG_BICYCLES_PROHIBITED, FLAG_CROSSING_MAJOR,
+    FLAG_CROSSING_MAJOR_INTERSECTION, FLAG_DIVIDED_ARTERIAL_CROSSING, FLAG_EBIKE_PROHIBITED,
+    FLAG_FOUR_LANE, FLAG_IS_MAJOR,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -179,6 +182,7 @@ struct PendingEdge {
     facility_type: String,
     offstreet_type: String,
     flags: u8,
+    speed_mph: u8,
     bike_route_code: BikeRouteCode,
     bike_route_name: String,
     is_grade_separated: bool,
@@ -332,6 +336,7 @@ pub fn build_graph_from_files(
     // Map OSM node -> list of (layer, highway_str, lowercase_name) for major/arterial roadways
     // so grade-separated underpasses/overpasses never falsely snap to overhead arterials.
     let mut node_arterial_layers: FxHashMap<i64, Vec<(i32, String, String)>> = FxHashMap::default();
+    let mut roadway_idx = RoadwaySpatialIndex::new(0.001);
 
     for way in &osm_ways {
         let highway_owned = way
@@ -372,15 +377,53 @@ pub fn build_graph_from_files(
                 "primary" | "primary_link" | "secondary" | "secondary_link"
             );
         let is_major_way = compute_is_major_from_tags(&way.tags);
-
-        if is_major_way
+        let is_roadway_way = !is_non_roadway_highway(highway);
+        let way_speed_mph = if is_roadway_way {
+            effective_roadway_speed_mph(&way.tags)
+        } else {
+            0
+        };
+        let is_major_corridor = is_major_way
             || lanes >= 4
             || is_divided_arterial
+            || way_speed_mph >= 40
             || matches!(
                 highway,
                 "primary" | "primary_link" | "secondary" | "secondary_link"
-            )
+            );
+        let is_high_stress_arterial = way_speed_mph >= 40
+            || (matches!(highway, "primary" | "primary_link")
+                && (lanes >= 4 || is_divided_arterial));
+
+        if is_roadway_way
+            && (is_major_corridor || is_busy_highway_str(highway) || way_speed_mph >= 30)
         {
+            let rd_layer = parse_osm_layer(&way.tags);
+            let display_name = way
+                .tags
+                .get("name")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let corridor = normalize_road_corridor_name(&display_name);
+            for pair in way.nodes.windows(2) {
+                if let (Some(nu), Some(nv)) = (osm_nodes.get(&pair[0]), osm_nodes.get(&pair[1])) {
+                    roadway_idx.add_segment(
+                        nu.lat,
+                        nu.lon,
+                        nv.lat,
+                        nv.lon,
+                        way_speed_mph,
+                        is_major_corridor,
+                        is_high_stress_arterial,
+                        rd_layer,
+                        corridor.clone(),
+                        display_name.clone(),
+                    );
+                }
+            }
+        }
+
+        if is_major_corridor {
             let art_layer = parse_osm_layer(&way.tags);
             let art_name = way
                 .tags
@@ -464,6 +507,11 @@ pub fn build_graph_from_files(
                 .unwrap_or_default();
             let highway = highway_owned.as_str();
             let is_roadway = !is_non_roadway_highway(highway);
+            let way_speed_mph = if is_roadway {
+                effective_roadway_speed_mph(&way.tags)
+            } else {
+                0
+            };
             let way_layer = parse_osm_layer(&way.tags);
             let way_grade_sep = is_grade_separated_way(&way.tags);
             let way_surface = way
@@ -538,6 +586,7 @@ pub fn build_graph_from_files(
                             facility_str,
                             offstreet_str,
                             flags,
+                            edge_speed_mph,
                             direction,
                         ) = classify_edge_segment(
                             nu,
@@ -545,10 +594,15 @@ pub fn build_graph_from_files(
                             way,
                             infra_type,
                             is_major_way,
+                            is_four_lane,
                             is_roadway,
+                            way_speed_mph,
+                            way_layer,
+                            way_grade_sep,
                             oneway_raw,
                             &stress_idx,
                             &offstreet_idx,
+                            &roadway_idx,
                         );
 
                         let push_edge = |out: &mut Vec<PendingEdge>,
@@ -573,6 +627,7 @@ pub fn build_graph_from_files(
                                 facility_type: facility_str.clone(),
                                 offstreet_type: offstreet_str.clone(),
                                 flags,
+                                speed_mph: edge_speed_mph,
                                 bike_route_code,
                                 bike_route_name: bike_route_name.clone(),
                                 is_grade_separated: way_grade_sep,
@@ -608,7 +663,11 @@ pub fn build_graph_from_files(
                     } else {
                         InfraType::CrossingUnsafe
                     };
-                    let mut flags = 0u8;
+                    let ctx = roadway_idx.classify_crossing_context(node.lat, node.lon, way_layer);
+                    let mut flags = FLAG_CROSSING_MAJOR;
+                    if ctx.major_road_count >= 2 {
+                        flags |= FLAG_CROSSING_MAJOR_INTERSECTION;
+                    }
                     if is_divided_carriageway {
                         flags |= FLAG_DIVIDED_ARTERIAL_CROSSING;
                     }
@@ -616,6 +675,7 @@ pub fn build_graph_from_files(
                     if compute_is_major_from_tags(&node.tags) {
                         flags |= FLAG_IS_MAJOR;
                     }
+                    let crossing_speed_mph = ctx.max_speed_mph.max(way_speed_mph);
                     for &(s1, s2) in &[(1u8, 2u8), (2u8, 1u8)] {
                         out.push(PendingEdge {
                             u_key: (nid, s1),
@@ -632,6 +692,7 @@ pub fn build_graph_from_files(
                             facility_type: "None".to_string(),
                             offstreet_type: "None".to_string(),
                             flags,
+                            speed_mph: crossing_speed_mph,
                             bike_route_code: BikeRouteCode::None,
                             bike_route_name: String::new(),
                             is_grade_separated: false,
@@ -698,18 +759,30 @@ pub fn build_graph_from_files(
                     };
 
                     let dist = haversine_distance(nu.lat, nu.lon, nv.lat, nv.lon);
-                    let (edge_infra, stress_str, facility_str, offstreet_str, flags, direction) =
-                        classify_edge_segment(
-                            nu,
-                            nv,
-                            way,
-                            infra_type,
-                            is_major_way,
-                            is_roadway,
-                            oneway_raw,
-                            &stress_idx,
-                            &offstreet_idx,
-                        );
+                    let (
+                        edge_infra,
+                        stress_str,
+                        facility_str,
+                        offstreet_str,
+                        flags,
+                        edge_speed_mph,
+                        direction,
+                    ) = classify_edge_segment(
+                        nu,
+                        nv,
+                        way,
+                        infra_type,
+                        is_major_way,
+                        is_four_lane,
+                        is_roadway,
+                        way_speed_mph,
+                        way_layer,
+                        way_grade_sep,
+                        oneway_raw,
+                        &stress_idx,
+                        &offstreet_idx,
+                        &roadway_idx,
+                    );
 
                     let u_key = (u, u_side);
                     let v_key = (v, v_side);
@@ -730,6 +803,7 @@ pub fn build_graph_from_files(
                             facility_type: facility_str.clone(),
                             offstreet_type: offstreet_str.clone(),
                             flags,
+                            speed_mph: edge_speed_mph,
                             bike_route_code,
                             bike_route_name: bike_route_name.clone(),
                             is_grade_separated: way_grade_sep,
@@ -754,6 +828,7 @@ pub fn build_graph_from_files(
                             facility_type: facility_str,
                             offstreet_type: offstreet_str,
                             flags,
+                            speed_mph: edge_speed_mph,
                             bike_route_code,
                             bike_route_name: bike_route_name.clone(),
                             is_grade_separated: way_grade_sep,
@@ -892,6 +967,7 @@ pub fn build_graph_from_files(
                 facility_type_id,
                 offstreet_type_id,
                 flags: pe.flags,
+                speed_mph: pe.speed_mph,
                 grade_pct,
                 elevation_gain_m,
                 bike_route_code: pe.bike_route_code,
@@ -941,6 +1017,14 @@ pub fn build_graph_from_files(
                     }
                 });
 
+                let ctx = roadway_idx.classify_crossing_context(node.lat, node.lon, 0);
+                let major_road_count = if ctx.major_road_count == 0 && four_lane_nodes.contains(&nid) {
+                    1
+                } else {
+                    ctx.major_road_count
+                };
+                let quality = compute_crossing_quality(crossing_type, major_road_count, ctx.max_speed_mph);
+
                 crossings.push(CrossingRecord {
                     id: nid,
                     lat: node.lat,
@@ -948,6 +1032,11 @@ pub fn build_graph_from_files(
                     crossing_type: crossing_type.to_string(),
                     description: description.to_string(),
                     tags_id,
+                    severity: quality.as_str().to_string(),
+                    quality_color: quality.color_hex().to_string(),
+                    major_road_count,
+                    max_speed_mph: ctx.max_speed_mph,
+                    road_names: ctx.road_names,
                 });
             }
         }
@@ -1146,12 +1235,27 @@ fn classify_edge_segment(
     way: &OsmWay,
     base_infra: InfraType,
     is_major_way: bool,
+    is_four_lane: bool,
     is_roadway: bool,
+    way_speed_mph: u8,
+    way_layer: i32,
+    way_grade_sep: bool,
     oneway_raw: &str,
     stress_idx: &Option<StressSpatialIndex>,
     offstreet_idx: &Option<OffstreetSpatialIndex>,
-) -> (InfraType, String, String, String, u8, TravelDirection) {
+    roadway_idx: &RoadwaySpatialIndex,
+) -> (InfraType, String, String, String, u8, u8, TravelDirection) {
     let mut edge_infra = base_infra;
+    let is_crossing = matches!(
+        edge_infra,
+        InfraType::CrossingSafe | InfraType::CrossingUnsafe
+    );
+    let is_osm_sidewalk = edge_infra == InfraType::Sidewalk
+        || way
+            .tags
+            .get("footway")
+            .map(|s| s.eq_ignore_ascii_case("sidewalk"))
+            .unwrap_or(false);
 
     let (mut stress_str, mut facility_str) = if is_roadway {
         if let Some(ref idx) = stress_idx {
@@ -1196,27 +1300,57 @@ fn classify_edge_segment(
     if is_roadway && stress_str == "None" {
         stress_str = infer_osm_roadway_stress(&way.tags, is_major_way).to_string();
     }
-    if !is_roadway
-        && !matches!(
-            edge_infra,
-            InfraType::CrossingSafe | InfraType::CrossingUnsafe
-        )
-        && bicycles_allowed != "No"
-        && OffstreetCode::from_str(&offstreet_str).is_trail()
-    {
-        edge_infra = InfraType::SeparatedPath;
-        stress_str = "Low".to_string();
-    }
 
     let mut flags = 0u8;
     if is_major_way {
         flags |= FLAG_IS_MAJOR;
+    }
+    if is_four_lane {
+        flags |= FLAG_FOUR_LANE;
     }
     if bicycles_allowed == "No" {
         flags |= FLAG_BICYCLES_PROHIBITED;
     }
     if ebike_allowed == "No" {
         flags |= FLAG_EBIKE_PROHIBITED;
+    }
+
+    let mut edge_speed_mph = way_speed_mph;
+    if !is_roadway && is_crossing && !way_grade_sep {
+        let mid_lat = (nu.lat + nv.lat) * 0.5;
+        let mid_lon = (nu.lon + nv.lon) * 0.5;
+        let ctx = roadway_idx.classify_crossing_context(mid_lat, mid_lon, way_layer);
+        edge_speed_mph = ctx.max_speed_mph;
+        if ctx.major_road_count >= 2 {
+            flags |= FLAG_CROSSING_MAJOR | FLAG_CROSSING_MAJOR_INTERSECTION;
+        } else if ctx.major_road_count == 1 {
+            flags |= FLAG_CROSSING_MAJOR;
+        }
+    } else if !is_roadway && !is_crossing && is_osm_sidewalk && !way_grade_sep {
+        let (adj_speed, adj_arterial) =
+            roadway_idx.match_parallel_roadway(nu.lat, nu.lon, nv.lat, nv.lon, way_layer);
+        edge_speed_mph = adj_speed;
+        if adj_arterial {
+            flags |= FLAG_ARTERIAL_ADJACENT;
+        }
+    }
+
+    let suppress_sidewalk_trail_promotion =
+        is_osm_sidewalk && (flags & FLAG_ARTERIAL_ADJACENT) != 0;
+    if suppress_sidewalk_trail_promotion && OffstreetCode::from_str(&offstreet_str).is_trail() {
+        // Never promote a sidewalk right next to a major high-speed arterial (e.g. Sheridan / 120th)
+        // into a low-stress Multi-Use Path greenway.
+        offstreet_str = "None".to_string();
+    }
+
+    if !is_roadway
+        && !is_crossing
+        && !suppress_sidewalk_trail_promotion
+        && bicycles_allowed != "No"
+        && OffstreetCode::from_str(&offstreet_str).is_trail()
+    {
+        edge_infra = InfraType::SeparatedPath;
+        stress_str = "Low".to_string();
     }
 
     let direction = bike_edge_direction(&way.tags, &facility_str);
@@ -1226,6 +1360,7 @@ fn classify_edge_segment(
         facility_str,
         offstreet_str,
         flags,
+        edge_speed_mph,
         direction,
     )
 }

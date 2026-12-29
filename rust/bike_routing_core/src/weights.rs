@@ -2,7 +2,45 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const ARTERIAL_SIGNAL_WAIT_METERS: f64 = 110.0;
+pub const MAJOR_CROSSING_WAIT_METERS: f64 = 180.0;
+pub const MAJOR_INTERSECTION_WAIT_METERS: f64 = 300.0;
 pub const MIN_EFFECTIVE_EDGE_MULTIPLIER: f64 = 0.32;
+
+/// Objective 5-tier route & intersection comfort/quality classification.
+/// Deliberately independent of user slider tweaks so safety colors stay honest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum QualityTier {
+    Great = 0,
+    Good = 1,
+    Fair = 2,
+    Caution = 3,
+    Poor = 4,
+}
+
+impl QualityTier {
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QualityTier::Great => "great",
+            QualityTier::Good => "good",
+            QualityTier::Fair => "fair",
+            QualityTier::Caution => "caution",
+            QualityTier::Poor => "poor",
+        }
+    }
+
+    #[inline]
+    pub fn color_hex(self) -> &'static str {
+        match self {
+            QualityTier::Great => "#00e676",   // Emerald green — dedicated path / protected lane
+            QualityTier::Good => "#84cc16",    // Lime green — quiet residential / low-stress
+            QualityTier::Fair => "#facc15",    // Yellow — moderate road (e.g. Midway 30–35 mph) / calm sidewalk
+            QualityTier::Caution => "#ff7a00", // Orange — arterial sidewalk (Sheridan/120th) / 1x major crossing
+            QualityTier::Poor => "#ff1744",    // Red — high-speed arterial lane (Sheridan) / 2x major intersection / unsafe
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -291,8 +329,10 @@ impl RouteWeights {
             .min(self.offstreet_soft_surface);
         let min_ebike = 1.0_f64.min(self.ebike_restricted);
         let min_signed = 1.0_f64.min(self.signed_bike_route);
+        let min_speed = 0.45_f64;
 
-        let prod = min_base * min_facility * min_stress * min_offstreet * min_ebike * min_signed;
+        let prod =
+            min_base * min_facility * min_stress * min_offstreet * min_ebike * min_signed * min_speed;
         MIN_EFFECTIVE_EDGE_MULTIPLIER.max(prod)
     }
 }
@@ -316,6 +356,256 @@ pub const FLAG_IS_MAJOR: u8 = 1 << 0;
 pub const FLAG_BICYCLES_PROHIBITED: u8 = 1 << 1;
 pub const FLAG_EBIKE_PROHIBITED: u8 = 1 << 2;
 pub const FLAG_DIVIDED_ARTERIAL_CROSSING: u8 = 1 << 3;
+pub const FLAG_CROSSING_MAJOR: u8 = 1 << 4;
+pub const FLAG_CROSSING_MAJOR_INTERSECTION: u8 = 1 << 5;
+pub const FLAG_ARTERIAL_ADJACENT: u8 = 1 << 6;
+pub const FLAG_FOUR_LANE: u8 = 1 << 7;
+
+/// Speed-limit modifier for on-street roadways and sidewalks parallel to roadways.
+/// Keeps calm 30-35 mph corridors (like Midway Blvd) meaningfully lower-cost than
+/// 40-50 mph arterials (like Sheridan Blvd/Pkwy and 120th Ave).
+#[inline]
+pub fn compute_speed_modifier(
+    infra: InfraType,
+    facility: FacilityCode,
+    flags: u8,
+    speed_mph: u8,
+) -> f64 {
+    if speed_mph == 0 {
+        return 1.0;
+    }
+    let is_arterial_adjacent = (flags & FLAG_ARTERIAL_ADJACENT) != 0;
+    let is_four_lane = (flags & FLAG_FOUR_LANE) != 0;
+
+    match infra {
+        InfraType::Sidewalk => {
+            if speed_mph <= 30 {
+                1.0
+            } else if speed_mph <= 35 {
+                if is_arterial_adjacent { 1.35 } else { 1.20 }
+            } else if speed_mph <= 40 {
+                if is_arterial_adjacent { 2.00 } else { 1.50 }
+            } else if speed_mph <= 45 {
+                if is_arterial_adjacent { 2.40 } else { 1.80 }
+            } else if is_arterial_adjacent {
+                2.80
+            } else {
+                2.10
+            }
+        }
+        InfraType::SidewalkForced => {
+            if speed_mph <= 30 {
+                0.90
+            } else if speed_mph <= 35 {
+                1.00
+            } else if speed_mph <= 40 {
+                1.30
+            } else if speed_mph <= 45 {
+                1.55
+            } else {
+                1.80
+            }
+        }
+        InfraType::BusyWithLane => {
+            // Calm 2-3 lane collector with dedicated bike lane (e.g. Midway 30-35 mph)
+            if !is_four_lane && speed_mph <= 35 {
+                if speed_mph <= 25 {
+                    0.45
+                } else if speed_mph <= 30 {
+                    0.55
+                } else {
+                    0.70
+                }
+            } else if speed_mph <= 25 {
+                0.70
+            } else if speed_mph <= 30 {
+                0.80
+            } else if speed_mph <= 35 {
+                0.95
+            } else if speed_mph <= 40 {
+                1.35
+            } else if speed_mph <= 45 {
+                1.70
+            } else {
+                2.10
+            }
+        }
+        InfraType::SharrowMinor
+        | InfraType::BusyWithSharrow
+        | InfraType::BusyUndesignated => {
+            if matches!(
+                facility,
+                FacilityCode::ProtectedBikeLane | FacilityCode::SeparatedBikeLane
+            ) {
+                return 1.0;
+            }
+            if speed_mph <= 25 {
+                0.75
+            } else if speed_mph <= 30 {
+                0.85
+            } else if speed_mph <= 35 {
+                1.00
+            } else if speed_mph <= 40 {
+                1.35
+            } else if speed_mph <= 45 {
+                1.70
+            } else {
+                2.10
+            }
+        }
+        _ => 1.0,
+    }
+}
+
+/// Objective route quality tier for a graph edge (used to color route lines).
+#[inline]
+pub fn compute_edge_quality(
+    infra: InfraType,
+    facility: FacilityCode,
+    stress: StressCode,
+    offstreet: OffstreetCode,
+    flags: u8,
+    speed_mph: u8,
+) -> QualityTier {
+    if (flags & FLAG_BICYCLES_PROHIBITED) != 0 || infra == InfraType::Blocked {
+        return QualityTier::Poor;
+    }
+
+    let is_four_lane = (flags & FLAG_FOUR_LANE) != 0;
+    let is_arterial_adjacent = (flags & FLAG_ARTERIAL_ADJACENT) != 0;
+
+    match infra {
+        InfraType::CrossingUnsafe => QualityTier::Poor,
+        InfraType::CrossingSafe => {
+            if (flags & FLAG_CROSSING_MAJOR_INTERSECTION) != 0 {
+                QualityTier::Poor
+            } else if (flags & FLAG_CROSSING_MAJOR) != 0 {
+                QualityTier::Caution
+            } else if speed_mph >= 30 {
+                QualityTier::Fair
+            } else {
+                QualityTier::Good
+            }
+        }
+        InfraType::SeparatedPath => QualityTier::Great,
+        InfraType::Residential => {
+            if matches!(
+                facility,
+                FacilityCode::ProtectedBikeLane | FacilityCode::SeparatedBikeLane
+            ) {
+                QualityTier::Great
+            } else {
+                QualityTier::Good
+            }
+        }
+        InfraType::SharrowMinor => {
+            if matches!(
+                facility,
+                FacilityCode::ProtectedBikeLane | FacilityCode::SeparatedBikeLane
+            ) {
+                QualityTier::Great
+            } else if speed_mph >= 40 || is_four_lane {
+                QualityTier::Caution
+            } else {
+                QualityTier::Fair
+            }
+        }
+        InfraType::Sidewalk => {
+            if is_arterial_adjacent || speed_mph >= 40 {
+                QualityTier::Caution
+            } else {
+                QualityTier::Fair
+            }
+        }
+        InfraType::SidewalkForced => {
+            if speed_mph >= 45 {
+                QualityTier::Poor
+            } else {
+                QualityTier::Caution
+            }
+        }
+        InfraType::BusyWithLane => {
+            if matches!(
+                facility,
+                FacilityCode::ProtectedBikeLane | FacilityCode::SeparatedBikeLane
+            ) {
+                QualityTier::Great
+            } else if speed_mph > 0 && speed_mph <= 25 && !is_four_lane {
+                QualityTier::Good
+            } else if speed_mph > 0 && speed_mph <= 35 && !is_four_lane {
+                QualityTier::Fair
+            } else if speed_mph >= 40 || is_four_lane || stress == StressCode::High {
+                QualityTier::Poor
+            } else {
+                QualityTier::Caution
+            }
+        }
+        InfraType::BusyWithSharrow => {
+            if matches!(
+                facility,
+                FacilityCode::ProtectedBikeLane | FacilityCode::SeparatedBikeLane
+            ) {
+                QualityTier::Great
+            } else if speed_mph > 0 && speed_mph <= 30 && !is_four_lane {
+                QualityTier::Caution
+            } else {
+                QualityTier::Poor
+            }
+        }
+        InfraType::BusyUndesignated => {
+            if matches!(
+                facility,
+                FacilityCode::ProtectedBikeLane | FacilityCode::SeparatedBikeLane
+            ) {
+                QualityTier::Great
+            } else if offstreet.is_trail() {
+                QualityTier::Great
+            } else {
+                QualityTier::Poor
+            }
+        }
+        InfraType::Blocked => QualityTier::Poor,
+    }
+}
+
+/// Objective quality tier for an intersection / crossing icon on the map.
+#[inline]
+pub fn compute_crossing_quality(
+    crossing_type: &str,
+    major_road_count: u8,
+    max_speed_mph: u8,
+) -> QualityTier {
+    match crossing_type {
+        "crosswalk" => {
+            if major_road_count >= 1 || max_speed_mph >= 35 {
+                QualityTier::Poor
+            } else {
+                QualityTier::Caution
+            }
+        }
+        "bike_signal" => {
+            if major_road_count >= 2 {
+                QualityTier::Caution
+            } else if major_road_count == 1 {
+                QualityTier::Fair
+            } else {
+                QualityTier::Great
+            }
+        }
+        _ => {
+            // "stop_light" / signalized intersection
+            if major_road_count >= 2 {
+                QualityTier::Poor
+            } else if major_road_count == 1 && max_speed_mph >= 40 {
+                QualityTier::Caution
+            } else if major_road_count == 1 {
+                QualityTier::Fair
+            } else {
+                QualityTier::Good
+            }
+        }
+    }
+}
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -329,15 +619,43 @@ pub fn compute_edge_cost(
     length: f64,
     grade_pct: f64,
     bike_route_code: BikeRouteCode,
+    speed_mph: u8,
     w: &RouteWeights,
 ) -> (f64, f64) {
     let is_crossing = matches!(infra, InfraType::CrossingSafe | InfraType::CrossingUnsafe);
+    let is_major_intersection = (flags & FLAG_CROSSING_MAJOR_INTERSECTION) != 0;
+    let is_major_crossing = (flags & FLAG_CROSSING_MAJOR) != 0 || is_major_intersection;
+    let is_divided = (flags & FLAG_DIVIDED_ARTERIAL_CROSSING) != 0;
+    let is_four_lane = (flags & FLAG_FOUR_LANE) != 0;
 
     let multiplier = if (flags & FLAG_BICYCLES_PROHIBITED) != 0 {
         999_999.0
     } else if is_crossing {
-        // Crossings must not inherit off-street trail or low-stress street discounts.
-        w.base_for(infra).max(MIN_EFFECTIVE_EDGE_MULTIPLIER)
+        // Crossings must not inherit off-street trail or low-stress street discounts,
+        // and major / 2x-major intersections incur higher stress multipliers even when signalized.
+        let base = w.base_for(infra);
+        let crossing_factor = match infra {
+            InfraType::CrossingSafe => {
+                if is_major_intersection {
+                    2.2
+                } else if is_major_crossing {
+                    if speed_mph >= 45 { 1.75 } else { 1.5 }
+                } else {
+                    1.0
+                }
+            }
+            InfraType::CrossingUnsafe => {
+                if is_major_intersection {
+                    1.6
+                } else if is_major_crossing {
+                    1.25
+                } else {
+                    1.0
+                }
+            }
+            _ => 1.0,
+        };
+        (base * crossing_factor).max(MIN_EFFECTIVE_EDGE_MULTIPLIER)
     } else {
         let mut base_multiplier = w.base_for(infra);
 
@@ -390,9 +708,21 @@ pub fn compute_edge_cost(
             } else {
                 stress
             };
+        // Calm <= 35 mph non-4-lane streets with dedicated bike lanes (e.g. Midway Blvd)
+        // should not receive a double coarse municipal "High" stress penalty on top of busy_with_lane.
+        let calm_bike_lane = infra == InfraType::BusyWithLane
+            && !is_four_lane
+            && speed_mph > 0
+            && speed_mph <= 35;
         let stress_modifier = match effective_stress {
             StressCode::Low => w.stress_low,
-            StressCode::High => w.stress_high,
+            StressCode::High => {
+                if calm_bike_lane {
+                    1.0
+                } else {
+                    w.stress_high
+                }
+            }
             _ => 1.0,
         };
 
@@ -422,24 +752,55 @@ pub fn compute_edge_cost(
             1.0
         };
 
+        let speed_modifier = compute_speed_modifier(infra, facility, flags, speed_mph);
+
         let raw = base_multiplier
             * facility_modifier
             * stress_modifier
             * offstreet_modifier
             * ebike_modifier
-            * signed_modifier;
+            * signed_modifier
+            * speed_modifier;
         let base_eff = raw.max(MIN_EFFECTIVE_EDGE_MULTIPLIER);
         let grade_modifier = compute_grade_modifier(grade_pct, w.hill_penalty);
         base_eff * grade_modifier
     };
 
     let cost = match infra {
-        InfraType::CrossingUnsafe => (length + 100.0) * multiplier,
-        InfraType::CrossingSafe if way_id < 0 => {
-            let signal_wait = if (flags & FLAG_DIVIDED_ARTERIAL_CROSSING) != 0 {
-                ARTERIAL_SIGNAL_WAIT_METERS * 0.5
+        InfraType::CrossingUnsafe => {
+            let extra = if is_major_intersection {
+                250.0
+            } else if is_major_crossing {
+                150.0
             } else {
+                100.0
+            };
+            let scaled_extra = if way_id >= 0 {
+                extra * (length / 15.0).clamp(0.15, 1.0)
+            } else {
+                extra
+            };
+            (length + scaled_extra) * multiplier
+        }
+        InfraType::CrossingSafe => {
+            let base_wait = if is_major_intersection {
+                MAJOR_INTERSECTION_WAIT_METERS
+            } else if is_major_crossing {
+                MAJOR_CROSSING_WAIT_METERS
+            } else if way_id < 0 {
                 ARTERIAL_SIGNAL_WAIT_METERS
+            } else {
+                0.0
+            };
+            let scaled_wait = if way_id >= 0 {
+                base_wait * (length / 15.0).clamp(0.15, 1.0)
+            } else {
+                base_wait
+            };
+            let signal_wait = if is_divided {
+                scaled_wait * 0.5
+            } else {
+                scaled_wait
             };
             (length + signal_wait) * multiplier
         }

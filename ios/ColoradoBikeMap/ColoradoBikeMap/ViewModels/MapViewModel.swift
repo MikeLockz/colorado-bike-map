@@ -109,6 +109,12 @@ class MapViewModel {
     var selectedStartName: String?
     var selectedDestinationName: String?
     var playgroundsList: [Playground] = []
+    var allCrossings: [CrossingSignal] = []
+
+    var activeRouteIntersectionMarkers: [RouteIntersectionMarker] {
+        guard let segments = routeResponse?.segments, !segments.isEmpty else { return [] }
+        return buildRouteIntersectionMarkers(crossings: allCrossings, segments: segments)
+    }
     private var allCachedPlaygrounds: [Playground] = []
     private var cachedPlaygroundsByRegion: [String: [Playground]] = [:]
     var showOfficialRoutesLayer: Bool = UserDefaults.standard.bool(forKey: officialRoutesLayerPreferenceKey)
@@ -377,13 +383,19 @@ class MapViewModel {
                 print("Successfully loaded \(self.presets.count) presets and \(self.weightsMetadata.count) sliders from backend.")
             }
             
-            // Also load playgrounds for the active region
+            // Also load playgrounds and crossing signals for the active region
             let requestedRegion = await MainActor.run { self.activeRegionId }
-            let playgrounds = try await apiService.fetchPlaygrounds(region: requestedRegion)
+            async let playgroundsTask = apiService.fetchPlaygrounds(region: requestedRegion)
+            async let crossingsTask = try? apiService.fetchCrossings(region: requestedRegion)
+            let playgrounds = try await playgroundsTask
+            let crossings = await crossingsTask ?? []
             await MainActor.run {
                 self.storeFetchedPlaygrounds(playgrounds, for: requestedRegion)
                 if self.activeRegionId == requestedRegion {
                     self.playgroundsList = self.cachedPlaygrounds(for: requestedRegion)
+                }
+                if !crossings.isEmpty {
+                    self.allCrossings = crossings
                 }
                 // Cache for instant preset display on next launch
                 if let data = try? JSONEncoder().encode(CachedConfig(

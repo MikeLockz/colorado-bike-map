@@ -302,7 +302,71 @@ function getOfficialRouteColor(props, theme = currentMapTheme) {
     return palette[key] || palette.other;
 }
 
-// Infrastructure type to color mapping
+// Objective 5-tier route & intersection comfort/quality palette (aligned with backend & iOS)
+const ROUTE_QUALITY_COLORS = {
+    great: "#00e676",   // Emerald green — dedicated path / protected lane
+    good: "#84cc16",    // Lime green — quiet street / calm crossing
+    fair: "#facc15",    // Yellow — moderate 30-35 mph road or calm sidewalk
+    caution: "#ff7a00", // Orange — arterial sidewalk / 1x major road crossing
+    poor: "#ff1744"     // Red — high-speed arterial lane / 2x major intersection / unsafe
+};
+
+const ROUTE_QUALITY_LABELS = {
+    great: "Dedicated Path",
+    good: "Quiet Street",
+    fair: "Moderate",
+    caution: "Caution",
+    poor: "High-Stress"
+};
+
+function isLightQualityColor(hex) {
+    return hex === "#00e676" || hex === "#84cc16" || hex === "#facc15";
+}
+
+function resolveSegmentQuality(segment) {
+    const rawTier = String(segment?.quality || "").toLowerCase();
+    if (ROUTE_QUALITY_COLORS[rawTier]) {
+        return {
+            tier: rawTier,
+            color: segment.quality_color || ROUTE_QUALITY_COLORS[rawTier],
+            label: ROUTE_QUALITY_LABELS[rawTier]
+        };
+    }
+    const type = segment?.type || "residential";
+    const speed = Number(segment?.speed_mph) || 0;
+    const arterialAdj = Boolean(segment?.arterial_adjacent);
+    const majorCross = Number(segment?.crossing_major_roads) || 0;
+    let tier = "good";
+    if (segment?.bicycles_allowed === "No" || type === "blocked" || type === "crossing_unsafe" || type === "busy_undesignated") {
+        tier = "poor";
+    } else if (type === "crossing_safe") {
+        tier = majorCross >= 2 ? "poor" : (majorCross === 1 ? "caution" : (speed >= 30 ? "fair" : "good"));
+    } else if (type === "separated_path") {
+        tier = "great";
+    } else if (type === "residential") {
+        tier = "good";
+    } else if (type === "sharrow_minor") {
+        tier = speed >= 40 ? "caution" : "fair";
+    } else if (type === "sidewalk") {
+        tier = (arterialAdj || speed >= 40) ? "caution" : "fair";
+    } else if (type === "sidewalk_forced") {
+        tier = speed >= 45 ? "poor" : "caution";
+    } else if (type === "busy_with_lane") {
+        if (speed > 0 && speed <= 25) tier = "good";
+        else if (speed > 0 && speed <= 35) tier = "fair";
+        else if (speed >= 40 || segment?.bikestress === "High") tier = "poor";
+        else tier = "caution";
+    } else if (type === "busy_with_sharrow") {
+        tier = (speed > 0 && speed <= 30) ? "caution" : "poor";
+    }
+    return {
+        tier,
+        color: ROUTE_QUALITY_COLORS[tier],
+        label: ROUTE_QUALITY_LABELS[tier]
+    };
+}
+
+// Infrastructure type to color mapping (legacy fallback & weight slider badges)
 const INFRA_COLORS = {
     "separated_path": "#00e676",      // Emerald Green
     "residential": "#81c784",         // Muted Light Green
@@ -5386,10 +5450,28 @@ function drawRoute(segments, options = {}) {
             }
         });
 
-        const color = INFRA_COLORS[segment.type] || "#ffffff";
+        const quality = resolveSegmentQuality(segment);
+        const color = quality.color;
         const isCrossing = segment.type === "crossing_safe" || segment.type === "crossing_unsafe";
         const formattedType = segment.type.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
         const lengthMeters = segment.length.toFixed(0);
+        const speedMph = Number(segment.speed_mph) || 0;
+        const crossingMajor = Number(segment.crossing_major_roads) || 0;
+
+        let qualityBadge = `<br><span style="color: ${quality.color}; font-weight: bold;"><i class="fa-solid fa-shield-halved"></i> Quality: ${escapeHtml(quality.label)}</span>`;
+        if (speedMph > 0) {
+            const speedPrefix = segment.type === "sidewalk" ? "Adjacent road" : "Speed";
+            qualityBadge += ` <span style="opacity:0.85;">(${speedPrefix}: ${speedMph} mph)</span>`;
+        }
+
+        let arterialNote = "";
+        if (segment.arterial_adjacent) {
+            arterialNote = `<br><span style="color: #ff7a00; font-weight: bold;"><i class="fa-solid fa-road"></i> Arterial-Adjacent Sidewalk</span>`;
+        } else if (crossingMajor >= 2) {
+            arterialNote = `<br><span style="color: #ff1744; font-weight: bold;"><i class="fa-solid fa-traffic-light"></i> 2× Major Road Intersection</span>`;
+        } else if (crossingMajor === 1) {
+            arterialNote = `<br><span style="color: #ff7a00; font-weight: bold;"><i class="fa-solid fa-traffic-light"></i> Major Road Crossing</span>`;
+        }
 
         let stressBadge = "";
         if (segment.bikestress === "Low") {
@@ -5422,8 +5504,8 @@ function drawRoute(segments, options = {}) {
             : "";
 
         const tooltipHtml = `
-            <strong>${escapeHtml(segment.name)}</strong><br>
-            Type: ${escapeHtml(formattedType)}${stressBadge}${offstreetBadge}${signedRouteBadge}${restrictionBadge}<br>
+            <strong>${escapeHtml(segment.name)}</strong>${qualityBadge}<br>
+            Type: ${escapeHtml(formattedType)}${arterialNote}${stressBadge}${offstreetBadge}${signedRouteBadge}${restrictionBadge}<br>
             Length: ${lengthMeters}m${gradeText} (Cost Mult: ${segment.multiplier.toFixed(1)}x)
         `;
 
@@ -7233,7 +7315,7 @@ function getCrossingTypeMeta(type) {
     if (type === "bike_signal") {
         return {
             iconClass: "fa-bicycle",
-            color: "#00e676",
+            color: ROUTE_QUALITY_COLORS.great,
             singular: "Dedicated Bike Signal",
             plural: "Dedicated Bike Signals",
             shortSingular: "Bike Signal",
@@ -7243,16 +7325,16 @@ function getCrossingTypeMeta(type) {
     if (type === "stop_light") {
         return {
             iconClass: "fa-traffic-light",
-            color: "#ffb300",
-            singular: "Signalized Crossing",
-            plural: "Signalized Crossings",
+            color: ROUTE_QUALITY_COLORS.fair,
+            singular: "Controlled Intersection",
+            plural: "Controlled Intersections",
             shortSingular: "Stop Light",
             shortPlural: "Stop Lights"
         };
     }
     return {
         iconClass: "fa-person-walking",
-        color: "#ff1744",
+        color: ROUTE_QUALITY_COLORS.poor,
         singular: "Unsignalized Crosswalk",
         plural: "Unsignalized Crosswalks",
         shortSingular: "Crosswalk",
@@ -7260,7 +7342,48 @@ function getCrossingTypeMeta(type) {
     };
 }
 
+function resolveCrossingSeverityMeta(item, fallbackType = "stop_light") {
+    const type = item?.crossing_type || fallbackType;
+    const typeMeta = getCrossingTypeMeta(type);
+    const sev = window.CrossingClustering?.inferMemberSeverity
+        ? window.CrossingClustering.inferMemberSeverity({ ...item, crossing_type: type })
+        : (String(item?.severity || "").toLowerCase() || (type === "crosswalk" ? "poor" : type === "bike_signal" ? "great" : "fair"));
+    const color = item?.quality_color || ROUTE_QUALITY_COLORS[sev] || typeMeta.color;
+    const majorCount = Number(item?.major_road_count) || 0;
+    const maxSpeed = Number(item?.max_speed_mph) || 0;
+    const roadNames = Array.isArray(item?.road_names) ? item.road_names.filter(Boolean) : [];
+    let severityLabel = ROUTE_QUALITY_LABELS[sev] || "Moderate";
+    if (type === "crosswalk") {
+        severityLabel = majorCount >= 1 ? "Unsignalized Major Crossing" : "Unsignalized Crosswalk";
+    } else if (majorCount >= 2) {
+        severityLabel = "2× Major Road Intersection";
+    } else if (majorCount === 1) {
+        severityLabel = maxSpeed >= 40 ? "Major Arterial Crossing" : "Collector Road Signal";
+    } else if (type === "bike_signal") {
+        severityLabel = "Dedicated Bike Signal";
+    } else {
+        severityLabel = "Calm Street Signal";
+    }
+    return {
+        ...typeMeta,
+        severity: sev,
+        color,
+        iconColor: isLightQualityColor(color) ? "#0f172a" : "#ffffff",
+        severityLabel,
+        majorCount,
+        maxSpeed,
+        roadNames
+    };
+}
+
 function buildSingleCrossingPopup(c) {
+    const sevMeta = resolveCrossingSeverityMeta(c, c.crossing_type);
+    const heading = sevMeta.roadNames.length > 0
+        ? sevMeta.roadNames.join(" & ")
+        : (c.description || sevMeta.singular);
+    const speedLine = sevMeta.maxSpeed > 0
+        ? `<p><strong>Crossing Speed:</strong> ${sevMeta.maxSpeed} mph</p>`
+        : "";
     let tagsHtml = "";
     if (c.tags && Object.keys(c.tags).length > 0) {
         tagsHtml = `<div class="popup-tags">` +
@@ -7272,7 +7395,9 @@ function buildSingleCrossingPopup(c) {
 
     return new maplibregl.Popup({ offset: 18 }).setHTML(`
         <div class="crossing-popup">
-            <h3>${escapeHtml(c.description || getCrossingTypeMeta(c.crossing_type).singular)}</h3>
+            <h3>${escapeHtml(heading)}</h3>
+            <p><span class="crossing-cluster-dot" style="background:${sevMeta.color};display:inline-block;margin-right:6px;"></span><strong>${escapeHtml(sevMeta.severityLabel)}</strong></p>
+            ${speedLine}
             <p><strong>OSM ID:</strong> ${escapeHtml(c.id)}</p>
             <p><strong>Coordinates:</strong> ${Number(c.lat).toFixed(6)}, ${Number(c.lon).toFixed(6)}</p>
             ${tagsHtml}
@@ -7290,34 +7415,24 @@ function buildClusterCrossingPopup(cluster) {
         const container = document.createElement("div");
         container.className = "crossing-popup crossing-cluster-popup";
 
-        const presentTypes = ["bike_signal", "stop_light", "crosswalk"].filter(t => (cluster.counts?.[t] || 0) > 0);
-        const title = presentTypes.length === 1
-            ? `${cluster.count} ${getCrossingTypeMeta(presentTypes[0]).plural}`
-            : `${cluster.count} Traffic Controls`;
-
-        const summaryPillsHtml = presentTypes.map(type => {
-            const count = cluster.counts[type];
-            const meta = getCrossingTypeMeta(type);
-            const label = count === 1 ? meta.shortSingular : meta.shortPlural;
-            return `<span class="crossing-cluster-summary-pill"><span class="crossing-cluster-dot" style="background:${meta.color};"></span>${count} ${escapeHtml(label)}</span>`;
-        }).join("");
+        const sevMeta = resolveCrossingSeverityMeta(cluster, cluster.crossing_type);
+        const title = sevMeta.roadNames.length > 0
+            ? sevMeta.roadNames.join(" & ")
+            : sevMeta.singular;
+        const speedInfo = sevMeta.maxSpeed > 0 ? ` · ${sevMeta.maxSpeed} mph` : "";
 
         const currentZoom = map ? map.getZoom() : ZOOM_LEVEL;
         const expansionZoom = window.CrossingClustering?.computeExpansionZoom
             ? window.CrossingClustering.computeExpansionZoom(cluster.members, currentZoom)
             : null;
         const canZoomToExpand = Number.isFinite(expansionZoom) && expansionZoom > currentZoom + 0.05;
-        const expandsFully = canZoomToExpand && window.CrossingClustering?.clusterCrossings
-            ? window.CrossingClustering.clusterCrossings(cluster.members, expansionZoom, { quantize: true }).length === cluster.members.length
-            : false;
-        const zoomBtnLabel = expandsFully ? "Zoom in to view individually" : "Zoom in to expand cluster";
 
         const membersHtml = cluster.members.map(member => {
-            const meta = getCrossingTypeMeta(member.crossing_type);
-            const desc = member.description || meta.singular;
+            const mMeta = resolveCrossingSeverityMeta(member, member.crossing_type);
+            const desc = member.description || mMeta.singular;
             return `
                 <div class="crossing-cluster-member-row">
-                    <span class="crossing-cluster-dot" style="background:${meta.color};"></span>
+                    <span class="crossing-cluster-dot" style="background:${mMeta.color};"></span>
                     <span class="crossing-cluster-member-name">${escapeHtml(desc)}</span>
                     <span class="crossing-cluster-member-id">#${escapeHtml(member.id)}</span>
                 </div>
@@ -7326,10 +7441,15 @@ function buildClusterCrossingPopup(cluster) {
 
         container.innerHTML = `
             <h3>${escapeHtml(title)}</h3>
-            <div class="crossing-cluster-summary">${summaryPillsHtml}</div>
+            <div class="crossing-cluster-summary">
+                <span class="crossing-cluster-summary-pill">
+                    <span class="crossing-cluster-dot" style="background:${sevMeta.color};"></span>
+                    ${escapeHtml(sevMeta.severityLabel)}${escapeHtml(speedInfo)}
+                </span>
+            </div>
             ${canZoomToExpand
-                ? `<button type="button" class="crossing-cluster-zoom-btn"><i class="fa-solid fa-magnifying-glass-plus"></i> ${escapeHtml(zoomBtnLabel)}</button>`
-                : `<p class="crossing-cluster-note">Grouped at the same intersection.</p>`}
+                ? `<button type="button" class="crossing-cluster-zoom-btn"><i class="fa-solid fa-magnifying-glass-plus"></i> Zoom in to intersection</button>`
+                : `<p class="crossing-cluster-note">Controlled intersection along your route.</p>`}
             <div class="crossing-cluster-member-list">${membersHtml}</div>
         `;
 
@@ -7472,23 +7592,19 @@ function showCrossingsNearRoute(segments) {
 }
 
 function createCrossingIcon(type, count = 1, cluster = null) {
-    const meta = getCrossingTypeMeta(type);
-    const isCluster = count > 1;
-    const badgeHtml = isCluster
-        ? `<span class="crossing-cluster-badge" aria-hidden="true">${count > 99 ? "99+" : count}</span>`
-        : "";
-    const label = isCluster
-        ? `${count} traffic controls — click or zoom in to separate`
-        : (cluster?.members?.[0]?.description || meta.singular);
+    const source = cluster || { crossing_type: type };
+    const sevMeta = resolveCrossingSeverityMeta(source, type);
+    const roadTitle = sevMeta.roadNames.length > 0 ? `${sevMeta.roadNames.join(" & ")} — ` : "";
+    const speedTitle = sevMeta.maxSpeed > 0 ? ` (${sevMeta.maxSpeed} mph)` : "";
+    const label = `${roadTitle}${sevMeta.severityLabel}${speedTitle}`;
 
     const el = document.createElement("div");
-    el.className = isCluster ? "crossing-marker-icon crossing-marker-cluster" : "crossing-marker-icon";
+    el.className = "crossing-marker-icon";
     el.setAttribute("title", label);
     el.setAttribute("aria-label", label);
     el.innerHTML = `
-        <div class="crossing-icon-wrapper" style="background-color: ${meta.color};">
-            <i class="fa-solid ${meta.iconClass} crossing-fa-icon"></i>
-            ${badgeHtml}
+        <div class="crossing-icon-wrapper" style="background-color: ${sevMeta.color};">
+            <i class="fa-solid ${sevMeta.iconClass} crossing-fa-icon" style="color: ${sevMeta.iconColor};"></i>
         </div>
     `;
     return el;

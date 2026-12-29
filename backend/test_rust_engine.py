@@ -684,6 +684,90 @@ class RustRoutingEngineTests(unittest.TestCase):
         self.assertIn(2, crossing_ids)
         self.assertNotIn(4, crossing_ids)
 
+    def test_python_rust_parity_arterial_sidewalk_and_2x_major_intersection(self):
+        # Sheridan (N-S, 45 mph primary) intersecting 120th (E-W, 50 mph primary),
+        # plus a parallel sidewalk 10m east of Sheridan.
+        osm = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": 39.9140, "lon": -105.0530},
+                {"type": "node", "id": 2, "lat": 39.9150, "lon": -105.0530, "tags": {"highway": "traffic_signals"}},
+                {"type": "node", "id": 3, "lat": 39.9160, "lon": -105.0530},
+                {"type": "node", "id": 4, "lat": 39.9150, "lon": -105.0545},
+                {"type": "node", "id": 5, "lat": 39.9150, "lon": -105.0515},
+                # Parallel sidewalk 10m east of Sheridan (~0.00012 deg lon)
+                {"type": "node", "id": 10, "lat": 39.9140, "lon": -105.05288},
+                {"type": "node", "id": 11, "lat": 39.9150, "lon": -105.05288},
+                {"type": "node", "id": 12, "lat": 39.9160, "lon": -105.05288},
+                {
+                    "type": "way",
+                    "id": 200,
+                    "nodes": [1, 2, 3],
+                    "tags": {
+                        "highway": "primary",
+                        "name": "Sheridan Boulevard",
+                        "lanes": "4",
+                        "maxspeed": "45 mph",
+                        "cycleway:right": "lane",
+                    },
+                },
+                {
+                    "type": "way",
+                    "id": 201,
+                    "nodes": [4, 2, 5],
+                    "tags": {
+                        "highway": "primary",
+                        "name": "West 120th Avenue",
+                        "lanes": "4",
+                        "maxspeed": "50 mph",
+                        "cycleway:right": "lane",
+                    },
+                },
+                {
+                    "type": "way",
+                    "id": 202,
+                    "nodes": [10, 11, 12],
+                    "tags": {
+                        "highway": "footway",
+                        "footway": "sidewalk",
+                        "name": "Sheridan Sidewalk",
+                    },
+                },
+                {
+                    "type": "way",
+                    "id": 203,
+                    "nodes": [2, 11],
+                    "tags": {"highway": "footway", "footway": "crossing"},
+                },
+            ]
+        }
+        rust_g, py_g = self._build_both_python_and_rust(osm)
+
+        # Verify crossing icon at Sheridan & 120th is 2x major -> poor (red)
+        rust_crossings = rust_g.crossings()
+        self.assertEqual(len(rust_crossings), 1)
+        self.assertEqual(rust_crossings[0]["severity"], "poor")
+        self.assertEqual(rust_crossings[0]["quality_color"], "#ff1744")
+        self.assertEqual(rust_crossings[0]["major_road_count"], 2)
+        self.assertEqual(rust_crossings[0]["max_speed_mph"], 50)
+
+        # Verify arterial-adjacent sidewalk gets caution (orange) and speed_mph=45 in BOTH engines
+        rust_sw = rust_g.inspect_edge(39.9145, -105.05288, dict(graph_cache.DEFAULT_WEIGHTS))
+        self.assertIsNotNone(rust_sw)
+        self.assertEqual(rust_sw["type"], "sidewalk")
+        self.assertTrue(rust_sw["arterial_adjacent"])
+        self.assertEqual(rust_sw["speed_mph"], 45)
+        self.assertEqual(rust_sw["quality"], "caution")
+        self.assertEqual(rust_sw["quality_color"], "#ff7a00")
+
+        # Verify Python graph matches Rust on the sidewalk edge
+        py_sw_edge = py_g.get_edge_data(10, 11)
+        self.assertIsNotNone(py_sw_edge)
+        self.assertTrue(py_sw_edge["arterial_adjacent"])
+        self.assertEqual(py_sw_edge["speed_mph"], 45)
+        py_mult, _ = router.edge_cost_components(py_sw_edge, graph_cache.DEFAULT_WEIGHTS)
+        self.assertAlmostEqual(py_mult, rust_sw["multiplier"], places=5)
+        self.assertEqual(router.compute_edge_quality(py_sw_edge), ("caution", "#ff7a00"))
+
 
 class GolfPathAndPresetRegressionTests(unittest.TestCase):
     def test_python_classifier_blocks_golf_paths_and_allows_golf_club_drive(self):

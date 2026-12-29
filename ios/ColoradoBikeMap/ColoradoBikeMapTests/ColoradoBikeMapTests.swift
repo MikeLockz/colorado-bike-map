@@ -955,4 +955,106 @@ struct ColoradoBikeMapTests {
         #expect(vm.activeRegionId == "boulder")
     }
 
+    @Test func routeQualityMergesContiguousTiersAndCollapsesIntersectionsToSingleIcon() {
+        let seg1 = RouteSegment(
+            coords: [[39.9200, -105.0500], [39.9210, -105.0500]],
+            type: "separated_path",
+            name: "Broomfield Trail",
+            length: 110,
+            multiplier: 0.32,
+            bikestress: "Low",
+            offstreetType: "Multi-Use Path",
+            bicyclesAllowed: "Yes",
+            ebikeAllowed: "Yes",
+            quality: "great",
+            qualityColor: "#00e676"
+        )
+        let seg2 = RouteSegment(
+            coords: [[39.9210, -105.0500], [39.9220, -105.0500]],
+            type: "separated_path",
+            name: "Broomfield Trail",
+            length: 110,
+            multiplier: 0.32,
+            bikestress: "Low",
+            offstreetType: "Multi-Use Path",
+            bicyclesAllowed: "Yes",
+            ebikeAllowed: "Yes",
+            quality: "great",
+            qualityColor: "#00e676"
+        )
+        let seg3 = RouteSegment(
+            coords: [[39.9220, -105.0500], [39.9230, -105.0500]],
+            type: "sidewalk",
+            name: "Sheridan Sidewalk",
+            length: 110,
+            multiplier: 4.8,
+            bikestress: "None",
+            offstreetType: "None",
+            bicyclesAllowed: "Yes",
+            ebikeAllowed: "Yes",
+            speedMph: 45,
+            arterialAdjacent: true
+        )
+        let seg4 = RouteSegment(
+            coords: [[39.9230, -105.0500], [39.9240, -105.0500]],
+            type: "busy_with_lane",
+            name: "Sheridan Boulevard",
+            length: 110,
+            multiplier: 13.5,
+            bikestress: "High",
+            offstreetType: "None",
+            bicyclesAllowed: "Yes",
+            ebikeAllowed: "Yes",
+            speedMph: 45
+        )
+        let response = RouteResponse(
+            region: "broomfield",
+            segments: [seg1, seg2, seg3, seg4],
+            totalLengthMeters: 440,
+            totalWeight: 2000,
+            error: nil
+        )
+
+        let styled = response.styledRoutePolylines
+        #expect(styled.count == 3)
+        #expect(styled[0].quality == .great)
+        #expect(styled[0].coordinates.count == 3)
+        #expect(styled[1].quality == .caution)
+        #expect(styled[2].quality == .poor)
+
+        // Two signal nodes 14m apart at Sheridan & 120th collapse to 1 single red intersection icon
+        let crossings = [
+            CrossingSignal(
+                id: 101,
+                lat: 39.9220,
+                lon: -105.0500,
+                crossingType: "stop_light",
+                description: "Signalized Crossing (Stop Light)",
+                severity: "caution",
+                qualityColor: "#ff7a00",
+                majorRoadCount: 1,
+                maxSpeedMph: 40,
+                roadNames: ["Sheridan Boulevard"]
+            ),
+            CrossingSignal(
+                id: 102,
+                lat: 39.9221,
+                lon: -105.0501,
+                crossingType: "stop_light",
+                description: "Signalized Crossing (Stop Light)",
+                severity: "poor",
+                qualityColor: "#ff1744",
+                majorRoadCount: 2,
+                maxSpeedMph: 50,
+                roadNames: ["Sheridan Boulevard", "West 120th Avenue"]
+            )
+        ]
+
+        let markers = buildRouteIntersectionMarkers(crossings: crossings, segments: response.segments)
+        #expect(markers.count == 1)
+        #expect(markers[0].quality == .poor)
+        #expect(markers[0].majorRoadCount == 2)
+        #expect(markers[0].maxSpeedMph == 50)
+    }
+
 }

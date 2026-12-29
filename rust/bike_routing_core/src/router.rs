@@ -1,7 +1,9 @@
 use crate::geo::EARTH_RADIUS_METERS;
 use crate::graph::RoutingGraph;
 use crate::weights::{
-    compute_edge_cost, RouteWeights, FLAG_BICYCLES_PROHIBITED, FLAG_EBIKE_PROHIBITED,
+    compute_edge_cost, compute_edge_quality, RouteWeights, FLAG_ARTERIAL_ADJACENT,
+    FLAG_BICYCLES_PROHIBITED, FLAG_CROSSING_MAJOR, FLAG_CROSSING_MAJOR_INTERSECTION,
+    FLAG_EBIKE_PROHIBITED,
 };
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
@@ -26,6 +28,11 @@ pub struct RouteSegment {
     pub end_elevation_m: Option<f32>,
     pub bike_route_network: String,
     pub bike_route_name: String,
+    pub quality: String,
+    pub quality_color: String,
+    pub speed_mph: u8,
+    pub arterial_adjacent: bool,
+    pub crossing_major_roads: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +195,7 @@ pub fn astar_edge_path(
                 e.length,
                 e.grade_pct as f64,
                 e.bike_route_code,
+                e.speed_mph,
                 weights,
             );
             let tentative_g = g_score + edge_cost;
@@ -273,8 +281,24 @@ pub fn route_through_points(
                 e.length,
                 e.grade_pct as f64,
                 e.bike_route_code,
+                e.speed_mph,
                 weights,
             );
+            let quality_tier = compute_edge_quality(
+                e.infra_type,
+                e.facility_code,
+                e.stress_code,
+                e.offstreet_code,
+                e.flags,
+                e.speed_mph,
+            );
+            let crossing_major_roads = if (e.flags & FLAG_CROSSING_MAJOR_INTERSECTION) != 0 {
+                2
+            } else if (e.flags & FLAG_CROSSING_MAJOR) != 0 {
+                1
+            } else {
+                0
+            };
             leg_length += e.length;
             leg_weight += cost;
             total_length += e.length;
@@ -338,6 +362,11 @@ pub fn route_through_points(
                 end_elevation_m,
                 bike_route_network: e.bike_route_code.as_str().to_string(),
                 bike_route_name,
+                quality: quality_tier.as_str().to_string(),
+                quality_color: quality_tier.color_hex().to_string(),
+                speed_mph: e.speed_mph,
+                arterial_adjacent: (e.flags & FLAG_ARTERIAL_ADJACENT) != 0,
+                crossing_major_roads,
             });
         }
         let segment_end = segments.len();

@@ -170,6 +170,17 @@ impl PyRoutingGraph {
                     if !seg.bike_route_name.is_empty() {
                         s.set_item("bike_route_name", seg.bike_route_name)?;
                     }
+                    s.set_item("quality", seg.quality)?;
+                    s.set_item("quality_color", seg.quality_color)?;
+                    if seg.speed_mph > 0 {
+                        s.set_item("speed_mph", seg.speed_mph)?;
+                    }
+                    if seg.arterial_adjacent {
+                        s.set_item("arterial_adjacent", true)?;
+                    }
+                    if seg.crossing_major_roads > 0 {
+                        s.set_item("crossing_major_roads", seg.crossing_major_roads)?;
+                    }
                     seg_list.append(s)?;
                 }
                 let legs_list = PyList::empty(py);
@@ -293,6 +304,11 @@ impl PyRoutingGraph {
                 Some(edge.bike_route_name)
             },
         )?;
+        dict.set_item("quality", edge.quality)?;
+        dict.set_item("quality_color", edge.quality_color)?;
+        dict.set_item("speed_mph", edge.speed_mph)?;
+        dict.set_item("arterial_adjacent", edge.arterial_adjacent)?;
+        dict.set_item("crossing_major_roads", edge.crossing_major_roads)?;
         Ok(Some(dict.unbind()))
     }
 
@@ -305,6 +321,11 @@ impl PyRoutingGraph {
             d.set_item("lon", c.lon)?;
             d.set_item("crossing_type", &c.crossing_type)?;
             d.set_item("description", &c.description)?;
+            d.set_item("severity", &c.severity)?;
+            d.set_item("quality_color", &c.quality_color)?;
+            d.set_item("major_road_count", c.major_road_count)?;
+            d.set_item("max_speed_mph", c.max_speed_mph)?;
+            d.set_item("road_names", &c.road_names)?;
             let tags_dict = PyDict::new(py);
             for (k, v) in &self.inner.tag_sets[c.tags_id as usize] {
                 tags_dict.set_item(k, v)?;

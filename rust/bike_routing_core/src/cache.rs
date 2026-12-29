@@ -5,7 +5,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 pub const RUST_CACHE_MAGIC: &[u8; 8] = b"CBMRUST1";
-pub const RUST_CACHE_FORMAT_VERSION: u32 = 2;
+pub const RUST_CACHE_FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RustCacheMetadata {

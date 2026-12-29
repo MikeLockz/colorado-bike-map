@@ -1509,7 +1509,351 @@ NON_ROADWAY_HIGHWAYS = {"footway", "path", "pedestrian", "steps", "cycleway"}
 OFFSTREET_MULTIUSE_TYPES = {"Multi-Use Path", "Bike Park Path"}
 OFFSTREET_TRAIL_TYPES = {"Multi-Use Path", "Bike Park Path", "Soft Surface Trail"}
 ARTERIAL_SIGNAL_WAIT_METERS = 110.0
+MAJOR_CROSSING_WAIT_METERS = 180.0
+MAJOR_INTERSECTION_WAIT_METERS = 300.0
 MIN_EFFECTIVE_EDGE_MULTIPLIER = 0.32
+
+QUALITY_COLORS = {
+    "great": "#00e676",
+    "good": "#84cc16",
+    "fair": "#facc15",
+    "caution": "#ff7a00",
+    "poor": "#ff1744",
+}
+
+_CORRIDOR_DIR_TOKENS = {"n", "s", "e", "w", "north", "south", "east", "west"}
+_CORRIDOR_SUFFIX_TOKENS = {
+    "st", "street", "ave", "avenue", "blvd", "boulevard", "rd", "road",
+    "pkwy", "parkway", "dr", "drive", "ln", "lane", "way", "ct", "court",
+    "cir", "circle", "pl", "place", "trl", "trail", "hwy", "highway",
+    "n", "s", "e", "w", "north", "south", "east", "west",
+}
+
+
+def parse_maxspeed_mph(tags):
+    raw = str((tags or {}).get("maxspeed", "")).strip().lower()
+    if not raw:
+        return 0
+    is_kph = ("km/h" in raw) or ("kph" in raw) or ("kmh" in raw)
+    m = re.search(r"\d+(?:\.\d+)?", raw)
+    if not m:
+        return 0
+    try:
+        val = float(m.group(0))
+    except ValueError:
+        return 0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0
+    mph = round(val * 0.621371) if is_kph else round(val)
+    if mph < 5 or mph > 80:
+        return 0
+    return int(mph)
+
+
+def effective_roadway_speed_mph(tags):
+    explicit = parse_maxspeed_mph(tags)
+    if explicit > 0:
+        return explicit
+    hw = str((tags or {}).get("highway", "")).strip().lower()
+    if hw in {"primary", "primary_link"}:
+        return 40
+    if hw in {"secondary", "secondary_link"}:
+        return 35
+    if hw in {"tertiary", "tertiary_link"}:
+        return 30
+    if hw in {"unclassified", "residential", "living_street", "service"}:
+        return 25
+    return 0
+
+
+def normalize_road_corridor_name(name):
+    tokens = [t for t in re.split(r"[^a-z0-9]+", str(name or "").lower()) if t]
+    if not tokens:
+        return ""
+    start = 0
+    while start + 1 < len(tokens) and tokens[start] in _CORRIDOR_DIR_TOKENS:
+        start += 1
+    end = len(tokens)
+    while end > start + 1 and tokens[end - 1] in _CORRIDOR_SUFFIX_TOKENS:
+        end -= 1
+    return " ".join(tokens[start:end])
+
+
+def _bearing_diff_undirected(b1, b2):
+    d = abs(b1 - b2) % 360.0
+    if d > 180.0:
+        d = 360.0 - d
+    return min(d, 180.0 - d)
+
+
+class RoadwaySpatialIndex:
+    """Grid spatial index over busy/major OSM roadways for parallel sidewalk and crossing context."""
+
+    def __init__(self, cell_size=0.001):
+        self.cell_size = cell_size
+        self.segments = []
+        self.grid = {}
+
+    def _cell(self, lat, lon):
+        return (int(lat / self.cell_size), int(lon / self.cell_size))
+
+    def add_segment(self, lat1, lon1, lat2, lon2, speed_mph, is_major, is_high_stress_arterial, layer, corridor, display_name):
+        if not (-90.0 <= lat1 <= 90.0 and -180.0 <= lon1 <= 180.0 and -90.0 <= lat2 <= 90.0 and -180.0 <= lon2 <= 180.0):
+            return
+        if abs(lat1 - lat2) > 0.05 or abs(lon1 - lon2) > 0.05:
+            return
+        sx, sy = self._cell(min(lat1, lat2), min(lon1, lon2))
+        ex, ey = self._cell(max(lat1, lat2), max(lon1, lon2))
+        if (ex - sx) > 50 or (ey - sy) > 50:
+            return
+        seg_idx = len(self.segments)
+        self.segments.append((
+            lat1, lon1, lat2, lon2,
+            get_segment_bearing(lat1, lon1, lat2, lon2),
+            int(speed_mph), bool(is_major), bool(is_high_stress_arterial),
+            int(layer), corridor, display_name,
+        ))
+        for x in range(sx, ex + 1):
+            for y in range(sy, ey + 1):
+                self.grid.setdefault((x, y), []).append(seg_idx)
+
+    def match_parallel_roadway(self, lat_u, lon_u, lat_v, lon_v, edge_layer=0):
+        mid_lat = (lat_u + lat_v) * 0.5
+        mid_lon = (lon_u + lon_v) * 0.5
+        osm_bearing = get_segment_bearing(lat_u, lon_u, lat_v, lon_v)
+        cx, cy = self._cell(mid_lat, mid_lon)
+        max_speed = 0
+        arterial_adj = False
+        checked = set()
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for seg_idx in self.grid.get((cx + dx, cy + dy), ()):
+                    if seg_idx in checked:
+                        continue
+                    checked.add(seg_idx)
+                    lat1, lon1, lat2, lon2, brg, spd, _maj, high_art, layer, _cor, _disp = self.segments[seg_idx]
+                    if layer != edge_layer:
+                        continue
+                    if _bearing_diff_undirected(osm_bearing, brg) > 30.0:
+                        continue
+                    if point_to_segment_distance((mid_lat, mid_lon), (lat1, lon1), (lat2, lon2)) > 24.0:
+                        continue
+                    if spd > max_speed:
+                        max_speed = spd
+                    if high_art:
+                        arterial_adj = True
+        return max_speed, arterial_adj
+
+    def classify_crossing_context(self, lat, lon, edge_layer=0):
+        cx, cy = self._cell(lat, lon)
+        checked = set()
+        close_major = []
+        wide_major = []
+        max_speed = 0
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for seg_idx in self.grid.get((cx + dx, cy + dy), ()):
+                    if seg_idx in checked:
+                        continue
+                    checked.add(seg_idx)
+                    seg = self.segments[seg_idx]
+                    lat1, lon1, lat2, lon2, _brg, spd, is_major, _ha, layer, _cor, _disp = seg
+                    if layer != edge_layer:
+                        continue
+                    dist = point_to_segment_distance((lat, lon), (lat1, lon1), (lat2, lon2))
+                    if dist <= 18.0 and spd > max_speed:
+                        max_speed = spd
+                    if is_major and dist <= 42.0:
+                        wide_major.append((dist, seg))
+                        if dist <= 18.0:
+                            close_major.append((dist, seg))
+        if not close_major:
+            return 0, max_speed, []
+
+        corridors = []
+
+        def add_if_new(seg):
+            nonlocal max_speed
+            brg, spd, cor, disp = seg[4], seg[5], seg[9], seg[10]
+            already = any(
+                (cor == ec) if (cor and ec) else (_bearing_diff_undirected(brg, eb) < 35.0)
+                for ec, eb, _ in corridors
+            )
+            if not already:
+                corridors.append((cor, brg, disp))
+            if spd > max_speed:
+                max_speed = spd
+
+        close_major.sort(key=lambda item: item[0])
+        for _, seg in close_major:
+            add_if_new(seg)
+
+        wide_major.sort(key=lambda item: item[0])
+        for _, seg in wide_major:
+            if len(corridors) >= 2:
+                break
+            brg, cor = seg[4], seg[9]
+            is_distinct_cross = all(
+                ((bool(cor and ec and cor != ec) and _bearing_diff_undirected(brg, eb) >= 35.0)
+                 or ((not cor or not ec) and _bearing_diff_undirected(brg, eb) >= 35.0))
+                for ec, eb, _ in corridors
+            )
+            if is_distinct_cross:
+                add_if_new(seg)
+
+        road_names = sorted({disp for _, _, disp in corridors if disp and disp != "Unnamed Path"})
+        return min(len(corridors), 2), max_speed, road_names
+
+
+def compute_speed_modifier(infra_type, facility_type, is_four_lane, arterial_adjacent, speed_mph):
+    speed_mph = int(speed_mph or 0)
+    if speed_mph <= 0:
+        return 1.0
+    if infra_type == "sidewalk":
+        if speed_mph <= 30:
+            return 1.0
+        if speed_mph <= 35:
+            return 1.35 if arterial_adjacent else 1.20
+        if speed_mph <= 40:
+            return 2.00 if arterial_adjacent else 1.50
+        if speed_mph <= 45:
+            return 2.40 if arterial_adjacent else 1.80
+        return 2.80 if arterial_adjacent else 2.10
+    if infra_type == "sidewalk_forced":
+        if speed_mph <= 30:
+            return 0.90
+        if speed_mph <= 35:
+            return 1.00
+        if speed_mph <= 40:
+            return 1.30
+        if speed_mph <= 45:
+            return 1.55
+        return 1.80
+    if infra_type == "busy_with_lane":
+        if not is_four_lane and speed_mph <= 35:
+            if speed_mph <= 25:
+                return 0.45
+            if speed_mph <= 30:
+                return 0.55
+            return 0.70
+        if speed_mph <= 25:
+            return 0.70
+        if speed_mph <= 30:
+            return 0.80
+        if speed_mph <= 35:
+            return 0.95
+        if speed_mph <= 40:
+            return 1.35
+        if speed_mph <= 45:
+            return 1.70
+        return 2.10
+    if infra_type in {"sharrow_minor", "busy_with_sharrow", "busy_undesignated"}:
+        if facility_type in {"Protected Bike Lane", "Separated Bike Lane"}:
+            return 1.0
+        if speed_mph <= 25:
+            return 0.75
+        if speed_mph <= 30:
+            return 0.85
+        if speed_mph <= 35:
+            return 1.00
+        if speed_mph <= 40:
+            return 1.35
+        if speed_mph <= 45:
+            return 1.70
+        return 2.10
+    return 1.0
+
+
+def compute_edge_quality(edge_data):
+    """Return objective `(quality_tier, quality_color)` matching Rust `compute_edge_quality`."""
+    infra = edge_data.get("type", "residential")
+    if edge_data.get("bicycles_allowed", "Yes") == "No" or infra == "blocked":
+        return "poor", QUALITY_COLORS["poor"]
+    facility = edge_data.get("facility_type", "None")
+    stress = edge_data.get("bikestress", "None")
+    offstreet = edge_data.get("offstreet_type", "None")
+    speed_mph = int(edge_data.get("speed_mph") or 0)
+    is_four_lane = bool(edge_data.get("four_lane"))
+    arterial_adjacent = bool(edge_data.get("arterial_adjacent"))
+    crossing_major_roads = int(edge_data.get("crossing_major_roads") or 0)
+    is_protected = facility in {"Protected Bike Lane", "Separated Bike Lane"}
+
+    if infra == "crossing_unsafe":
+        tier = "poor"
+    elif infra == "crossing_safe":
+        if crossing_major_roads >= 2:
+            tier = "poor"
+        elif crossing_major_roads == 1:
+            tier = "caution"
+        elif speed_mph >= 30:
+            tier = "fair"
+        else:
+            tier = "good"
+    elif infra == "separated_path":
+        tier = "great"
+    elif infra == "residential":
+        tier = "great" if is_protected else "good"
+    elif infra == "sharrow_minor":
+        if is_protected:
+            tier = "great"
+        elif speed_mph >= 40 or is_four_lane:
+            tier = "caution"
+        else:
+            tier = "fair"
+    elif infra == "sidewalk":
+        tier = "caution" if (arterial_adjacent or speed_mph >= 40) else "fair"
+    elif infra == "sidewalk_forced":
+        tier = "poor" if speed_mph >= 45 else "caution"
+    elif infra == "busy_with_lane":
+        if is_protected:
+            tier = "great"
+        elif 0 < speed_mph <= 25 and not is_four_lane:
+            tier = "good"
+        elif 0 < speed_mph <= 35 and not is_four_lane:
+            tier = "fair"
+        elif speed_mph >= 40 or is_four_lane or stress == "High":
+            tier = "poor"
+        else:
+            tier = "caution"
+    elif infra == "busy_with_sharrow":
+        if is_protected:
+            tier = "great"
+        elif 0 < speed_mph <= 30 and not is_four_lane:
+            tier = "caution"
+        else:
+            tier = "poor"
+    elif infra == "busy_undesignated":
+        if is_protected or offstreet in OFFSTREET_TRAIL_TYPES:
+            tier = "great"
+        else:
+            tier = "poor"
+    else:
+        tier = "poor"
+    return tier, QUALITY_COLORS[tier]
+
+
+def compute_crossing_quality(crossing_type, major_road_count, max_speed_mph):
+    major_road_count = int(major_road_count or 0)
+    max_speed_mph = int(max_speed_mph or 0)
+    if crossing_type == "crosswalk":
+        tier = "poor" if (major_road_count >= 1 or max_speed_mph >= 35) else "caution"
+    elif crossing_type == "bike_signal":
+        if major_road_count >= 2:
+            tier = "caution"
+        elif major_road_count == 1:
+            tier = "fair"
+        else:
+            tier = "great"
+    else:
+        if major_road_count >= 2:
+            tier = "poor"
+        elif major_road_count == 1 and max_speed_mph >= 40:
+            tier = "caution"
+        elif major_road_count == 1:
+            tier = "fair"
+        else:
+            tier = "good"
+    return tier, QUALITY_COLORS[tier]
 
 
 def infer_osm_roadway_stress(tags, is_major_way):
@@ -2021,6 +2365,7 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
     node_to_four_lane_ways = {}
     way_orientations = {}
     node_arterial_layers = {}
+    roadway_index = RoadwaySpatialIndex(cell_size=0.001)
     
     for element in data.get("elements", []):
         if element.get("type") == "way":
@@ -2061,12 +2406,40 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                 and lanes >= 2
                 and highway in {"primary", "primary_link", "secondary", "secondary_link"}
             )
-            if (
+            is_roadway_way = highway not in NON_ROADWAY_HIGHWAYS
+            way_speed_mph = effective_roadway_speed_mph(tags) if is_roadway_way else 0
+            is_major_corridor = (
                 compute_is_major_from_tags(tags)
                 or lanes >= 4
                 or is_divided_arterial
+                or way_speed_mph >= 40
                 or highway in {"primary", "primary_link", "secondary", "secondary_link"}
+            )
+            is_high_stress_arterial = (
+                way_speed_mph >= 40
+                or (
+                    highway in {"primary", "primary_link"}
+                    and (lanes >= 4 or is_divided_arterial)
+                )
+            )
+            if is_roadway_way and (
+                is_major_corridor
+                or highway in {"primary", "primary_link", "secondary", "secondary_link", "tertiary", "tertiary_link"}
+                or way_speed_mph >= 30
             ):
+                rd_layer = _parse_osm_layer(tags)
+                disp_name = str(tags.get("name") or "").strip()
+                corridor = normalize_road_corridor_name(disp_name)
+                for idx_n in range(len(way_nodes) - 1):
+                    nu_id, nv_id = way_nodes[idx_n], way_nodes[idx_n + 1]
+                    if nu_id in nodes and nv_id in nodes:
+                        roadway_index.add_segment(
+                            nodes[nu_id]["lat"], nodes[nu_id]["lon"],
+                            nodes[nv_id]["lat"], nodes[nv_id]["lon"],
+                            way_speed_mph, is_major_corridor, is_high_stress_arterial,
+                            rd_layer, corridor, disp_name,
+                        )
+            if is_major_corridor:
                 art_layer = _parse_osm_layer(tags)
                 art_name = str(tags.get("name") or "").strip().lower()
                 for nid in way_nodes:
@@ -2111,6 +2484,7 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
             is_major_way = compute_is_major_from_tags(tags)
             way_highway = str(tags.get("highway", "")).strip().lower()
             is_roadway = way_highway not in NON_ROADWAY_HIGHWAYS
+            way_speed_mph = effective_roadway_speed_mph(tags) if is_roadway else 0
             way_layer = _parse_osm_layer(tags)
             way_grade_sep = _is_grade_separated_way(tags)
             way_surface = str(tags.get("surface") or "").strip().lower()
@@ -2198,9 +2572,30 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                                 facility_type = "On-Street Bike Lane"
                             if is_roadway and stress_level == "None":
                                 stress_level = infer_osm_roadway_stress(tags, is_major_way)
+                            is_crossing_edge = edge_infra_type in {"crossing_safe", "crossing_unsafe"}
+                            is_osm_sidewalk = edge_infra_type == "sidewalk" or str(tags.get("footway", "")).lower() == "sidewalk"
+                            edge_speed_mph = way_speed_mph
+                            arterial_adjacent = False
+                            crossing_major_roads = 0
+                            if not is_roadway and is_crossing_edge and not way_grade_sep:
+                                cmaj, cspd, _ = roadway_index.classify_crossing_context(
+                                    (nodes[u]["lat"] + nodes[v]["lat"]) * 0.5,
+                                    (nodes[u]["lon"] + nodes[v]["lon"]) * 0.5,
+                                    way_layer,
+                                )
+                                crossing_major_roads = cmaj
+                                edge_speed_mph = cspd
+                            elif not is_roadway and not is_crossing_edge and is_osm_sidewalk and not way_grade_sep:
+                                edge_speed_mph, arterial_adjacent = roadway_index.match_parallel_roadway(
+                                    nodes[u]["lat"], nodes[u]["lon"], nodes[v]["lat"], nodes[v]["lon"], way_layer
+                                )
+                            suppress_sidewalk_trail_promotion = is_osm_sidewalk and arterial_adjacent
+                            if suppress_sidewalk_trail_promotion and offstreet_type in OFFSTREET_TRAIL_TYPES:
+                                offstreet_type = "None"
                             if (
                                 not is_roadway
-                                and edge_infra_type not in {"crossing_safe", "crossing_unsafe"}
+                                and not is_crossing_edge
+                                and not suppress_sidewalk_trail_promotion
                                 and bicycles_allowed != "No"
                                 and offstreet_type in OFFSTREET_TRAIL_TYPES
                             ):
@@ -2263,6 +2658,10 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                                 bike_route_name=bike_route_name,
                                 way_id=way_id,
                                 is_major=is_major_way,
+                                four_lane=True,
+                                speed_mph=edge_speed_mph,
+                                arterial_adjacent=arterial_adjacent,
+                                crossing_major_roads=crossing_major_roads,
                                 tags=tags,
                             )
                             if direction in ("both", "forward"):
@@ -2282,25 +2681,25 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                         nid_side2 = f"{nid}_side2"
                         
                         length_crossing = 15.0
+                        cmaj, cspd, _ = roadway_index.classify_crossing_context(
+                            nodes[nid]["lat"], nodes[nid]["lon"], way_layer
+                        )
+                        crossing_major_roads = max(1, cmaj)
+                        crossing_speed_mph = max(cspd, way_speed_mph)
                         if nid in safe_crossing_nodes:
                             crossing_type = "crossing_safe"
-                            crossing_multiplier = max(
-                                MIN_EFFECTIVE_EDGE_MULTIPLIER,
-                                weights.get("crossing_safe", 1.0),
-                            )
-                            signal_wait = (
-                                ARTERIAL_SIGNAL_WAIT_METERS * 0.5
-                                if is_divided_carriageway
-                                else ARTERIAL_SIGNAL_WAIT_METERS
-                            )
-                            weight_crossing = (length_crossing + signal_wait) * crossing_multiplier
                         else:
                             crossing_type = "crossing_unsafe"
-                            crossing_multiplier = max(
-                                MIN_EFFECTIVE_EDGE_MULTIPLIER,
-                                weights.get("crossing_unsafe", 3.0),
-                            )
-                            weight_crossing = (length_crossing + 100.0) * crossing_multiplier
+                        crossing_edge_template = {
+                            "length": length_crossing,
+                            "type": crossing_type,
+                            "way_id": None,
+                            "divided_arterial_crossing": is_divided_carriageway,
+                            "crossing_major_roads": crossing_major_roads,
+                            "speed_mph": crossing_speed_mph,
+                            "tags": nodes[nid].get("tags", {}),
+                        }
+                        crossing_multiplier, weight_crossing = edge_cost_components(crossing_edge_template, weights)
                             
                         if not G.has_edge(nid_side1, nid_side2):
                             crossing_name = f"{way_name} Crossing"
@@ -2319,6 +2718,10 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                                        bike_route_name="",
                                        way_id=None,
                                        divided_arterial_crossing=is_divided_carriageway,
+                                       crossing_major_roads=crossing_major_roads,
+                                       speed_mph=crossing_speed_mph,
+                                       arterial_adjacent=False,
+                                       four_lane=False,
                                        tags=nodes[nid].get("tags", {}))
                             G.add_edge(nid_side2, nid_side1,
                                        weight=weight_crossing,
@@ -2332,6 +2735,10 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                                        bike_route_name="",
                                        way_id=None,
                                        divided_arterial_crossing=is_divided_carriageway,
+                                       crossing_major_roads=crossing_major_roads,
+                                       speed_mph=crossing_speed_mph,
+                                       arterial_adjacent=False,
+                                       four_lane=False,
                                        tags=nodes[nid].get("tags", {}))
             else:
                 # For other streets, connect to side1 or side2 if they touch a 4+ lane node
@@ -2400,9 +2807,30 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                             facility_type = "On-Street Bike Lane"
                         if is_roadway and stress_level == "None":
                             stress_level = infer_osm_roadway_stress(tags, is_major_way)
+                        is_crossing_edge = edge_infra_type in {"crossing_safe", "crossing_unsafe"}
+                        is_osm_sidewalk = edge_infra_type == "sidewalk" or str(tags.get("footway", "")).lower() == "sidewalk"
+                        edge_speed_mph = way_speed_mph
+                        arterial_adjacent = False
+                        crossing_major_roads = 0
+                        if not is_roadway and is_crossing_edge and not way_grade_sep:
+                            cmaj, cspd, _ = roadway_index.classify_crossing_context(
+                                (nodes[u]["lat"] + nodes[v]["lat"]) * 0.5,
+                                (nodes[u]["lon"] + nodes[v]["lon"]) * 0.5,
+                                way_layer,
+                            )
+                            crossing_major_roads = cmaj
+                            edge_speed_mph = cspd
+                        elif not is_roadway and not is_crossing_edge and is_osm_sidewalk and not way_grade_sep:
+                            edge_speed_mph, arterial_adjacent = roadway_index.match_parallel_roadway(
+                                nodes[u]["lat"], nodes[u]["lon"], nodes[v]["lat"], nodes[v]["lon"], way_layer
+                            )
+                        suppress_sidewalk_trail_promotion = is_osm_sidewalk and arterial_adjacent
+                        if suppress_sidewalk_trail_promotion and offstreet_type in OFFSTREET_TRAIL_TYPES:
+                            offstreet_type = "None"
                         if (
                             not is_roadway
-                            and edge_infra_type not in {"crossing_safe", "crossing_unsafe"}
+                            and not is_crossing_edge
+                            and not suppress_sidewalk_trail_promotion
                             and bicycles_allowed != "No"
                             and offstreet_type in OFFSTREET_TRAIL_TYPES
                         ):
@@ -2465,12 +2893,28 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                             bike_route_name=bike_route_name,
                             way_id=way_id,
                             is_major=is_major_way,
+                            four_lane=False,
+                            speed_mph=edge_speed_mph,
+                            arterial_adjacent=arterial_adjacent,
+                            crossing_major_roads=crossing_major_roads,
                             tags=tags,
                         )
                         if direction in ("both", "forward"):
                             G.add_edge(u_name, v_name, **dict(base_edge_attrs, grade_pct=fwd_grade, elevation_gain_m=fwd_gain))
                         if direction in ("both", "reverse"):
                             G.add_edge(v_name, u_name, **dict(base_edge_attrs, grade_pct=rev_grade, elevation_gain_m=rev_gain))
+
+    # Attach crossing context onto crossing nodes for /api/crossings Python fallback
+    for nid, ndata in nodes.items():
+        ntags = ndata.get("tags", {})
+        nhw = ntags.get("highway", "")
+        if nhw in {"crossing", "traffic_signals"} and (nid in four_lane_nodes or nid in safe_crossing_nodes):
+            cmaj, cspd, rnames = roadway_index.classify_crossing_context(ndata["lat"], ndata["lon"], 0)
+            if cmaj == 0 and nid in four_lane_nodes:
+                cmaj = 1
+            ndata["crossing_major_roads"] = cmaj
+            ndata["crossing_max_speed_mph"] = cspd
+            ndata["crossing_road_names"] = rnames
 
     # Get largest weakly connected component, then prune dead-end one-way sink/source traps
     # by taking the largest strongly connected component when a dominant SCC exists.
@@ -4379,7 +4823,12 @@ def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
         for item in tier_items:
             line = item["line"]
             surviving = (
-                _clip_line_against_grid(line, onstreet_grid, BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M)
+                _clip_line_against_grid(
+                    line,
+                    onstreet_grid,
+                    BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M,
+                    min_alignment=BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT,
+                )
                 if onstreet_grid.cells
                 else [line]
             )
@@ -4484,7 +4933,7 @@ def build_bike_routes_geojson(
     city_sidewalk_grid = _BikeRouteSpatialGrid()
     named_trail_grid = _NamedTrailSpatialGrid()
 
-    # 1. Process bike stress data (on-street network)
+    # 1. Process bike stress data (on-street network + official enhanced crossings & connectors)
     allowed_stress_types = {
         "Designated Bike Route",
         "On-Street Bike Lane",
@@ -4492,6 +4941,17 @@ def build_bike_routes_geojson(
         "Separated Bike Lane",
         "Contra Flow Bike Lane",
         "Bikeable Shoulder"
+    }
+    enhanced_crossing_stress_types = {
+        "Crossing Enhanced - Type A",
+        "Crossing Enhanced - Type B",
+        "Crossing Enhanced - Type C",
+        "Crossing Enhanced - Type D",
+        "Crossing Enhanced - Type E",
+    }
+    connector_stress_types = {
+        "Connector",
+        "Connector - On Street",
     }
     for stress_file in iter_configured_source_files(config, "stress_cache_file", "stress_cache_files"):
         if not os.path.exists(stress_file):
@@ -4502,14 +4962,24 @@ def build_bike_routes_geojson(
             for feat in stress_data.get("features", []):
                 props = feat.get("properties") or {}
                 fac_type = props.get("FACILITYTYPE")
-                if fac_type not in allowed_stress_types:
+                is_enhanced_crossing = fac_type in enhanced_crossing_stress_types
+                is_connector_stress = fac_type in connector_stress_types
+                if not is_enhanced_crossing and not is_connector_stress and fac_type not in allowed_stress_types:
                     continue
                 geom = feat.get("geometry")
                 if not geom or geom.get("type") not in ["LineString", "MultiLineString"]:
                     continue
                 priority = int(props.get("SOURCE_PRIORITY") or 20)
                 source_region = str(props.get("SOURCE_REGION") or "").strip().lower()
-                category = bike_route_display_category(fac_type)
+                if is_enhanced_crossing:
+                    category = "connectors"
+                    path_subtype = "enhanced_crossing"
+                elif is_connector_stress:
+                    category = "connectors"
+                    path_subtype = "connector"
+                else:
+                    category = bike_route_display_category(fac_type)
+                    path_subtype = ""
 
                 # Prefer clean single road-centerline bike lanes (Boulder city GIS = 10, DRCOG BFI = 12)
                 # over Broomfield's incomplete curb-edge Bike_Lanes (20), while letting Broomfield fill
@@ -4526,8 +4996,12 @@ def build_bike_routes_geojson(
                 else:
                     eff_priority = priority
 
-                name = _clean_bike_route_name(props.get("STREETNAME"), props.get("NAME"), fallback="Unnamed Street")
-                label_name = _format_bike_route_label(name)
+                name = _clean_bike_route_name(
+                    props.get("STREETNAME"),
+                    props.get("NAME"),
+                    fallback=fac_type if (is_enhanced_crossing or is_connector_stress) else "Unnamed Street",
+                )
+                label_name = "" if (is_enhanced_crossing or is_connector_stress) else _format_bike_route_label(name)
                 width_ft = _parse_bike_width_ft(props.get("WIDTH_FT"))
                 for line in bike_route_geometry_paths(geom):
                     norm_line = _normalize_bike_route_line(line)
@@ -4536,7 +5010,7 @@ def build_bike_routes_geojson(
                             "eff_priority": eff_priority,
                             "category": category,
                             "facility_type": fac_type,
-                            "path_subtype": "",
+                            "path_subtype": path_subtype,
                             "name": name,
                             "label_name": label_name,
                             "featured_route": "",
@@ -5098,9 +5572,10 @@ def compute_min_edge_multiplier(weights):
         1.0,
         float(weights.get("signed_bike_route", DEFAULT_WEIGHTS["signed_bike_route"])),
     )
+    min_speed = 0.45
     return max(
         MIN_EFFECTIVE_EDGE_MULTIPLIER,
-        min_base * min_facility * min_stress * min_offstreet * min_ebike * min_signed,
+        min_base * min_facility * min_stress * min_offstreet * min_ebike * min_signed * min_speed,
     )
 
 
@@ -5144,12 +5619,33 @@ def edge_cost_components(edge_data, weights):
     infra_type = edge_data.get("type", "residential")
     base_multiplier = weights.get(infra_type, DEFAULT_WEIGHTS.get(infra_type, 1.0))
     is_crossing = infra_type in {"crossing_safe", "crossing_unsafe"}
+    crossing_major_roads = int(edge_data.get("crossing_major_roads") or 0)
+    is_major_intersection = crossing_major_roads >= 2
+    is_major_crossing = crossing_major_roads >= 1
+    speed_mph = int(edge_data.get("speed_mph") or 0)
+    is_four_lane = bool(edge_data.get("four_lane"))
+    arterial_adjacent = bool(edge_data.get("arterial_adjacent"))
 
     if edge_data.get("bicycles_allowed", "Yes") == "No":
         multiplier = 999999.0
     elif is_crossing:
-        # Crossings must not inherit off-street trail or low-stress street discounts.
-        multiplier = max(MIN_EFFECTIVE_EDGE_MULTIPLIER, base_multiplier)
+        # Crossings must not inherit off-street trail or low-stress street discounts,
+        # and major / 2x-major intersections incur higher stress multipliers even when signalized.
+        if infra_type == "crossing_safe":
+            if is_major_intersection:
+                crossing_factor = 2.2
+            elif is_major_crossing:
+                crossing_factor = 1.75 if speed_mph >= 45 else 1.5
+            else:
+                crossing_factor = 1.0
+        else:
+            if is_major_intersection:
+                crossing_factor = 1.6
+            elif is_major_crossing:
+                crossing_factor = 1.25
+            else:
+                crossing_factor = 1.0
+        multiplier = max(MIN_EFFECTIVE_EDGE_MULTIPLIER, base_multiplier * crossing_factor)
     else:
         facility_type = edge_data.get("facility_type", "None")
         facility_modifier = facility_bonus.get(facility_type, 1.0)
@@ -5183,11 +5679,16 @@ def edge_cost_components(edge_data, weights):
             or edge_data.get("offstreet_type") in OFFSTREET_MULTIUSE_TYPES
         ):
             stress = "Low"
+        calm_bike_lane = (
+            infra_type == "busy_with_lane"
+            and not is_four_lane
+            and 0 < speed_mph <= 35
+        )
         stress_modifier = 1.0
         if stress == "Low":
             stress_modifier = weights.get("stress_low", DEFAULT_WEIGHTS["stress_low"])
         elif stress == "High":
-            stress_modifier = weights.get("stress_high", DEFAULT_WEIGHTS["stress_high"])
+            stress_modifier = 1.0 if calm_bike_lane else weights.get("stress_high", DEFAULT_WEIGHTS["stress_high"])
 
         offstreet_type = edge_data.get("offstreet_type")
         if offstreet_type in OFFSTREET_MULTIUSE_TYPES:
@@ -5202,7 +5703,18 @@ def edge_cost_components(edge_data, weights):
         ebike_modifier = weights.get("ebike_restricted", DEFAULT_WEIGHTS["ebike_restricted"]) if edge_data.get("ebike_allowed") == "No" else 1.0
         signed_network = edge_data.get("bike_route_network") or ""
         signed_modifier = weights.get("signed_bike_route", DEFAULT_WEIGHTS["signed_bike_route"]) if signed_network else 1.0
-        multiplier = base_multiplier * facility_modifier * stress_modifier * offstreet_modifier * ebike_modifier * signed_modifier
+        speed_modifier = compute_speed_modifier(
+            infra_type, facility_type, is_four_lane, arterial_adjacent, speed_mph
+        )
+        multiplier = (
+            base_multiplier
+            * facility_modifier
+            * stress_modifier
+            * offstreet_modifier
+            * ebike_modifier
+            * signed_modifier
+            * speed_modifier
+        )
         # Floor effective multiplier so stacked trail/stress bonuses cannot collapse
         # distance costs and trigger multi-mile boomerang detours around quiet streets.
         multiplier = max(MIN_EFFECTIVE_EDGE_MULTIPLIER, multiplier)
@@ -5211,18 +5723,22 @@ def edge_cost_components(edge_data, weights):
         multiplier *= compute_grade_modifier(grade_pct, hill_penalty)
 
     length = edge_data.get("length", 0.0)
+    has_explicit_way = edge_data.get("way_id") is not None
     if infra_type == "crossing_unsafe":
-        cost = (length + 100.0) * multiplier
-    elif infra_type == "crossing_safe" and edge_data.get("way_id") is None:
-        # Synthetic crossing edge across a 4+ lane / divided arterial incurs signal wait friction
-        # so grade-separated underpasses and bridges are preferred over big suburban stoplights.
-        # Divided one-way carriageways share a single signalized intersection across two ways,
-        # so each carriageway carries half of ARTERIAL_SIGNAL_WAIT_METERS (1x total).
-        signal_wait = (
-            ARTERIAL_SIGNAL_WAIT_METERS * 0.5
-            if edge_data.get("divided_arterial_crossing")
-            else ARTERIAL_SIGNAL_WAIT_METERS
-        )
+        extra = 250.0 if is_major_intersection else (150.0 if is_major_crossing else 100.0)
+        scaled_extra = extra * max(0.15, min(1.0, length / 15.0)) if has_explicit_way else extra
+        cost = (length + scaled_extra) * multiplier
+    elif infra_type == "crossing_safe":
+        if is_major_intersection:
+            base_wait = MAJOR_INTERSECTION_WAIT_METERS
+        elif is_major_crossing:
+            base_wait = MAJOR_CROSSING_WAIT_METERS
+        elif not has_explicit_way:
+            base_wait = ARTERIAL_SIGNAL_WAIT_METERS
+        else:
+            base_wait = 0.0
+        scaled_wait = base_wait * max(0.15, min(1.0, length / 15.0)) if has_explicit_way else base_wait
+        signal_wait = scaled_wait * 0.5 if edge_data.get("divided_arterial_crossing") else scaled_wait
         cost = (length + signal_wait) * multiplier
     else:
         cost = length * multiplier
@@ -5439,6 +5955,7 @@ def get_route():
                 node_u_data = graph.nodes[u]
                 node_v_data = graph.nodes[v]
                 
+                quality_tier, quality_color = compute_edge_quality(edge_data)
                 seg_dict = {
                     "leg_index": p,
                     "coords": [
@@ -5455,7 +5972,15 @@ def get_route():
                     "ebike_allowed": edge_data.get("ebike_allowed", "Yes"),
                     "grade_pct": round(float(edge_data.get("grade_pct") or 0.0), 1),
                     "elevation_gain_m": round(float(edge_data.get("elevation_gain_m") or 0.0), 1),
+                    "quality": quality_tier,
+                    "quality_color": quality_color,
                 }
+                if edge_data.get("speed_mph"):
+                    seg_dict["speed_mph"] = int(edge_data["speed_mph"])
+                if edge_data.get("arterial_adjacent"):
+                    seg_dict["arterial_adjacent"] = True
+                if edge_data.get("crossing_major_roads"):
+                    seg_dict["crossing_major_roads"] = int(edge_data["crossing_major_roads"])
                 if node_u_data.get("elevation_m") is not None:
                     seg_dict["start_elevation_m"] = round(float(node_u_data["elevation_m"]), 1)
                 if node_v_data.get("elevation_m") is not None:
@@ -5585,6 +6110,7 @@ def _compute_route_for_graph(graph, route_points, custom_weights, region_id):
             total_weight += calculated_edge_weight
             node_u_data = graph.nodes[u]
             node_v_data = graph.nodes[v]
+            quality_tier, quality_color = compute_edge_quality(edge_data)
             seg_dict = {
                 "leg_index": p,
                 "coords": [
@@ -5601,7 +6127,15 @@ def _compute_route_for_graph(graph, route_points, custom_weights, region_id):
                 "ebike_allowed": edge_data.get("ebike_allowed", "Yes"),
                 "grade_pct": round(float(edge_data.get("grade_pct") or 0.0), 1),
                 "elevation_gain_m": round(float(edge_data.get("elevation_gain_m") or 0.0), 1),
+                "quality": quality_tier,
+                "quality_color": quality_color,
             }
+            if edge_data.get("speed_mph"):
+                seg_dict["speed_mph"] = int(edge_data["speed_mph"])
+            if edge_data.get("arterial_adjacent"):
+                seg_dict["arterial_adjacent"] = True
+            if edge_data.get("crossing_major_roads"):
+                seg_dict["crossing_major_roads"] = int(edge_data["crossing_major_roads"])
             if node_u_data.get("elevation_m") is not None:
                 seg_dict["start_elevation_m"] = round(float(node_u_data["elevation_m"]), 1)
             if node_v_data.get("elevation_m") is not None:
@@ -5857,6 +6391,7 @@ def inspect_edge():
     else:
         mid_elev = None
     inspected_multiplier, _ = edge_cost_components(edge_data, DEFAULT_WEIGHTS)
+    inspected_quality, inspected_quality_color = compute_edge_quality(edge_data)
     
     response_data = {
         "name": edge_data.get("name", "Unnamed Path"),
@@ -5882,6 +6417,11 @@ def inspect_edge():
         "end_elevation_m": round(float(end_elev), 1) if end_elev is not None else None,
         "bike_route_network": edge_data.get("bike_route_network") or None,
         "bike_route_name": edge_data.get("bike_route_name") or None,
+        "quality": inspected_quality,
+        "quality_color": inspected_quality_color,
+        "speed_mph": int(edge_data.get("speed_mph") or 0),
+        "arterial_adjacent": bool(edge_data.get("arterial_adjacent")),
+        "crossing_major_roads": int(edge_data.get("crossing_major_roads") or 0),
     }
     
     return jsonify(_enrich_inspected_edge(response_data))
@@ -6244,12 +6784,21 @@ def get_crossings():
                     crossing_type = "crosswalk"
                     desc = "Unsignalized Crosswalk"
                     
+                major_road_count = int(ndata.get("crossing_major_roads") or (1 if nid in four_lane_nodes else 0))
+                max_speed_mph = int(ndata.get("crossing_max_speed_mph") or 0)
+                road_names = list(ndata.get("crossing_road_names") or [])
+                severity, quality_color = compute_crossing_quality(crossing_type, major_road_count, max_speed_mph)
                 crossings_list.append({
                     "id": nid,
                     "lat": lat,
                     "lon": lon,
                     "crossing_type": crossing_type,
                     "description": desc,
+                    "severity": severity,
+                    "quality_color": quality_color,
+                    "major_road_count": major_road_count,
+                    "max_speed_mph": max_speed_mph,
+                    "road_names": road_names,
                     "tags": tags
                 })
                 

@@ -528,14 +528,25 @@ def evaluate_scenario(sc, data):
             errs.append(f"did not head north initially: start_lat={start_lat:.5f}, probe_lat={probe_lat}")
     if "require_sheridan_crossing_north_of" in sc:
         min_cross_lat = sc["require_sheridan_crossing_north_of"]
+        sheridan_lon = -105.0531
         sheridan_crossings = [
             seg for seg in data.get("segments", [])
-            if "sheridan" in (seg.get("name") or "").lower()
-            and seg.get("type") == "crossing_safe"
-            and (seg.get("coords") or [[0.0]])[0][0] >= min_cross_lat
+            if (
+                (
+                    "sheridan" in (seg.get("name") or "").lower()
+                    and seg.get("type") == "crossing_safe"
+                    and (seg.get("coords") or [[0.0]])[0][0] >= min_cross_lat
+                )
+                or (
+                    seg.get("type") == "separated_path"
+                    and len(seg.get("coords") or []) >= 2
+                    and min(seg["coords"][0][0], seg["coords"][-1][0]) >= min_cross_lat
+                    and min(seg["coords"][0][1], seg["coords"][-1][1]) <= sheridan_lon <= max(seg["coords"][0][1], seg["coords"][-1][1])
+                )
+            )
         ]
         if not sheridan_crossings:
-            errs.append(f"missing safe Sheridan street crossing north of lat={min_cross_lat:.4f}")
+            errs.append(f"missing safe Sheridan crossing/underpass north of lat={min_cross_lat:.4f}")
     for forbidden in sc.get("forbid_street_substr", []):
         riding_forbidden = [
             seg for seg in data.get("segments", [])

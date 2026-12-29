@@ -29,6 +29,74 @@
         crosswalk: 1
     };
 
+    const SEVERITY_PRIORITY = {
+        poor: 5,
+        caution: 4,
+        fair: 3,
+        good: 2,
+        great: 1
+    };
+
+    const SEVERITY_COLORS = {
+        great: "#00e676",
+        good: "#84cc16",
+        fair: "#facc15",
+        caution: "#ff7a00",
+        poor: "#ff1744"
+    };
+
+    function inferMemberSeverity(member) {
+        const raw = String(member?.severity || "").toLowerCase();
+        if (SEVERITY_PRIORITY[raw]) return raw;
+        const type = member?.crossing_type || "crosswalk";
+        const majorCount = Number(member?.major_road_count) || 0;
+        const maxSpeed = Number(member?.max_speed_mph) || 0;
+        if (type === "crosswalk") {
+            return (majorCount >= 1 || maxSpeed >= 35) ? "poor" : "caution";
+        }
+        if (type === "bike_signal") {
+            if (majorCount >= 2) return "caution";
+            if (majorCount === 1) return "fair";
+            return "great";
+        }
+        if (majorCount >= 2) return "poor";
+        if (majorCount === 1 && maxSpeed >= 40) return "caution";
+        if (majorCount === 1) return "fair";
+        return "good";
+    }
+
+    function summarizeClusterSeverity(members) {
+        let worstSeverity = "great";
+        let worstPriority = 0;
+        let maxMajorRoadCount = 0;
+        let maxSpeedMph = 0;
+        const roadNameSet = new Set();
+        for (const member of members) {
+            const sev = inferMemberSeverity(member);
+            const prio = SEVERITY_PRIORITY[sev] || 0;
+            if (prio > worstPriority) {
+                worstPriority = prio;
+                worstSeverity = sev;
+            }
+            const mc = Number(member?.major_road_count) || 0;
+            if (mc > maxMajorRoadCount) maxMajorRoadCount = mc;
+            const spd = Number(member?.max_speed_mph) || 0;
+            if (spd > maxSpeedMph) maxSpeedMph = spd;
+            if (Array.isArray(member?.road_names)) {
+                for (const name of member.road_names) {
+                    if (name) roadNameSet.add(String(name));
+                }
+            }
+        }
+        return {
+            severity: worstSeverity,
+            quality_color: SEVERITY_COLORS[worstSeverity] || SEVERITY_COLORS.fair,
+            major_road_count: maxMajorRoadCount,
+            max_speed_mph: maxSpeedMph,
+            road_names: Array.from(roadNameSet).sort()
+        };
+    }
+
     function clamp(value, min, max) {
         return Math.min(max, Math.max(min, value));
     }
@@ -262,6 +330,7 @@
             const lat = node.sumLat / count;
             const lon = node.sumLon / count;
             const { dominantType, counts } = pickDominantCrossingType(members);
+            const sevSummary = summarizeClusterSeverity(members);
             const idList = members.map(memberSortKey).sort();
             clusters.push({
                 id: idList.join(","),
@@ -270,6 +339,11 @@
                 count,
                 isCluster: count > 1,
                 crossing_type: dominantType,
+                severity: sevSummary.severity,
+                quality_color: sevSummary.quality_color,
+                major_road_count: sevSummary.major_road_count,
+                max_speed_mph: sevSummary.max_speed_mph,
+                road_names: sevSummary.road_names,
                 counts,
                 maxSpanMeters: computeMaxSpanMeters(members),
                 members
@@ -302,6 +376,10 @@
     const api = {
         CONFIG,
         TYPE_PRIORITY,
+        SEVERITY_PRIORITY,
+        SEVERITY_COLORS,
+        inferMemberSeverity,
+        summarizeClusterSeverity,
         quantizeZoom,
         metersPerPixelAt,
         projectToWorldPixels,

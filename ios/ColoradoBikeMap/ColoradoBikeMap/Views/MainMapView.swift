@@ -2216,6 +2216,8 @@ struct MainMapView: View {
             pendingHomeCoordinate: viewModel.pendingHomeCoordinate,
             userCoordinate: locationManager.currentLocation?.coordinate,
             routeCoordinatePaths: viewModel.routeResponse?.routeCoordinatePaths ?? [],
+            styledRoutePolylines: viewModel.routeResponse?.styledRoutePolylines ?? [],
+            routeIntersectionMarkers: viewModel.activeRouteIntersectionMarkers,
             waypoints: viewModel.waypoints,
             showOfficialRoutes: viewModel.showOfficialRoutesLayer,
             isSelectingHomeLocation: viewModel.isSelectingHomeLocation,

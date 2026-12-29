@@ -1,5 +1,7 @@
 import Foundation
 import CoreLocation
+import SwiftUI
+import UIKit
 
 extension CLLocationCoordinate2D: @retroactive Equatable {
     public static func == (lhs: CLLocationCoordinate2D, rhs: CLLocationCoordinate2D) -> Bool {
@@ -229,6 +231,255 @@ struct RouteAnalyticsEventRequest: Codable {
     }
 }
 
+/// Objective 5-tier route & intersection comfort/quality classification
+/// aligned with backend `compute_edge_quality` / `compute_crossing_quality` and Web.
+enum RouteQualityTier: String, Codable, CaseIterable, Equatable {
+    case great
+    case good
+    case fair
+    case caution
+    case poor
+
+    var severityRank: Int {
+        switch self {
+        case .great: return 1
+        case .good: return 2
+        case .fair: return 3
+        case .caution: return 4
+        case .poor: return 5
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .great: return "Dedicated Path"
+        case .good: return "Quiet Street"
+        case .fair: return "Moderate"
+        case .caution: return "Caution"
+        case .poor: return "High-Stress"
+        }
+    }
+
+    var hexColor: String {
+        switch self {
+        case .great: return "#00e676"
+        case .good: return "#84cc16"
+        case .fair: return "#facc15"
+        case .caution: return "#ff7a00"
+        case .poor: return "#ff1744"
+        }
+    }
+
+    var isLightColor: Bool {
+        switch self {
+        case .great, .good, .fair: return true
+        case .caution, .poor: return false
+        }
+    }
+
+    var uiColor: UIColor {
+        switch self {
+        case .great: return UIColor(red: 0.0, green: 0.902, blue: 0.463, alpha: 1.0)
+        case .good: return UIColor(red: 0.518, green: 0.800, blue: 0.086, alpha: 1.0)
+        case .fair: return UIColor(red: 0.980, green: 0.800, blue: 0.082, alpha: 1.0)
+        case .caution: return UIColor(red: 1.0, green: 0.478, blue: 0.0, alpha: 1.0)
+        case .poor: return UIColor(red: 1.0, green: 0.090, blue: 0.267, alpha: 1.0)
+        }
+    }
+
+    var swiftUIColor: Color {
+        Color(uiColor)
+    }
+}
+
+struct StyledRoutePolyline: Equatable {
+    let coordinates: [CLLocationCoordinate2D]
+    let quality: RouteQualityTier
+
+    static func == (lhs: StyledRoutePolyline, rhs: StyledRoutePolyline) -> Bool {
+        guard lhs.quality == rhs.quality, lhs.coordinates.count == rhs.coordinates.count else {
+            return false
+        }
+        return zip(lhs.coordinates, rhs.coordinates).allSatisfy { a, b in
+            abs(a.latitude - b.latitude) < 1e-6 && abs(a.longitude - b.longitude) < 1e-6
+        }
+    }
+}
+
+struct CrossingSignal: Codable, Identifiable, Equatable {
+    let id: Int64
+    let lat: Double
+    let lon: Double
+    let crossingType: String
+    let description: String?
+    var severity: String? = nil
+    var qualityColor: String? = nil
+    var majorRoadCount: Int? = nil
+    var maxSpeedMph: Int? = nil
+    var roadNames: [String]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, lat, lon, description, severity
+        case crossingType = "crossing_type"
+        case qualityColor = "quality_color"
+        case majorRoadCount = "major_road_count"
+        case maxSpeedMph = "max_speed_mph"
+        case roadNames = "road_names"
+    }
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+
+    var resolvedQuality: RouteQualityTier {
+        if let raw = severity?.lowercased(), let tier = RouteQualityTier(rawValue: raw) {
+            return tier
+        }
+        let majorCount = majorRoadCount ?? 0
+        let speed = maxSpeedMph ?? 0
+        if crossingType == "crosswalk" {
+            return (majorCount >= 1 || speed >= 35) ? .poor : .caution
+        }
+        if crossingType == "bike_signal" {
+            if majorCount >= 2 { return .caution }
+            if majorCount == 1 { return .fair }
+            return .great
+        }
+        if majorCount >= 2 { return .poor }
+        if majorCount == 1 && speed >= 40 { return .caution }
+        if majorCount == 1 { return .fair }
+        return .good
+    }
+}
+
+/// Collapsed single icon representing a controlled intersection or crossing along an active route.
+struct RouteIntersectionMarker: Identifiable, Equatable {
+    let id: String
+    let lat: Double
+    let lon: Double
+    let crossingType: String
+    let quality: RouteQualityTier
+    let majorRoadCount: Int
+    let maxSpeedMph: Int
+    let roadNames: [String]
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+}
+
+/// Filters crossings within 40m of route vertices and collapses nearby intersection nodes (within 52m)
+/// into 1 clean marker colored by the worst severity at that intersection.
+func buildRouteIntersectionMarkers(
+    crossings: [CrossingSignal],
+    segments: [RouteSegment]
+) -> [RouteIntersectionMarker] {
+    guard !crossings.isEmpty, !segments.isEmpty else { return [] }
+
+    var routePoints: [(Double, Double)] = []
+    var minLat = Double.greatestFiniteMagnitude
+    var maxLat = -Double.greatestFiniteMagnitude
+    var minLon = Double.greatestFiniteMagnitude
+    var maxLon = -Double.greatestFiniteMagnitude
+    for seg in segments {
+        for pt in seg.coords where pt.count >= 2 {
+            let lat = pt[0]
+            let lon = pt[1]
+            routePoints.append((lat, lon))
+            minLat = min(minLat, lat)
+            maxLat = max(maxLat, lat)
+            minLon = min(minLon, lon)
+            maxLon = max(maxLon, lon)
+        }
+    }
+    guard !routePoints.isEmpty else { return [] }
+
+    let pad = 0.001
+    minLat -= pad
+    maxLat += pad
+    minLon -= pad
+    maxLon += pad
+
+    func approxMeters(_ lat1: Double, _ lon1: Double, _ lat2: Double, _ lon2: Double) -> Double {
+        let dy = (lat2 - lat1) * 111_000.0
+        let cosLat = cos(((lat1 + lat2) * 0.5) * .pi / 180.0)
+        let dx = (lon2 - lon1) * 111_000.0 * cosLat
+        return hypot(dx, dy)
+    }
+
+    var nearby: [CrossingSignal] = []
+    for c in crossings {
+        if c.lat < minLat || c.lat > maxLat || c.lon < minLon || c.lon > maxLon { continue }
+        for pt in routePoints {
+            if approxMeters(c.lat, c.lon, pt.0, pt.1) <= 40.0 {
+                nearby.append(c)
+                break
+            }
+        }
+    }
+    guard !nearby.isEmpty else { return [] }
+
+    // Deterministic centroid clustering within 52m so each intersection yields 1 single icon.
+    let sorted = nearby.sorted { $0.id < $1.id }
+    struct ClusterAcc {
+        var members: [CrossingSignal]
+        var sumLat: Double
+        var sumLon: Double
+        var lat: Double { sumLat / Double(members.count) }
+        var lon: Double { sumLon / Double(members.count) }
+    }
+
+    var clusters: [ClusterAcc] = []
+    for item in sorted {
+        if let idx = clusters.firstIndex(where: { approxMeters($0.lat, $0.lon, item.lat, item.lon) <= 52.0 }) {
+            clusters[idx].members.append(item)
+            clusters[idx].sumLat += item.lat
+            clusters[idx].sumLon += item.lon
+        } else {
+            clusters.append(ClusterAcc(members: [item], sumLat: item.lat, sumLon: item.lon))
+        }
+    }
+
+    let typePriority: [String: Int] = ["bike_signal": 3, "stop_light": 2, "crosswalk": 1]
+    return clusters.map { cluster in
+        var worstQuality: RouteQualityTier = .great
+        var maxMajor = 0
+        var maxSpeed = 0
+        var roadSet = Set<String>()
+        var counts: [String: Int] = [:]
+
+        for m in cluster.members {
+            let q = m.resolvedQuality
+            if q.severityRank > worstQuality.severityRank {
+                worstQuality = q
+            }
+            maxMajor = max(maxMajor, m.majorRoadCount ?? 0)
+            maxSpeed = max(maxSpeed, m.maxSpeedMph ?? 0)
+            for name in m.roadNames ?? [] where !name.isEmpty {
+                roadSet.insert(name)
+            }
+            counts[m.crossingType, default: 0] += 1
+        }
+
+        let dominantType = counts.max { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            return (typePriority[lhs.key] ?? 0) < (typePriority[rhs.key] ?? 0)
+        }?.key ?? "stop_light"
+
+        let idStr = cluster.members.map { String($0.id) }.sorted().joined(separator: ",")
+        return RouteIntersectionMarker(
+            id: idStr,
+            lat: cluster.lat,
+            lon: cluster.lon,
+            crossingType: dominantType,
+            quality: worstQuality,
+            majorRoadCount: maxMajor,
+            maxSpeedMph: maxSpeed,
+            roadNames: roadSet.sorted()
+        )
+    }
+}
+
 /// Represents a single styled path segment on the map.
 struct RouteSegment: Codable, Identifiable, Equatable {
     var id: String {
@@ -255,6 +506,11 @@ struct RouteSegment: Codable, Identifiable, Equatable {
     var endElevationM: Double? = nil
     var bikeRouteNetwork: String? = nil
     var bikeRouteName: String? = nil
+    var quality: String? = nil
+    var qualityColor: String? = nil
+    var speedMph: Int? = nil
+    var arterialAdjacent: Bool? = nil
+    var crossingMajorRoads: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case legIndex = "leg_index"
@@ -268,10 +524,51 @@ struct RouteSegment: Codable, Identifiable, Equatable {
         case endElevationM = "end_elevation_m"
         case bikeRouteNetwork = "bike_route_network"
         case bikeRouteName = "bike_route_name"
+        case quality
+        case qualityColor = "quality_color"
+        case speedMph = "speed_mph"
+        case arterialAdjacent = "arterial_adjacent"
+        case crossingMajorRoads = "crossing_major_roads"
     }
     
     var clCoordinates: [CLLocationCoordinate2D] {
         coords.map { CLLocationCoordinate2D(latitude: $0[0], longitude: $0[1]) }
+    }
+
+    var resolvedQualityTier: RouteQualityTier {
+        if let raw = quality?.lowercased(), let tier = RouteQualityTier(rawValue: raw) {
+            return tier
+        }
+        let speed = speedMph ?? 0
+        let majorCross = crossingMajorRoads ?? 0
+        if bicyclesAllowed == "No" || type == "blocked" || type == "crossing_unsafe" || type == "busy_undesignated" {
+            return .poor
+        }
+        switch type {
+        case "crossing_safe":
+            if majorCross >= 2 { return .poor }
+            if majorCross == 1 { return .caution }
+            return speed >= 30 ? .fair : .good
+        case "separated_path":
+            return .great
+        case "residential":
+            return .good
+        case "sharrow_minor":
+            return speed >= 40 ? .caution : .fair
+        case "sidewalk":
+            return (arterialAdjacent == true || speed >= 40) ? .caution : .fair
+        case "sidewalk_forced":
+            return speed >= 45 ? .poor : .caution
+        case "busy_with_lane":
+            if speed > 0 && speed <= 25 { return .good }
+            if speed > 0 && speed <= 35 { return .fair }
+            if speed >= 40 || bikestress == "High" { return .poor }
+            return .caution
+        case "busy_with_sharrow":
+            return (speed > 0 && speed <= 30) ? .caution : .poor
+        default:
+            return .good
+        }
     }
 }
 
@@ -361,6 +658,32 @@ struct RouteResponse: Codable, Equatable {
 
     var routeCoordinatePaths: [[CLLocationCoordinate2D]] {
         mergeRoutePaths(segments.map { $0.clCoordinates })
+    }
+
+    /// Merges consecutive contiguous route segments that share the same quality tier
+    /// into smooth polylines for quality-colored map rendering.
+    var styledRoutePolylines: [StyledRoutePolyline] {
+        var result: [StyledRoutePolyline] = []
+        let epsilon = 1e-6
+
+        for seg in segments {
+            let pts = seg.clCoordinates
+            guard pts.count >= 2 else { continue }
+            let tier = seg.resolvedQualityTier
+            if var last = result.last,
+               last.quality == tier,
+               let tail = last.coordinates.last,
+               let head = pts.first,
+               abs(tail.latitude - head.latitude) < epsilon,
+               abs(tail.longitude - head.longitude) < epsilon {
+                var merged = last.coordinates
+                merged.append(contentsOf: pts.dropFirst())
+                result[result.count - 1] = StyledRoutePolyline(coordinates: merged, quality: tier)
+            } else {
+                result.append(StyledRoutePolyline(coordinates: pts, quality: tier))
+            }
+        }
+        return result
     }
 }
 
