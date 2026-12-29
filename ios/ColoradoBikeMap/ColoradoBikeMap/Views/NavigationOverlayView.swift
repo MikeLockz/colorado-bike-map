@@ -12,9 +12,11 @@ struct NavigationOverlayView: View {
     let remainingStopsCount: Int
     let isUpdatingStops: Bool
     let isPickingStopOnMap: Bool
+    let showRecenterButton: Bool
     let onSkipNextStop: () -> Void
     let onOpenStopsSheet: () -> Void
     let onCancelMapStopPick: () -> Void
+    let onRecenter: () -> Void
     let onMuteToggle: () -> Void
     let onExit: () -> Void
 
@@ -31,6 +33,16 @@ struct NavigationOverlayView: View {
 
             Spacer()
 
+            if showRecenterButton {
+                HStack {
+                    recenterButton
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+                .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottomLeading)))
+            }
+
             if let nextStop, !isPickingStopOnMap {
                 nextStopPill(nextStop)
                     .padding(.horizontal, 16)
@@ -45,6 +57,31 @@ struct NavigationOverlayView: View {
     }
 
     // MARK: - Subviews
+
+    private var recenterButton: some View {
+        Button(action: onRecenter) {
+            HStack(spacing: 8) {
+                Image(systemName: "location.north.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.primaryMint)
+
+                Text("Re-center")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.onSurface)
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 44)
+            .background(Color.surfaceElevated.opacity(0.96))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(Color.primaryMint.opacity(0.45), lineWidth: 1.2)
+            )
+            .shadow(color: Color.black.opacity(0.35), radius: 8, x: 0, y: 3)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Re-center map on current location")
+    }
 
     private var mapStopPickingBanner: some View {
         HStack(spacing: 12) {

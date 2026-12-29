@@ -1302,6 +1302,11 @@ function onMapClick(e) {
         return;
     }
 
+    // Do not open route-planning menus on accidental taps while exploring the map in active navigation
+    if (typeof Navigation !== "undefined" && Navigation.state?.active) {
+        return;
+    }
+
     // Inspector is only available in the isolated debug surface.
     if (debugModeEnabled && (inspectModeActive || (e.originalEvent && e.originalEvent.shiftKey))) {
         inspectEdge(latlng);
