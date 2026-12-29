@@ -38,7 +38,10 @@ let lastLiveDragRequestAt = 0;
 let mapContextMenuLatLng = null;
 let plannerDragState = null;
 let allCrossings = [];
+let activeRouteCrossings = [];
+let activeRouteCrossingSegments = null;
 let activeCrossingMarkers = [];
+let renderedCrossingClusterSignature = "";
 let debugModeEnabled = false;
 let inspectModeActive = false;
 let inspectHighlightCoords = null;
@@ -892,6 +895,10 @@ function syncPlanOverlayLayerVisibility() {
         const el = marker?.getElement?.();
         if (el) el.style.display = markerDisplay;
     });
+    activeCrossingMarkers.forEach(marker => {
+        const el = marker?.getElement?.();
+        if (el) el.style.display = markerDisplay;
+    });
     if (mapNonPlanMode) {
         hideRouteDragHandle();
         hideMapContextMenu();
@@ -1201,6 +1208,8 @@ function initMap() {
     map.on("mousemove", handleMapMouseMove);
     map.on("mouseout", clearHoverFeedback);
     map.on("movestart", hideMapContextMenu);
+    map.on("zoom", () => renderActiveCrossingsForCurrentZoom());
+    map.on("zoomend", () => renderActiveCrossingsForCurrentZoom());
 
     // Touch long-press support for map context menu
     const mapCanvas = map.getCanvas();
@@ -4774,6 +4783,7 @@ function clearWaypoints() {
 
 function clearPolylines() {
     clearHoverFeedback();
+    clearActiveCrossings();
     routeSegments = [];
     activeRouteBoundsPoints = [];
     updateDynamicOverlaySource("routeCasing", "active-route-casing", EMPTY_FEATURE_COLLECTION);
@@ -6375,6 +6385,9 @@ async function loadCrossings(generation = regionSwitchGeneration) {
         if (!unifiedRoutingEnabled && (generation !== regionSwitchGeneration || regionId !== activeRegionId)) return;
         allCrossings = crossings;
         console.log(`Loaded ${allCrossings.length} crossing signals for dynamic route display.`);
+        if (activeRouteCrossingSegments && activeRouteCrossingSegments.length > 0) {
+            showCrossingsNearRoute(activeRouteCrossingSegments);
+        }
     } catch (err) {
         console.error("Failed to load crossings:", err);
     }
@@ -6448,9 +6461,14 @@ async function loadPlaygrounds(generation = regionSwitchGeneration) {
 }
 
 // Clear any crossings currently rendered on the map
-function clearActiveCrossings() {
+function clearActiveCrossings(options = {}) {
     activeCrossingMarkers.forEach(marker => removeMapMarker(marker));
     activeCrossingMarkers = [];
+    renderedCrossingClusterSignature = "";
+    if (!options.preserveRoute) {
+        activeRouteCrossings = [];
+        activeRouteCrossingSegments = null;
+    }
 }
 
 // Calculate the distance in meters between two lat/lon coordinates
@@ -6460,20 +6478,190 @@ function getLatLngDistance(lat1, lon1, lat2, lon2) {
     return Math.sqrt(dx*dx + dy*dy);
 }
 
+function getCrossingTypeMeta(type) {
+    if (type === "bike_signal") {
+        return {
+            iconClass: "fa-bicycle",
+            color: "#00e676",
+            singular: "Dedicated Bike Signal",
+            plural: "Dedicated Bike Signals",
+            shortSingular: "Bike Signal",
+            shortPlural: "Bike Signals"
+        };
+    }
+    if (type === "stop_light") {
+        return {
+            iconClass: "fa-traffic-light",
+            color: "#ffb300",
+            singular: "Signalized Crossing",
+            plural: "Signalized Crossings",
+            shortSingular: "Stop Light",
+            shortPlural: "Stop Lights"
+        };
+    }
+    return {
+        iconClass: "fa-person-walking",
+        color: "#ff1744",
+        singular: "Unsignalized Crosswalk",
+        plural: "Unsignalized Crosswalks",
+        shortSingular: "Crosswalk",
+        shortPlural: "Crosswalks"
+    };
+}
+
+function buildSingleCrossingPopup(c) {
+    let tagsHtml = "";
+    if (c.tags && Object.keys(c.tags).length > 0) {
+        tagsHtml = `<div class="popup-tags">` +
+            Object.entries(c.tags)
+                .map(([k, v]) => `<span class="popup-tag-badge"><strong>${escapeHtml(k)}</strong>: ${escapeHtml(v)}</span>`)
+                .join(" ") +
+            `</div>`;
+    }
+
+    return new maplibregl.Popup({ offset: 18 }).setHTML(`
+        <div class="crossing-popup">
+            <h3>${escapeHtml(c.description || getCrossingTypeMeta(c.crossing_type).singular)}</h3>
+            <p><strong>OSM ID:</strong> ${escapeHtml(c.id)}</p>
+            <p><strong>Coordinates:</strong> ${Number(c.lat).toFixed(6)}, ${Number(c.lon).toFixed(6)}</p>
+            ${tagsHtml}
+        </div>
+    `);
+}
+
+function buildClusterCrossingPopup(cluster) {
+    const popup = new maplibregl.Popup({ offset: 18 });
+    const container = document.createElement("div");
+    container.className = "crossing-popup crossing-cluster-popup";
+
+    const presentTypes = ["bike_signal", "stop_light", "crosswalk"].filter(t => (cluster.counts?.[t] || 0) > 0);
+    const title = presentTypes.length === 1
+        ? `${cluster.count} ${getCrossingTypeMeta(presentTypes[0]).plural}`
+        : `${cluster.count} Traffic Controls`;
+
+    const summaryPillsHtml = presentTypes.map(type => {
+        const count = cluster.counts[type];
+        const meta = getCrossingTypeMeta(type);
+        const label = count === 1 ? meta.shortSingular : meta.shortPlural;
+        return `<span class="crossing-cluster-summary-pill"><span class="crossing-cluster-dot" style="background:${meta.color};"></span>${count} ${escapeHtml(label)}</span>`;
+    }).join("");
+
+    const currentZoom = map ? map.getZoom() : ZOOM_LEVEL;
+    const expansionZoom = window.CrossingClustering?.computeExpansionZoom
+        ? window.CrossingClustering.computeExpansionZoom(cluster.members, currentZoom)
+        : null;
+    const canZoomToExpand = Number.isFinite(expansionZoom) && expansionZoom > currentZoom + 0.05;
+
+    const membersHtml = cluster.members.map(member => {
+        const meta = getCrossingTypeMeta(member.crossing_type);
+        const desc = member.description || meta.singular;
+        return `
+            <div class="crossing-cluster-member-row">
+                <span class="crossing-cluster-dot" style="background:${meta.color};"></span>
+                <span class="crossing-cluster-member-name">${escapeHtml(desc)}</span>
+                <span class="crossing-cluster-member-id">#${escapeHtml(member.id)}</span>
+            </div>
+        `;
+    }).join("");
+
+    container.innerHTML = `
+        <h3>${escapeHtml(title)}</h3>
+        <div class="crossing-cluster-summary">${summaryPillsHtml}</div>
+        ${canZoomToExpand
+            ? `<button type="button" class="crossing-cluster-zoom-btn"><i class="fa-solid fa-magnifying-glass-plus"></i> Zoom in to view individually</button>`
+            : `<p class="crossing-cluster-note">Grouped at the same intersection.</p>`}
+        <div class="crossing-cluster-member-list">${membersHtml}</div>
+    `;
+
+    const zoomBtn = container.querySelector(".crossing-cluster-zoom-btn");
+    if (zoomBtn && canZoomToExpand && map) {
+        zoomBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            popup.remove();
+            map.easeTo({
+                center: [cluster.lon, cluster.lat],
+                zoom: expansionZoom,
+                duration: 450
+            });
+        });
+    }
+
+    popup.setDOMContent(container);
+    return popup;
+}
+
+function renderActiveCrossingsForCurrentZoom(options = {}) {
+    if (!map || activeRouteCrossings.length === 0) {
+        if (activeCrossingMarkers.length > 0) {
+            clearActiveCrossings({ preserveRoute: true });
+        }
+        return;
+    }
+
+    const zoom = map.getZoom();
+    let clusters;
+    let signature;
+    if (window.CrossingClustering?.clusterCrossings) {
+        clusters = window.CrossingClustering.clusterCrossings(activeRouteCrossings, zoom, { quantize: true });
+        signature = window.CrossingClustering.computeClustersSignature(clusters);
+    } else {
+        clusters = activeRouteCrossings.map(c => ({
+            id: String(c.id),
+            lat: c.lat,
+            lon: c.lon,
+            count: 1,
+            isCluster: false,
+            crossing_type: c.crossing_type,
+            counts: { [c.crossing_type || "crosswalk"]: 1 },
+            maxSpanMeters: 0,
+            members: [c]
+        }));
+        signature = clusters.map(c => c.id).join("|");
+    }
+
+    if (!options.force && signature === renderedCrossingClusterSignature) {
+        return;
+    }
+
+    clearActiveCrossings({ preserveRoute: true });
+    renderedCrossingClusterSignature = signature;
+
+    clusters.forEach(cluster => {
+        const el = createCrossingIcon(cluster.crossing_type, cluster.count, cluster);
+        if (mapNonPlanMode) {
+            el.style.display = "none";
+        }
+        const popup = cluster.isCluster
+            ? buildClusterCrossingPopup(cluster)
+            : buildSingleCrossingPopup(cluster.members[0]);
+        const marker = new maplibregl.Marker({
+            element: el,
+            anchor: "center"
+        })
+            .setLngLat([cluster.lon, cluster.lat])
+            .setPopup(popup)
+            .addTo(map);
+
+        activeCrossingMarkers.push(marker);
+    });
+}
+
 // Filter and render crossings that are on or near the current route path
 function showCrossingsNearRoute(segments) {
     clearActiveCrossings();
-    
+    activeRouteCrossingSegments = Array.isArray(segments) ? segments : null;
+    if (!activeRouteCrossingSegments || activeRouteCrossingSegments.length === 0) return;
+
     // Collect all vertex coordinates of the route
     const routePoints = [];
-    segments.forEach(seg => {
+    activeRouteCrossingSegments.forEach(seg => {
         if (seg.coords) {
             seg.coords.forEach(pt => {
                 routePoints.push(pt);
             });
         }
     });
-    
+
     if (routePoints.length === 0) return;
 
     // Fast bounding-box pre-filter (~100m padding) before per-vertex distance checks
@@ -6487,67 +6675,41 @@ function showCrossingsNearRoute(segments) {
     const pad = 0.001;
     minLat -= pad; maxLat += pad; minLon -= pad; maxLon += pad;
 
-    // Render crossings within 40 meters of any route point
+    // Collect crossings within 40 meters of any route point; render clustered for the current zoom
+    const nearby = [];
     allCrossings.forEach(c => {
         if (c.lat < minLat || c.lat > maxLat || c.lon < minLon || c.lon > maxLon) return;
-        let isNear = false;
         for (const pt of routePoints) {
             const dist = getLatLngDistance(c.lat, c.lon, pt[0], pt[1]);
             if (dist <= 40.0) {
-                isNear = true;
+                nearby.push(c);
                 break;
             }
         }
-        
-        if (isNear) {
-            let tagsHtml = "";
-            if (c.tags) {
-                tagsHtml = `<div class="popup-tags">` + 
-                    Object.entries(c.tags)
-                        .map(([k, v]) => `<span class="popup-tag-badge"><strong>${k}</strong>: ${v}</span>`)
-                        .join(" ") + 
-                    `</div>`;
-            }
-
-            const popup = new maplibregl.Popup({ offset: 18 }).setHTML(`
-                <div class="crossing-popup">
-                    <h3>${c.description}</h3>
-                    <p><strong>OSM ID:</strong> ${c.id}</p>
-                    <p><strong>Coordinates:</strong> ${c.lat.toFixed(6)}, ${c.lon.toFixed(6)}</p>
-                    ${tagsHtml}
-                </div>
-            `);
-            const marker = new maplibregl.Marker({
-                element: createCrossingIcon(c.crossing_type),
-                anchor: "center"
-            })
-                .setLngLat([c.lon, c.lat])
-                .setPopup(popup)
-                .addTo(map);
-            
-            activeCrossingMarkers.push(marker);
-        }
     });
+
+    activeRouteCrossings = nearby;
+    renderActiveCrossingsForCurrentZoom({ force: true });
 }
 
-function createCrossingIcon(type) {
-    let iconClass, color;
-    if (type === "bike_signal") {
-        iconClass = "fa-bicycle";
-        color = "#00e676"; // Emerald green
-    } else if (type === "stop_light") {
-        iconClass = "fa-traffic-light";
-        color = "#ffb300"; // Yellow/Amber
-    } else {
-        iconClass = "fa-person-walking";
-        color = "#ff1744"; // Red/Coral warning
-    }
-    
+function createCrossingIcon(type, count = 1, cluster = null) {
+    const meta = getCrossingTypeMeta(type);
+    const isCluster = count > 1;
+    const badgeHtml = isCluster
+        ? `<span class="crossing-cluster-badge" aria-hidden="true">${count > 99 ? "99+" : count}</span>`
+        : "";
+    const label = isCluster
+        ? `${count} traffic controls — click or zoom in to separate`
+        : (cluster?.members?.[0]?.description || meta.singular);
+
     const el = document.createElement("div");
-    el.className = "crossing-marker-icon";
+    el.className = isCluster ? "crossing-marker-icon crossing-marker-cluster" : "crossing-marker-icon";
+    el.setAttribute("title", label);
+    el.setAttribute("aria-label", label);
     el.innerHTML = `
-        <div class="crossing-icon-wrapper" style="background-color: ${color};">
-            <i class="fa-solid ${iconClass} crossing-fa-icon"></i>
+        <div class="crossing-icon-wrapper" style="background-color: ${meta.color};">
+            <i class="fa-solid ${meta.iconClass} crossing-fa-icon"></i>
+            ${badgeHtml}
         </div>
     `;
     return el;
