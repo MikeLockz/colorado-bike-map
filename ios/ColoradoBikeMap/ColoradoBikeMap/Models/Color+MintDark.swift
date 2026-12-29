@@ -96,6 +96,28 @@ enum BikeRouteDesignation: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Formats the inspected facility subtitle, preserving physical infrastructure
+    /// alongside featured Regional Spine / Official Loop designations.
+    func inspectionLabel(rawFacilityType: String?) -> String {
+        let trimmed = rawFacilityType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch self {
+        case .regionalSpine:
+            if trimmed.isEmpty || trimmed.localizedCaseInsensitiveContains("regional spine") {
+                return defaultFacilityLabel
+            }
+            return "Regional Spine · \(trimmed)"
+        case .officialLoop:
+            if trimmed.isEmpty || trimmed.localizedCaseInsensitiveContains("loop") {
+                return defaultFacilityLabel
+            }
+            return "Official Loop · \(trimmed)"
+        case .sharrow:
+            return defaultFacilityLabel
+        default:
+            return trimmed.isEmpty ? defaultFacilityLabel : trimmed
+        }
+    }
+
     var swatchStyle: SwatchStyle {
         switch self {
         case .regionalSpine: return .spineGlow

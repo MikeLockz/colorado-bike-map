@@ -413,12 +413,10 @@ struct MapLibreMapView: UIViewRepresentable {
                 let category = designation?.rawValue ?? rawCategory
                 let rawFacility = (attrs["FACILITYTYPE"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let facility: String
-                if onroadSubtype == "sharrow" {
-                    facility = "Shared Lane (Sharrow)"
+                if let designation {
+                    facility = designation.inspectionLabel(rawFacilityType: rawFacility)
                 } else if let rawFacility, !rawFacility.isEmpty {
                     facility = rawFacility
-                } else if let designation {
-                    facility = designation.defaultFacilityLabel
                 } else {
                     facility = "Bike Route"
                 }

@@ -803,6 +803,13 @@ struct ColoradoBikeMapTests {
             featuredRoute: nil,
             featuredTier: nil
         ) == .connector)
+
+        // Inspection labels preserve physical facility type alongside featured tier designations
+        #expect(BikeRouteDesignation.regionalSpine.inspectionLabel(rawFacilityType: "Multi-Use Path") == "Regional Spine · Multi-Use Path")
+        #expect(BikeRouteDesignation.regionalSpine.inspectionLabel(rawFacilityType: "") == "Regional Spine Trail")
+        #expect(BikeRouteDesignation.officialLoop.inspectionLabel(rawFacilityType: "Multi-Use Path") == "Official Loop · Multi-Use Path")
+        #expect(BikeRouteDesignation.sharrow.inspectionLabel(rawFacilityType: "Designated Bike Route") == "Shared Lane (Sharrow)")
+        #expect(BikeRouteDesignation.multiUsePath.inspectionLabel(rawFacilityType: "Multi-Use Path") == "Multi-Use Path")
     }
 
 }

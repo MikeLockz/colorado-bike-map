@@ -242,31 +242,58 @@ function summarizeRouteSegments(segments = []) {
     return { segment_type_counts: typeCounts };
 }
 
-const OFFICIAL_ROUTE_COLORS = {
-    featured_spine: "#22d3ee",
-    featured_loop: "#f59e0b",
-    paths: "#2dd4bf",
-    sidepath: "#7fa9a0",
-    soft: "#e2b07e",
-    protected: "#818cf8",
-    lanes: "#38bdf8",
-    sharrow: "#a78bfa",
-    designated: "#c084fc",
-    connectors: "#94a3b8",
-    other: "#94a3b8",
-    "Multi-Use Path": "#2dd4bf",
-    "Bike Park Path": "#2dd4bf",
-    "Sidepath": "#7fa9a0",
-    "Sidewalk": "#7fa9a0",
-    "Soft Surface Trail": "#e2b07e",
-    "Protected Bike Lane": "#818cf8",
-    "Separated Bike Lane": "#818cf8",
-    "Contra Flow Bike Lane": "#818cf8",
-    "On-Street Bike Lane": "#38bdf8",
-    "Shared Lane (Sharrow)": "#a78bfa",
-    "Designated Bike Route": "#c084fc",
-    "Bikeable Shoulder": "#94a3b8"
+const OFFICIAL_ROUTE_PALETTE = {
+    dark: {
+        featured_spine: "#22d3ee",
+        featured_loop: "#f59e0b",
+        paths: "#2dd4bf",
+        sidepath: "#7fa9a0",
+        soft: "#e2b07e",
+        protected: "#818cf8",
+        lanes: "#38bdf8",
+        sharrow: "#a78bfa",
+        designated: "#c084fc",
+        connectors: "#94a3b8",
+        other: "#94a3b8",
+    },
+    daylight: {
+        featured_spine: "#0369a1",
+        featured_loop: "#d97706",
+        paths: "#0d9488",
+        sidepath: "#58938a",
+        soft: "#b45309",
+        protected: "#4f46e5",
+        lanes: "#0284c7",
+        sharrow: "#8b5cf6",
+        designated: "#7c3aed",
+        connectors: "#475569",
+        other: "#475569",
+    },
 };
+
+function resolveBikeRouteDesignationKey(props) {
+    const featuredRoute = (props?.featured_route || "").trim();
+    if (featuredRoute) {
+        const tier = (props?.featured_tier || "").trim().toLowerCase();
+        return tier === "loop" ? "featured_loop" : "featured_spine";
+    }
+    const onroadSubtype = (props?.onroad_subtype || "").trim().toLowerCase();
+    if (onroadSubtype === "sharrow") return "sharrow";
+    const rawCat = (props?.route_category || "").trim().toLowerCase();
+    const pathSubtype = (props?.path_subtype || "").trim().toLowerCase();
+    if (rawCat === "paths") {
+        if (pathSubtype === "sidepath") return "sidepath";
+        if (pathSubtype === "soft") return "soft";
+        return "paths";
+    }
+    return rawCat || "other";
+}
+
+function getOfficialRouteColor(props, theme = currentMapTheme) {
+    const palette = theme === "daylight" ? OFFICIAL_ROUTE_PALETTE.daylight : OFFICIAL_ROUTE_PALETTE.dark;
+    const key = resolveBikeRouteDesignationKey(props);
+    return palette[key] || palette.other;
+}
 
 // Infrastructure type to color mapping
 const INFRA_COLORS = {
@@ -984,13 +1011,27 @@ function initMapThemeControls() {
 
 function formatBikeRouteTooltipHtml(props) {
     const rawName = (props?.name || "Official Bike Route").trim();
-    const subtype = (props?.onroad_subtype || "").trim().toLowerCase();
-    const rawType = subtype === "sharrow"
-        ? "Shared Lane (Sharrow)"
-        : (props?.FACILITYTYPE || props?.route_category || "Bike Route")
-            .replace(/_/g, " ")
-            .replace(/\b\w/g, (c) => c.toUpperCase());
-    return `<strong>${escapeHtml(rawName)}</strong><br>Designation: ${escapeHtml(rawType)}`;
+    const designationKey = resolveBikeRouteDesignationKey(props);
+    const dotColor = getOfficialRouteColor(props, currentMapTheme);
+    const baseFacility = (props?.FACILITYTYPE || props?.route_category || "Bike Route")
+        .replace(/_/g, " ")
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+    let rawType = baseFacility;
+    if (designationKey === "sharrow") {
+        rawType = "Shared Lane (Sharrow)";
+    } else if (designationKey === "featured_spine") {
+        rawType = baseFacility && !baseFacility.toLowerCase().includes("regional spine")
+            ? `Regional Spine · ${baseFacility}`
+            : "Regional Spine Trail";
+    } else if (designationKey === "featured_loop") {
+        rawType = baseFacility && !baseFacility.toLowerCase().includes("loop")
+            ? `Official Loop · ${baseFacility}`
+            : "Official Bike Loop";
+    } else if (designationKey === "connectors" && !props?.FACILITYTYPE) {
+        rawType = "Trail / Crosswalk Connector";
+    }
+    const dotStyle = `display:inline-block;width:8px;height:8px;border-radius:50%;background:${dotColor};margin-right:6px;vertical-align:middle`;
+    return `<span style="${dotStyle}"></span><strong>${escapeHtml(rawName)}</strong><br>Designation: ${escapeHtml(rawType)}`;
 }
 
 function getInteractiveQueryLayers(candidates) {
