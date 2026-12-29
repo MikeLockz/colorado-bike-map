@@ -44,6 +44,7 @@ struct MainMapView: View {
     @State private var endRowBottomY: CGFloat = 0
     @State private var inspectedBikeRoute: InspectedBikeRoute? = nil
     @State private var cameraThrottle = NavigationCameraThrottle()
+    @State private var navCameraFollowState = NavigationCameraFollowState()
     @State private var showSaveRouteAlert: Bool = false
     @State private var saveRouteNameInput: String = ""
     @State private var shareSheetItem: ShareURLItem? = nil
@@ -147,6 +148,10 @@ struct MainMapView: View {
                     remainingStopsCount: navigationManager.remainingNamedStopCount,
                     isUpdatingStops: navigationManager.isUpdatingStops,
                     isPickingStopOnMap: mapSelectionMode == .navNextStop,
+                    showRecenterButton: navCameraFollowState.shouldShowRecenterButton(
+                        isNavigationActive: navigationManager.isActive,
+                        isPickingStopOnMap: mapSelectionMode == .navNextStop
+                    ),
                     onSkipNextStop: {
                         Task {
                             _ = await navigationManager.skipNextNamedStop(from: locationManager.currentLocation)
@@ -161,6 +166,7 @@ struct MainMapView: View {
                             mapSelectionMode = nil
                         }
                     },
+                    onRecenter: recenterNavigationCamera,
                     onMuteToggle: { navigationManager.toggleMute() },
                     onExit: stopNavigation
                 )
@@ -245,7 +251,7 @@ struct MainMapView: View {
                     
                     if navigationManager.isActive {
                         navigationManager.updateLocation(loc)
-                        if scenePhase == .active && mapSelectionMode != .navNextStop {
+                        if scenePhase == .active && mapSelectionMode != .navNextStop && navCameraFollowState.isFollowing {
                             updateCameraHeading(loc)
                         }
                     }
@@ -263,7 +269,9 @@ struct MainMapView: View {
             }
         }
         .onChange(of: viewModel.activeRegionId) { _, _ in
-            centerMapOnActiveRegion()
+            if !navigationManager.isActive {
+                centerMapOnActiveRegion()
+            }
         }
         .onChange(of: viewModel.startLocation) { _, newLoc in
             DispatchQueue.main.async {
@@ -369,7 +377,7 @@ struct MainMapView: View {
         .onChange(of: scenePhase) { _, newPhase in
             let isActiveScene = newPhase == .active
             locationManager.setAppForeground(isActiveScene)
-            if isActiveScene, navigationManager.isActive, let loc = locationManager.currentLocation {
+            if isActiveScene, navigationManager.isActive, navCameraFollowState.isFollowing, let loc = locationManager.currentLocation {
                 updateCameraHeading(loc)
             }
         }
@@ -641,10 +649,14 @@ struct MainMapView: View {
         )
         isNavigationActive = navigationManager.isActive
         cameraThrottle.reset()
+        navCameraFollowState.beginNavigation()
         inspectedBikeRoute = nil
         locationManager.setTrackingMode(navigationManager.isActive ? .navigation : .browsing)
         locationManager.setBackgroundNavigationEnabled(navigationManager.isActive)
         locationManager.startUpdating()
+        if let loc = locationManager.currentLocation {
+            updateCameraHeading(loc, force: true)
+        }
     }
 
     private func stopNavigation() {
@@ -657,6 +669,7 @@ struct MainMapView: View {
         }
         navigationManager.stop()
         cameraThrottle.reset()
+        navCameraFollowState.endNavigation()
         isNavigationActive = navigationManager.isActive
         locationManager.setTrackingMode(.browsing)
         locationManager.setBackgroundNavigationEnabled(false)
@@ -686,10 +699,44 @@ struct MainMapView: View {
         }
     }
 
-    private func updateCameraHeading(_ location: CLLocation) {
+    private func handleNavigationUserCameraGesture(forRevision revision: Int) {
+        guard navigationManager.isActive, navCameraFollowState.isFollowing else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            navCameraFollowState.handleUserCameraGesture(forRevision: revision)
+        }
+    }
+
+    private func recenterNavigationCamera() {
+        guard navigationManager.isActive else { return }
+        let feedback = UIImpactFeedbackGenerator(style: .light)
+        feedback.impactOccurred()
+        cameraThrottle.reset()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            navCameraFollowState.recenter()
+        }
+        if let loc = locationManager.currentLocation {
+            updateCameraHeading(loc, force: true)
+        } else if let fallback = viewModel.routeResponse?.continuousCoordinates.first ?? viewModel.startLocation {
+            cameraPosition = .camera(
+                MapCamera(
+                    centerCoordinate: fallback,
+                    distance: 350,
+                    heading: 0.0,
+                    pitch: 0.0
+                )
+            )
+        }
+    }
+
+    private func updateCameraHeading(_ location: CLLocation, force: Bool = false) {
         let computedHeading = calculateCameraHeading(for: location)
-        guard cameraThrottle.shouldUpdate(location: location, heading: computedHeading) else {
-            return
+        if !force {
+            guard cameraThrottle.shouldUpdate(location: location, heading: computedHeading) else {
+                return
+            }
+        } else {
+            cameraThrottle.reset()
+            _ = cameraThrottle.shouldUpdate(location: location, heading: computedHeading)
         }
         // Flat 2D camera (pitch = 0) to conserve GPU/battery during active navigation
         cameraPosition = .camera(
@@ -2131,6 +2178,7 @@ struct MainMapView: View {
             cameraPosition: $cameraPosition,
             styleURL: viewModel.mapStyleURL,
             styleReloadNonce: viewModel.mapStyleReloadNonce,
+            cameraForceApplyNonce: navCameraFollowState.recenterRevision,
             mapTheme: viewModel.mapTheme,
             isNavigationActive: navigationManager.isActive,
             startLocation: viewModel.startLocation,
@@ -2182,7 +2230,8 @@ struct MainMapView: View {
             },
             onHomeDragChanged: { coordinate in
                 viewModel.updatePendingHomeLocation(coordinate)
-            }
+            },
+            onUserCameraGesture: handleNavigationUserCameraGesture
         )
     }
     

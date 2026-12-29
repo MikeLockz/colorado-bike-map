@@ -9,6 +9,7 @@ import Testing
 import Foundation
 import SwiftData
 import CoreLocation
+import MapLibre
 @testable import ColoradoBikeMap
 
 struct ColoradoBikeMapTests {
@@ -230,6 +231,59 @@ struct ColoradoBikeMapTests {
 
         // Wrap-around heading delta helper check
         #expect(abs(NavigationCameraThrottle.shortestHeadingDelta(from: 358, to: 2) - 4.0) < 1e-6)
+    }
+
+    @Test func navigationCameraFollowStatePausesOnUserGestureAndRecenters() {
+        var follow = NavigationCameraFollowState()
+        #expect(follow.isFollowing == true)
+        #expect(follow.shouldShowRecenterButton(isNavigationActive: true, isPickingStopOnMap: false) == false)
+
+        follow.beginNavigation()
+        let initialRev = follow.recenterRevision
+        #expect(follow.isFollowing == true)
+
+        // User drags or pinches map during active navigation -> follow pauses & Re-center shows
+        follow.handleUserCameraGesture()
+        #expect(follow.isFollowing == false)
+        #expect(follow.shouldShowRecenterButton(isNavigationActive: true, isPickingStopOnMap: false) == true)
+
+        // Re-center stays hidden during map stop-picking or when nav is inactive
+        #expect(follow.shouldShowRecenterButton(isNavigationActive: true, isPickingStopOnMap: true) == false)
+        #expect(follow.shouldShowRecenterButton(isNavigationActive: false, isPickingStopOnMap: false) == false)
+
+        // Tapping Re-center resumes follow, bumps revision, and hides the button
+        follow.recenter()
+        #expect(follow.isFollowing == true)
+        #expect(follow.recenterRevision == initialRev + 1)
+        #expect(follow.shouldShowRecenterButton(isNavigationActive: true, isPickingStopOnMap: false) == false)
+
+        // A stale queued gesture callback from before Re-center must NOT pause follow again
+        follow.handleUserCameraGesture(forRevision: initialRev)
+        #expect(follow.isFollowing == true)
+        #expect(follow.shouldShowRecenterButton(isNavigationActive: true, isPickingStopOnMap: false) == false)
+
+        // A fresh gesture matching the current revision DOES pause follow
+        follow.handleUserCameraGesture(forRevision: follow.recenterRevision)
+        #expect(follow.isFollowing == false)
+
+        // Ending navigation resets follow state for the next session
+        follow.endNavigation()
+        #expect(follow.isFollowing == true)
+    }
+
+    @Test func mapLibreUserInteractionCameraReasonsClassifyGesturesVsProgrammatic() {
+        #expect(MapLibreMapView.isUserInteractionCameraReason(.gesturePan) == true)
+        #expect(MapLibreMapView.isUserInteractionCameraReason(.gesturePinch) == true)
+        #expect(MapLibreMapView.isUserInteractionCameraReason(.gestureRotate) == true)
+        #expect(MapLibreMapView.isUserInteractionCameraReason(.gestureZoomIn) == true)
+        #expect(MapLibreMapView.isUserInteractionCameraReason(.gestureZoomOut) == true)
+        #expect(MapLibreMapView.isUserInteractionCameraReason(.gestureOneFingerZoom) == true)
+        #expect(MapLibreMapView.isUserInteractionCameraReason(.resetNorth) == true)
+        #expect(MapLibreMapView.isUserInteractionCameraReason([.programmatic, .resetNorth]) == true)
+
+        #expect(MapLibreMapView.isUserInteractionCameraReason([]) == false)
+        #expect(MapLibreMapView.isUserInteractionCameraReason(.programmatic) == false)
+        #expect(MapLibreMapView.isUserInteractionCameraReason(.transitionCancelled) == false)
     }
 
     @MainActor @Test func offlineMapManagerEnforcesOpenFreeMapPolicyLimits() {

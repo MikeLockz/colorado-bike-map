@@ -71,6 +71,38 @@ struct NavigationCameraThrottle {
     }
 }
 
+/// Tracks whether the active-navigation camera is auto-following the rider or
+/// paused for free-pan / zoom exploration (Google Maps style).
+struct NavigationCameraFollowState: Equatable {
+    private(set) var isFollowing: Bool = true
+    private(set) var recenterRevision: Int = 0
+
+    func shouldShowRecenterButton(isNavigationActive: Bool, isPickingStopOnMap: Bool) -> Bool {
+        isNavigationActive && !isFollowing && !isPickingStopOnMap
+    }
+
+    mutating func beginNavigation() {
+        isFollowing = true
+        recenterRevision &+= 1
+    }
+
+    mutating func endNavigation() {
+        isFollowing = true
+    }
+
+    mutating func handleUserCameraGesture(forRevision revision: Int? = nil) {
+        if let revision, revision != recenterRevision {
+            return
+        }
+        isFollowing = false
+    }
+
+    mutating func recenter() {
+        isFollowing = true
+        recenterRevision &+= 1
+    }
+}
+
 private enum MapLibreAnnotationKind: Equatable {
     case start
     case destination
@@ -244,10 +276,26 @@ struct MapLibreMapView: UIViewRepresentable {
         "bike-routes-labels"
     ]
 
+    static let userInteractionCameraReasons: MLNCameraChangeReason = [
+        .gesturePan,
+        .gesturePinch,
+        .gestureRotate,
+        .gestureZoomIn,
+        .gestureZoomOut,
+        .gestureOneFingerZoom,
+        .gestureTilt,
+        .resetNorth
+    ]
+
+    static func isUserInteractionCameraReason(_ reason: MLNCameraChangeReason) -> Bool {
+        !reason.intersection(userInteractionCameraReasons).isEmpty
+    }
+
     @Binding var cameraPosition: MapCameraPosition
 
     let styleURL: URL
     var styleReloadNonce: Int = 0
+    var cameraForceApplyNonce: Int = 0
     let mapTheme: MapTheme
     let isNavigationActive: Bool
     let startLocation: CLLocationCoordinate2D?
@@ -271,6 +319,7 @@ struct MapLibreMapView: UIViewRepresentable {
     let onEndDragChanged: (CLLocationCoordinate2D) -> Void
     let onEndDragEnded: (CLLocationCoordinate2D) -> Void
     let onHomeDragChanged: (CLLocationCoordinate2D) -> Void
+    var onUserCameraGesture: (Int) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -309,6 +358,7 @@ struct MapLibreMapView: UIViewRepresentable {
 
         context.coordinator.lastAppliedStyleURL = styleURL
         context.coordinator.lastStyleReloadNonce = styleReloadNonce
+        context.coordinator.lastCameraForceApplyNonce = cameraForceApplyNonce
         context.coordinator.applyCamera(cameraPosition, to: mapView, animated: false)
         return mapView
     }
@@ -334,7 +384,9 @@ struct MapLibreMapView: UIViewRepresentable {
             mapView.reloadStyle(nil)
         }
 
-        context.coordinator.applyCamera(cameraPosition, to: mapView, animated: true)
+        let forceCameraApply = context.coordinator.lastCameraForceApplyNonce != cameraForceApplyNonce
+        context.coordinator.lastCameraForceApplyNonce = cameraForceApplyNonce
+        context.coordinator.applyCamera(cameraPosition, to: mapView, animated: true, force: forceCameraApply)
         context.coordinator.updateAnnotations(on: mapView)
         if let style = mapView.style, context.coordinator.styleLoaded {
             context.coordinator.syncBikeRoutesVisibility(in: style)
@@ -346,9 +398,11 @@ struct MapLibreMapView: UIViewRepresentable {
         var parent: MapLibreMapView
         var lastAppliedStyleURL: URL?
         var lastStyleReloadNonce: Int = 0
+        var lastCameraForceApplyNonce: Int = 0
         var styleLoaded = false
 
         private var isApplyingCamera = false
+        private var isUserCameraGestureActive = false
         private var isActivelyDraggingAnnotation = false
         private var lastCameraSignature: String?
         private var lastPinSignature: String?
@@ -464,7 +518,23 @@ struct MapLibreMapView: UIViewRepresentable {
             updateAnnotations(on: mapView)
         }
 
-        func mapView(_ mapView: MLNMapView, regionDidChangeAnimated animated: Bool) {
+        func mapView(_ mapView: MLNMapView, regionWillChangeWith reason: MLNCameraChangeReason, animated: Bool) {
+            let isUserGesture = MapLibreMapView.isUserInteractionCameraReason(reason)
+            if isUserGesture && !isApplyingCamera && !reason.contains(.transitionCancelled) {
+                isUserCameraGestureActive = true
+                if parent.isNavigationActive {
+                    let gestureRevision = parent.cameraForceApplyNonce
+                    let callback = parent.onUserCameraGesture
+                    DispatchQueue.main.async {
+                        callback(gestureRevision)
+                    }
+                }
+            }
+        }
+
+        func mapView(_ mapView: MLNMapView, regionDidChangeWith reason: MLNCameraChangeReason, animated: Bool) {
+            isUserCameraGestureActive = false
+
             guard !isApplyingCamera else { return }
             let cam = mapView.camera
             lastCameraSignature = String(
@@ -544,9 +614,15 @@ struct MapLibreMapView: UIViewRepresentable {
 
         // MARK: - Camera
 
-        func applyCamera(_ position: MapCameraPosition, to mapView: MLNMapView, animated: Bool) {
+        func applyCamera(_ position: MapCameraPosition, to mapView: MLNMapView, animated: Bool, force: Bool = false) {
+            if isUserCameraGestureActive && !force {
+                return
+            }
             let signature = cameraSignature(for: position)
-            guard signature != lastCameraSignature else { return }
+            guard force || signature != lastCameraSignature else { return }
+            if force {
+                isUserCameraGestureActive = false
+            }
             lastCameraSignature = signature
             isApplyingCamera = true
             defer { isApplyingCamera = false }
