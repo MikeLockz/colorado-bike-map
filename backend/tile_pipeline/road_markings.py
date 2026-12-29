@@ -83,6 +83,8 @@ _MARKED_CROSSING_VALUES = frozenset({
 _BIKE_CROSSING_MARKINGS = frozenset({"surface", "pictograms", "dashes"})
 _BIKE_POSITIVE_VALUES = frozenset({"yes", "designated"})
 _LANE_WIDTH_DEFAULT_M = 3.25
+_ANCHOR_LANE_WIDTH_M = 3.45
+_FLARE_LANE_WIDTH_M = 3.85
 _MIN_LANE_WIDTH_M = 2.25
 _MAX_LANE_WIDTH_M = 4.5
 _CURB_GUTTER_M = 0.35
@@ -885,18 +887,59 @@ def build_road_markings_features(
 
         med_r = float(median(curb_r))
         med_l = float(median(curb_l))
+        span_r = max(curb_r) - min(curb_r) if curb_r else 0.0
+        span_l = max(curb_l) - min(curb_l) if curb_l else 0.0
         right_res = _BIKE_LANE_RESERVE_M if _has_bike_lane_on_side(tags, "right") else _CURB_GUTTER_M
         left_res = _BIKE_LANE_RESERVE_M if _has_bike_lane_on_side(tags, "left") else _CURB_GUTTER_M
 
-        x_l = -(med_l - left_res)
-        x_r = +(med_r - right_res)
-        w_drive = x_r - x_l
+        raw_x_l = -(med_l - left_res)
+        raw_x_r = +(med_r - right_res)
+        raw_w = raw_x_r - raw_x_l
+        x_l = raw_x_l
+        x_r = raw_x_r
+        w_drive = raw_w
         expected_w = n_tot * _LANE_WIDTH_DEFAULT_M
+        has_excess_width = False
+        anchor_strong = False
+        prefer_side: str | None = None
+
         if w_drive < n_tot * _MIN_LANE_WIDTH_M:
             w_drive = min(max(w_drive, n_tot * _MIN_LANE_WIDTH_M), expected_w)
             center_shift = 0.5 * (x_l + x_r)
             x_l = center_shift - 0.5 * w_drive
             x_r = center_shift + 0.5 * w_drive
+        elif ow and w_drive > n_tot * _FLARE_LANE_WIDTH_M:
+            # One-way carriageway wider than normal travel lanes (turn-bay taper, slip-lane gore,
+            # or wide shoulder): anchor lanes flush to the stable curb instead of re-centering into
+            # the flaring gore. Pass 1.5 refines this further against collinear neighbor lanes.
+            has_excess_width = True
+            w_target = min(raw_w, n_tot * _ANCHOR_LANE_WIDTH_M)
+            if span_l >= 0.8 and span_l > span_r + 0.5:
+                x_r = raw_x_r
+                x_l = x_r - w_target
+                anchor_strong = True
+                prefer_side = "right"
+            elif span_r >= 0.8 and span_r > span_l + 0.5:
+                x_l = raw_x_l
+                x_r = x_l + w_target
+                anchor_strong = True
+                prefer_side = "left"
+            else:
+                excess_l = (-raw_x_l) - 0.5 * w_target
+                excess_r = raw_x_r - 0.5 * w_target
+                if excess_r > excess_l + 0.8:
+                    x_l = raw_x_l
+                    x_r = x_l + w_target
+                    prefer_side = "left"
+                elif excess_l > excess_r + 0.8:
+                    x_r = raw_x_r
+                    x_l = x_r - w_target
+                    prefer_side = "right"
+                else:
+                    center_shift = 0.5 * (raw_x_l + raw_x_r)
+                    x_l = center_shift - 0.5 * w_target
+                    x_r = center_shift + 0.5 * w_target
+            w_drive = x_r - x_l
         elif w_drive > n_tot * _MAX_LANE_WIDTH_M:
             center_shift = 0.5 * (x_l + x_r)
             w_drive = expected_w
@@ -908,6 +951,7 @@ def build_road_markings_features(
         # Compute signed right-normal offsets for yellow lines and white lane dividers
         yellow_offs: list[float] = []
         dash_offs: list[tuple[float, str]] = []
+        dash_kinds: list[str] = []
         if not ow:
             if n_both == 1:
                 yellow_offs = [x_l + n_bwd * lane_w, x_l + (n_bwd + 1) * lane_w]
@@ -930,10 +974,9 @@ def build_road_markings_features(
                         right_tok == "right" and "right" not in left_tok
                     ):
                         is_pocket = True
-                dash_offs.append((
-                    y_pos,
-                    "lane_solid" if (is_pocket and nds[-1] in intersections and total_len <= 55.0) else "lane_dash",
-                ))
+                mk = "lane_solid" if (is_pocket and nds[-1] in intersections and total_len <= 55.0) else "lane_dash"
+                dash_kinds.append(mk)
+                dash_offs.append((y_pos, mk))
 
         spec_idx = len(road_specs)
         road_specs.append({
@@ -954,8 +997,14 @@ def build_road_markings_features(
             "total_len": total_len,
             "x_l": x_l,
             "lane_w": lane_w,
+            "raw_x_l": raw_x_l,
+            "raw_x_r": raw_x_r,
+            "has_excess_width": has_excess_width,
+            "anchor_strong": anchor_strong,
+            "prefer_side": prefer_side,
             "yellow_offs": yellow_offs,
             "dash_offs": dash_offs,
+            "dash_kinds": dash_kinds,
             "start_setback": intersections.get(nds[0], 0.0),
             "end_setback": intersections.get(nds[-1], 0.0),
             "start_taper": 0.0,
@@ -965,6 +1014,117 @@ def build_road_markings_features(
             node_incident[nds[0]].append((spec_idx, "start"))
         if nds[-1] not in intersections:
             node_incident[nds[-1]].append((spec_idx, "end"))
+
+    # Pass 1.5: Refine lane placement on wide/flared one-way carriageways using collinear
+    # well-constrained neighbors so lanes stay arrow-straight through turn-bay tapers and slip gores.
+    def _world_pt_at_end(spec: dict, which: str, off_r: float) -> tuple[float, float]:
+        s_val = 0.0 if which == "start" else spec["total_len"]
+        (px, py), (tx, ty) = _sample_at_s(spec["pts"], spec["cum"], spec["tangents"], s_val)
+        nx, ny = ty, -tx
+        return (
+            spec["lon0"] + (px + nx * off_r) / spec["mx"],
+            spec["lat0"] + (py + ny * off_r) / spec["my"],
+        )
+
+    def _project_world_to_right_off(spec: dict, which: str, w_lon: float, w_lat: float) -> float:
+        s_val = 0.0 if which == "start" else spec["total_len"]
+        (px, py), (tx, ty) = _sample_at_s(spec["pts"], spec["cum"], spec["tangents"], s_val)
+        nx, ny = ty, -tx
+        dx = (w_lon - spec["lon0"]) * spec["mx"] - px
+        dy = (w_lat - spec["lat0"]) * spec["my"] - py
+        return dx * nx + dy * ny
+
+    for _iter in range(2):
+        for s_idx, spec in enumerate(road_specs):
+            if not spec["ow"] or not spec["has_excess_width"] or spec["n_fwd"] < 2:
+                continue
+            neighbors: list[tuple[int, str, str, float]] = []
+            for my_end, nid in (("start", spec["nds"][0]), ("end", spec["nds"][-1])):
+                inc = node_incident.get(nid)
+                if not inc or len(inc) != 2:
+                    continue
+                for nb_idx, nb_end in inc:
+                    if nb_idx == s_idx:
+                        continue
+                    nb = road_specs[nb_idx]
+                    if not nb["ow"] or nb["n_fwd"] < 2:
+                        continue
+                    # Must be collinear same-direction continuation (start meets end)
+                    if my_end == nb_end:
+                        continue
+                    t_my = spec["tangents"][0] if my_end == "start" else spec["tangents"][-1]
+                    t_nb = nb["tangents"][0] if nb_end == "start" else nb["tangents"][-1]
+                    if (t_my[0] * t_nb[0] + t_my[1] * t_nb[1]) < 0.80:
+                        continue
+                    if not nb["has_excess_width"]:
+                        neighbors.append((nb_idx, my_end, nb_end, 2.0))
+                    elif nb["anchor_strong"]:
+                        neighbors.append((nb_idx, my_end, nb_end, 1.0))
+            if not neighbors:
+                continue
+
+            tight_lws = [road_specs[nb_idx]["lane_w"] for nb_idx, _, _, w_nb in neighbors if w_nb >= 1.5]
+            if tight_lws:
+                target_lw = max(3.20, min(3.65, sum(tight_lws) / len(tight_lws)))
+            else:
+                target_lw = _ANCHOR_LANE_WIDTH_M
+            raw_x_l = spec["raw_x_l"]
+            raw_x_r = spec["raw_x_r"]
+            raw_w = raw_x_r - raw_x_l
+            n_fwd = spec["n_fwd"]
+            w_cand = min(raw_w, n_fwd * target_lw)
+            cand_lw = w_cand / float(n_fwd)
+            min_xl = raw_x_l
+            max_xl = max(raw_x_l, raw_x_r - w_cand)
+
+            cand_xls: list[float] = [
+                min_xl,
+                max_xl,
+                max(min_xl, min(max_xl, 0.5 * (raw_x_l + raw_x_r) - 0.5 * w_cand)),
+            ]
+            for nb_idx, my_end, nb_end, _w_nb in neighbors:
+                nb = road_specs[nb_idx]
+                nb_xl_world = _world_pt_at_end(nb, nb_end, nb["x_l"])
+                nb_xr_world = _world_pt_at_end(nb, nb_end, nb["x_l"] + nb["n_fwd"] * nb["lane_w"])
+                proj_xl = _project_world_to_right_off(spec, my_end, nb_xl_world[0], nb_xl_world[1])
+                proj_xr = _project_world_to_right_off(spec, my_end, nb_xr_world[0], nb_xr_world[1])
+                cand_xls.append(max(min_xl, min(max_xl, proj_xl)))
+                cand_xls.append(max(min_xl, min(max_xl, proj_xr - w_cand)))
+
+            pref_side = spec.get("prefer_side")
+            pref_xl = min_xl if pref_side == "left" else (max_xl if pref_side == "right" else None)
+
+            best_xl = spec["x_l"]
+            best_score = float("inf")
+            for c_xl in cand_xls:
+                score = 0.0
+                for nb_idx, my_end, nb_end, w_nb in neighbors:
+                    nb = road_specs[nb_idx]
+                    my_divs = [c_xl + k * cand_lw for k in range(1, n_fwd)]
+                    nb_divs_proj = [
+                        _project_world_to_right_off(spec, my_end, *_world_pt_at_end(nb, nb_end, o))
+                        for o, _ in nb["dash_offs"]
+                    ]
+                    if not my_divs or not nb_divs_proj:
+                        continue
+                    shorter, longer = (my_divs, nb_divs_proj) if len(my_divs) <= len(nb_divs_proj) else (nb_divs_proj, my_divs)
+                    mean_err = sum(min(abs(a - b) for b in longer) for a in shorter) / float(len(shorter))
+                    score += w_nb * mean_err
+                # Gentle tie-breaker toward Pass 1's stable curb when multiple lane subsets
+                # match a wider neighbor equally well (e.g. 4-lane approach meeting 5-lane way).
+                if pref_xl is not None:
+                    score += 0.15 * abs(c_xl - pref_xl)
+                if score < best_score - 1e-4:
+                    best_score = score
+                    best_xl = c_xl
+
+            spec["x_l"] = best_xl
+            spec["lane_w"] = cand_lw
+            spec["dash_offs"] = [
+                (best_xl + k * cand_lw, spec["dash_kinds"][k - 1])
+                for k in range(1, n_fwd)
+            ]
+            spec["anchor_strong"] = True
 
     # Pass 2: Detect mid-block lane/centerline transitions at shared non-intersection nodes
     # and plan smooth S-curve tapers connecting mismatched yellow centerlines & lane dividers.
@@ -1249,34 +1409,36 @@ def build_road_markings_features(
                     features.append(_emit_marking(piece, "center_yellow", layer_name))
                     counts["center_yellow_tapers"] += 1
 
-        # Also smoothly connect matching white lane dividers within <= 1.6 m laterally across the taper
+        # Also smoothly connect matching white lane dividers within <= 1.65 m laterally across the taper
+        # using globally nearest-first pairing so dividers never cross each other.
         if sa["dash_offs"] and sb["dash_offs"]:
             da, t_a_in = _end_pts(sa, end_a, [o for o, _ in sa["dash_offs"]])
             db, _t_b_in = _end_pts(sb, end_b, [o for o, _ in sb["dash_offs"]])
-            used_b: set[int] = set()
-            for pa in da:
-                best_j = None
-                best_lat = 1.65
+            cand_pairs: list[tuple[float, int, int]] = []
+            for i, pa in enumerate(da):
                 for j, pb in enumerate(db):
-                    if j in used_b:
-                        continue
                     dx = (pb[0] - pa[0]) * sa["mx"]
                     dy = (pb[1] - pa[1]) * sa["my"]
                     lat = abs(dx * t_a_in[1] - dy * t_a_in[0])
-                    if lat <= best_lat:
-                        best_lat = lat
-                        best_j = j
-                if best_j is not None:
-                    used_b.add(best_j)
-                    taper_ll = _build_hermite_taper(pa, db[best_j], t_a_in)
-                    taper_pieces = (
-                        _clip_line_outside_throats(taper_ll, aerial_clip_throats, planes_key="sharrow_planes")[0]
-                        if aerial_clip_throats
-                        else [taper_ll]
-                    )
-                    for piece in taper_pieces:
-                        features.append(_emit_marking(piece, "lane_dash", layer_name))
-                        counts["lane_dash_tapers"] += 1
+                    if lat <= 1.65:
+                        cand_pairs.append((lat, i, j))
+            cand_pairs.sort()
+            used_a: set[int] = set()
+            used_b: set[int] = set()
+            for _lat, i, j in cand_pairs:
+                if i in used_a or j in used_b:
+                    continue
+                used_a.add(i)
+                used_b.add(j)
+                taper_ll = _build_hermite_taper(da[i], db[j], t_a_in)
+                taper_pieces = (
+                    _clip_line_outside_throats(taper_ll, aerial_clip_throats, planes_key="sharrow_planes")[0]
+                    if aerial_clip_throats
+                    else [taper_ll]
+                )
+                for piece in taper_pieces:
+                    features.append(_emit_marking(piece, "lane_dash", layer_name))
+                    counts["lane_dash_tapers"] += 1
 
     # Emit marked crosswalk centerlines (and green bike-crossing stripes when bike-designated),
     # suppressing noisy/duplicate OSM crossings inside aerial-reconstructed intersections.
