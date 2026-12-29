@@ -348,8 +348,16 @@ def extract_green_bike_features(
     pavement_mask: np.ndarray,
     apron_mask: np.ndarray,
     m_per_px: float,
+    *,
+    strict_green: bool = False,
 ) -> dict:
-    """Extract green bike boxes, green dashed bike crossings, and green bike lanes."""
+    """Extract green bike boxes, green dashed bike crossings, and green bike lanes.
+
+    When ``strict_green=True`` (used for regional DRCOG/DRAPP mosaics whose white paint can
+    exhibit a slight ~4-5 ExG warm-green sensor bias), require stronger chromatic green excess
+    (``G-R > 12.5``, ``G-B > 5.0``, ``ExG > 9.5``) so white stripes and shadowed curbs never
+    false-trigger while genuine emerald-green thermoplastic bike markings are preserved.
+    """
     r = rgb[:, :, 0].astype(np.float32)
     g = rgb[:, :, 1].astype(np.float32)
     b = rgb[:, :, 2].astype(np.float32)
@@ -362,17 +370,29 @@ def extract_green_bike_features(
     local_exg = exg - bg_exg
 
     # 1. Inside road pavement: excess-green + local-contrast excess-green catches both bright new
-    #    green AND worn sage/turquoise dashes while 100% rejecting neutral white crosswalk paint!
-    green_in_road = (
-        pavement_mask
-        & (gr > 6.5)
-        & (exg > 2.2)
-        & (local_exg > 2.8)
-        & (gb > -6.0)
-        & (g > 96.0)
-        & (lum < 192.0)
-        & (r > 72.0)
-    )
+    #    green AND worn sage/turquoise dashes while rejecting neutral white crosswalk paint.
+    if strict_green:
+        green_in_road = (
+            pavement_mask
+            & (gr > 12.5)
+            & (exg > 9.5)
+            & (local_exg > 7.5)
+            & (gb > 5.0)
+            & (g > 105.0)
+            & (lum < 192.0)
+            & (r > 72.0)
+        )
+    else:
+        green_in_road = (
+            pavement_mask
+            & (gr > 6.5)
+            & (exg > 2.2)
+            & (local_exg > 2.8)
+            & (gb > -6.0)
+            & (g > 96.0)
+            & (lum < 192.0)
+            & (r > 72.0)
+        )
     # 2. Protected intersection corner aprons (just outside curb polygons, e.g., 30th & Colorado):
     #    require bright, distinct thermoplastic green so dark winter lawn grass (G~75) is 100% rejected
     green_corner_apron = (
