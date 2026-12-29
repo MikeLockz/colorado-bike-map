@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Offline batch extractor: Parametric aerial-guided intersection markings for Boulder.
+"""Offline batch extractor: Parametric aerial-guided intersection markings for the Front Range.
 
 Combines:
-  1. City of Boulder 2024 3-inch aerial orthophotos (public MapServer /export, leaf-off)
+  1. Pluggable 3-inch leaf-off government orthophoto providers:
+     - ``boulder_2024_3in``: City of Boulder 2024 3-inch aerial MapServer (Boulder County:
+       Boulder, Gunbarrel, Louisville, Superior, Lafayette, Erie)
+     - ``drcog_2024_3in``: DRCOG DRAPP 2024 3-inch ImageServer (full Front Range / Denver Metro:
+       Broomfield, Westminster, and eastern Boulder County)
+     - ``drapp_2022_3in_s3``: Colorado OIT AWS Open Data ``s3://colorado-public-imagery/DRAPP/DRAPP2022/``
+       unsigned 3-inch GeoTIFF fallback via OIT Public Imagery Layer Index
   2. Surveyed DRCOG 2024 edge-of-pavement polygons (backend/drcog_pavement_polygons.json)
-  3. Cached Boulder OSM road network & Boulder GIS bike inventory
+  3. Cached Front Range OSM road networks & GIS bike/trail inventories
 
 Writes WGS84 GeoJSON to ``backend/aerial_markings.json`` containing high-precision
 parametric intersection markings consumed by ``backend/tile_pipeline/road_markings.py``:
@@ -16,20 +22,24 @@ parametric intersection markings consumed by ``backend/tile_pipeline/road_markin
   - ``stop_bar`` (full-lane transverse white stop bars on incoming approaches)
 
 Usage:
-  python3 tools/extract_aerial_markings.py --limit 25 --out backend/aerial_markings.json
+  python3 tools/extract_aerial_markings.py --all --providers boulder_2024_3in --out backend/aerial_markings.json
   python3 tools/extract_aerial_markings.py --all --out backend/aerial_markings.json
 """
 
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
+import concurrent.futures
 import datetime
+import io
 import json
 import math
 import os
 import re
 import sys
+import threading
+import urllib.parse
 import urllib.request
 
 import numpy as np
@@ -54,17 +64,40 @@ from aerial_markings_prototype import (
     image_to_data_uri,
     render_cv_overlay_png,
 )
+from graph_cache import REGIONS, UNIFIED_GRAPH_CONFIG, UNIFIED_SERVICE_BBOX
 from tile_pipeline.pavement import DEFAULT_PAVEMENT_PATH, load_pavement_features
 from tile_pipeline.road_markings import build_road_markings_features
 
 DEFAULT_OUT_PATH = os.path.join(BACKEND_DIR, "aerial_markings.json")
 DEFAULT_CACHE_DIR = os.path.join(REPO_ROOT, ".cache", "boulder_aerials")
 
-# City of Boulder 2024 3-inch aerial usable coverage envelope (WGS84)
+# City of Boulder 2024 3-inch aerial MapServer usable WGS84 envelope (EPSG:2876 fullExtent)
 BOULDER_AERIAL_BBOX = (39.960, -105.298, 40.088, -105.182)
+BOULDER_2024_SERVER_BBOX = (39.857, -105.711, 40.277, -105.050)
+
+# DRCOG DRAPP 2024 3-inch (0.25 ft) ImageServer — covers entire Denver Metro / Front Range
+DRCOG_2024_IMAGESERVER_EXPORT_URL = (
+    "https://drcog-data.sanborn.com/arcgis/rest/services/"
+    "DRCOG_2024/DRCOG_Final_Ortho_2024/ImageServer/exportImage"
+)
+DRCOG_2024_SERVER_BBOX = (39.118, -105.932, 40.307, -103.668)
+
+# Colorado OIT Public Imagery Layer Index (layer 6 = DRAPP_2022) -> AWS Open Data S3 GeoTIFFs
+OIT_DRAPP2022_INDEX_QUERY_URL = (
+    "https://gis.colorado.gov/public/rest/services/OIT/"
+    "Public_Imagery_Layer_Index/MapServer/6/query"
+)
+
+DEFAULT_PROVIDERS = ("boulder_2024_3in", "drcog_2024_3in", "drapp_2022_3in_s3")
+_PROVIDER_LABELS = {
+    "boulder_2024_3in": "2024 3-in Boulder Aerial",
+    "drcog_2024_3in": "2024 3-in DRCOG DRAPP Aerial",
+    "drapp_2022_3in_s3": "2022 3-in DRAPP Open Data (S3)",
+}
 
 # Priority corridors get processed first when running with --limit
 PRIORITY_CORRIDORS = (
+    # Boulder core
     "30th street",
     "folsom street",
     "broadway",
@@ -83,6 +116,38 @@ PRIORITY_CORRIDORS = (
     "university avenue",
     "spruce street",
     "pine street",
+    # Boulder County (Gunbarrel, Louisville, Superior, Lafayette, Erie)
+    "lookout road",
+    "north 75th street",
+    "south boulder road",
+    "west south boulder road",
+    "via appia way",
+    "mccaslin boulevard",
+    "south mccaslin boulevard",
+    "dillon road",
+    "west dillon road",
+    "coalton road",
+    "east baseline road",
+    "south public road",
+    "north public road",
+    "erie parkway",
+    "east county line road",
+    # Broomfield & Westminster
+    "west 120th avenue",
+    "west midway boulevard",
+    "east midway boulevard",
+    "main street",
+    "sheridan boulevard",
+    "north sheridan boulevard",
+    "west 136th avenue",
+    "lowell boulevard",
+    "interlocken boulevard",
+    "interlocken loop",
+    "flatiron crossing drive",
+    "west 104th avenue",
+    "west 92nd avenue",
+    "federal boulevard",
+    "wadsworth parkway",
 )
 
 _ARTERIAL_HIGHWAYS = frozenset({
@@ -93,9 +158,42 @@ _ARTERIAL_HIGHWAYS = frozenset({
     "unclassified",
 })
 
+_OSM_BIKE_LANE_VALUES = frozenset({
+    "lane",
+    "track",
+    "opposite_lane",
+    "opposite_track",
+    "buffered_lane",
+})
+
+_DIR_PREFIX_RE = re.compile(r"^(?:north|south|east|west|n|s|e|w)\s+", re.IGNORECASE)
+
+
+def _normalize_street_base(name: str) -> str:
+    """Strip leading cardinal direction so 'East Midway Blvd' == 'West Midway Blvd'."""
+    s = re.sub(r"\s+", " ", name.strip().lower())
+    s = _DIR_PREFIX_RE.sub("", s)
+    return s
+
 
 def _slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:64]
+
+
+def _in_bbox(lat: float, lon: float, bbox: tuple[float, float, float, float]) -> bool:
+    return bbox[0] <= lat <= bbox[2] and bbox[1] <= lon <= bbox[3]
+
+
+def classify_area(lat: float, lon: float) -> str:
+    """Tag an intersection with its Front Range sub-area for reporting and QC."""
+    if _in_bbox(lat, lon, BOULDER_AERIAL_BBOX):
+        return "boulder"
+    for area in ("superior", "louisville_lafayette", "erie", "westminster", "broomfield"):
+        if area in REGIONS and _in_bbox(lat, lon, REGIONS[area]["bbox"]):
+            return area
+    if lon <= -105.12 and lat >= 40.02:
+        return "gunbarrel_boco"
+    return "front_range"
 
 
 def _grid_cells(min_lon: float, min_lat: float, max_lon: float, max_lat: float, cell: float = 0.002):
@@ -140,44 +238,150 @@ class SpatialIndex:
         return out
 
 
-def build_pavement_index(pavement_features: list[dict]) -> SpatialIndex:
+def load_merged_osm_network(
+    osm_paths: list[str],
+    bbox: tuple[float, float, float, float] = UNIFIED_SERVICE_BBOX,
+) -> tuple[dict[int, tuple[float, float]], list[dict]]:
+    """Load and deduplicate OSM nodes (as (lat, lon)) and ways across all cached Front Range files."""
+    min_lat, min_lon, max_lat, max_lon = bbox
+    nodes: dict[int, tuple[float, float]] = {}
+    ways_by_id: dict[int, dict] = {}
+    for path in osm_paths:
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8") as handle:
+            osm = json.load(handle)
+        for el in osm.get("elements", []):
+            etype = el.get("type")
+            if etype == "node" and "lat" in el and "lon" in el:
+                lat, lon = float(el["lat"]), float(el["lon"])
+                if min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
+                    nodes[int(el["id"])] = (lat, lon)
+            elif etype == "way":
+                wid = el.get("id")
+                if wid is not None and int(wid) not in ways_by_id:
+                    ways_by_id[int(wid)] = el
+    return nodes, list(ways_by_id.values())
+
+
+def build_pavement_index(
+    pavement_features: list[dict],
+    bbox: tuple[float, float, float, float] = UNIFIED_SERVICE_BBOX,
+) -> SpatialIndex:
     idx = SpatialIndex(cell=0.002)
-    min_lat, min_lon, max_lat, max_lon = BOULDER_AERIAL_BBOX
-    boulder_box = box(min_lon - 0.01, min_lat - 0.01, max_lon + 0.01, max_lat + 0.01)
+    min_lat, min_lon, max_lat, max_lon = bbox
+    region_box = box(min_lon - 0.01, min_lat - 0.01, max_lon + 0.01, max_lat + 0.01)
     for feat in pavement_features:
         geom = feat.get("geometry")
         if not geom:
             continue
-        shp = shape(geom)
-        if not shp.intersects(boulder_box):
-            continue
         props = feat.get("properties") or {}
-        idx.add(shp, {"pave_kind": props.get("pave_kind", "corridor")})
+        pave_kind = str(props.get("pave_kind") or "corridor")
+        if pave_kind == "corridor_unpaved":
+            continue
+        shp = shape(geom)
+        if not shp.intersects(region_box):
+            continue
+        idx.add(shp, {"pave_kind": pave_kind})
     return idx
 
 
-def build_bike_lane_index(stress_path: str) -> SpatialIndex:
-    idx = SpatialIndex(cell=0.002)
-    if not os.path.isfile(stress_path):
-        return idx
-    with open(stress_path, "r", encoding="utf-8") as handle:
-        feats = json.load(handle).get("features", [])
-    for feat in feats:
-        geom = feat.get("geometry")
-        if not geom:
+def build_bike_lane_index(
+    stress_paths: str | list[str],
+    *,
+    osm_nodes: dict[int, tuple[float, float]] | None = None,
+    osm_ways: list[dict] | None = None,
+    offstreet_paths: list[str] | None = None,
+) -> tuple[SpatialIndex, SpatialIndex]:
+    """Build (onroad_bike_idx, corridor_discovery_idx) across all cached GIS & OSM bike layers.
+
+    ``onroad_bike_idx`` holds GIS/OSM on-road bike lanes & protected bikeways (used for
+    protected-corner qualification). ``corridor_discovery_idx`` additionally includes
+    OSM cycleways and paved regional off-street bikeways (e.g. US 36 Bikeway, Broomfield Trail)
+    so major trail-arterial intersections are discovered too.
+    """
+    if isinstance(stress_paths, str):
+        stress_paths = [stress_paths]
+
+    onroad_idx = SpatialIndex(cell=0.002)
+    discovery_idx = SpatialIndex(cell=0.002)
+
+    for stress_path in stress_paths:
+        if not os.path.isfile(stress_path):
             continue
-        props = feat.get("properties") or {}
-        ftype = str(props.get("FACILITYTYPE") or "")
-        low = ftype.lower()
-        if "bike lane" not in low and "protected" not in low and "contra" not in low:
+        with open(stress_path, "r", encoding="utf-8") as handle:
+            feats = json.load(handle).get("features", [])
+        for feat in feats:
+            geom = feat.get("geometry")
+            if not geom:
+                continue
+            props = feat.get("properties") or {}
+            ftype = str(props.get("FACILITYTYPE") or "")
+            low = ftype.lower()
+            if not any(tok in low for tok in ("bike lane", "protected", "separated", "contra")):
+                continue
+            shp = shape(geom)
+            meta = {
+                "street": str(props.get("STREETNAME") or props.get("NAME") or ""),
+                "facility": ftype,
+                "protected": ("protected" in low or "separated" in low),
+            }
+            onroad_idx.add(shp, meta)
+            discovery_idx.add(shp, meta)
+
+    if osm_nodes and osm_ways:
+        for el in osm_ways:
+            tags = el.get("tags") or {}
+            hw = str(tags.get("highway") or "").strip().lower()
+            is_cycleway = (hw == "cycleway")
+            is_lane = False
+            is_prot = False
+            if not is_cycleway and hw in _ARTERIAL_HIGHWAYS:
+                for key in ("cycleway", "cycleway:left", "cycleway:right", "cycleway:both"):
+                    val = str(tags.get(key) or "").strip().lower()
+                    if val in _OSM_BIKE_LANE_VALUES:
+                        is_lane = True
+                        if val in ("track", "opposite_track"):
+                            is_prot = True
+            if not (is_cycleway or is_lane):
+                continue
+            pts = [(osm_nodes[n][1], osm_nodes[n][0]) for n in (el.get("nodes") or ()) if n in osm_nodes]
+            if len(pts) < 2:
+                continue
+            ls = LineString(pts)
+            meta = {
+                "street": str(tags.get("name") or ""),
+                "facility": "osm_cycleway" if is_cycleway else "osm_bike_lane",
+                "protected": is_prot,
+            }
+            discovery_idx.add(ls, meta)
+            if is_lane:
+                onroad_idx.add(ls, meta)
+
+    for off_path in (offstreet_paths or ()):
+        if not os.path.isfile(off_path):
             continue
-        shp = shape(geom)
-        idx.add(shp, {
-            "street": str(props.get("STREETNAME") or props.get("NAME") or ""),
-            "facility": ftype,
-            "protected": "protected" in low,
-        })
-    return idx
+        with open(off_path, "r", encoding="utf-8") as handle:
+            feats = json.load(handle).get("features", [])
+        for feat in feats:
+            geom = feat.get("geometry")
+            if not geom:
+                continue
+            props = feat.get("properties") or {}
+            desc = " ".join(
+                str(props.get(k) or "")
+                for k in ("FACILITYTYPE", "TRAILTYPE", "SURFACE", "SOURCE_CLASS")
+            ).lower()
+            if any(bad in desc for bad in ("soft", "dirt", "gravel", "natural", "unpaved", "crusher", "singletrack")):
+                continue
+            shp = shape(geom)
+            discovery_idx.add(shp, {
+                "street": str(props.get("NAME") or props.get("TRAILNAME") or ""),
+                "facility": "offstreet_paved_path",
+                "protected": False,
+            })
+
+    return onroad_idx, discovery_idx
 
 
 def build_osm_crosswalk_index(osm_markings: list[dict]) -> SpatialIndex:
@@ -193,37 +397,28 @@ def build_osm_crosswalk_index(osm_markings: list[dict]) -> SpatialIndex:
     return idx
 
 
-def build_osm_oneway_index(osm_path: str) -> SpatialIndex:
+def build_osm_oneway_index(
+    osm_nodes: dict[int, tuple[float, float]],
+    osm_ways: list[dict],
+) -> SpatialIndex:
     """Index OSM car roadways with explicit oneway direction (ENU unit vector) for stop-bar checks."""
     idx = SpatialIndex(cell=0.002)
-    with open(osm_path, "r", encoding="utf-8") as handle:
-        osm = json.load(handle)
-    min_lat, min_lon, max_lat, max_lon = BOULDER_AERIAL_BBOX
-    nodes: dict[int, tuple[float, float]] = {}
-    for el in osm.get("elements", []):
-        if el.get("type") == "node" and "lat" in el and "lon" in el:
-            lat, lon = float(el["lat"]), float(el["lon"])
-            if min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
-                nodes[el["id"]] = (lon, lat)
-
     car_hw = _ARTERIAL_HIGHWAYS | {"residential", "living_street", "primary_link", "secondary_link", "tertiary_link"}
-    for el in osm.get("elements", []):
-        if el.get("type") != "way":
-            continue
+    for el in osm_ways:
         tags = el.get("tags") or {}
         hw = str(tags.get("highway") or "").strip().lower()
         if hw not in car_hw:
             continue
         ow_raw = str(tags.get("oneway") or "").strip().lower()
         is_oneway = ow_raw in ("yes", "1", "true", "-1")
-        nids = [n for n in (el.get("nodes") or ()) if n in nodes]
+        nids = [int(n) for n in (el.get("nodes") or ()) if int(n) in osm_nodes]
         if len(nids) < 2:
             continue
         if ow_raw == "-1":
             nids = list(reversed(nids))
         for n0, n1 in zip(nids, nids[1:]):
-            lon0, lat0 = nodes[n0]
-            lon1, lat1 = nodes[n1]
+            lat0, lon0 = osm_nodes[n0]
+            lat1, lon1 = osm_nodes[n1]
             mx = 111320.0 * math.cos(math.radians(0.5 * (lat0 + lat1)))
             my = 110540.0
             dx = (lon1 - lon0) * mx
@@ -238,30 +433,22 @@ def build_osm_oneway_index(osm_path: str) -> SpatialIndex:
     return idx
 
 
-def discover_boulder_bike_intersections(
-    osm_path: str,
-    bike_idx: SpatialIndex,
+def discover_front_range_bike_intersections(
+    osm_nodes: dict[int, tuple[float, float]],
+    osm_ways: list[dict],
+    discovery_bike_idx: SpatialIndex,
+    onroad_bike_idx: SpatialIndex,
     pave_idx: SpatialIndex,
+    *,
+    bbox: tuple[float, float, float, float] = UNIFIED_SERVICE_BBOX,
 ) -> list[dict]:
-    """Find and cluster real arterial/collector intersections touching Boulder bike corridors."""
-    with open(osm_path, "r", encoding="utf-8") as handle:
-        osm = json.load(handle)
-
-    min_lat, min_lon, max_lat, max_lon = BOULDER_AERIAL_BBOX
-    nodes: dict[int, tuple[float, float]] = {}
-    for el in osm.get("elements", []):
-        if el.get("type") == "node" and "lat" in el and "lon" in el:
-            lat, lon = float(el["lat"]), float(el["lon"])
-            if min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
-                nodes[el["id"]] = (lat, lon)
-
+    """Find and cluster real arterial/collector intersections touching Front Range bike corridors."""
+    min_lat, min_lon, max_lat, max_lon = bbox
     node_streets: dict[int, set[str]] = defaultdict(set)
     node_hw_rank: dict[int, int] = defaultdict(lambda: 99)
     hw_ranks = {"trunk": 1, "primary": 2, "secondary": 3, "tertiary": 4, "unclassified": 5}
 
-    for el in osm.get("elements", []):
-        if el.get("type") != "way":
-            continue
+    for el in osm_ways:
         tags = el.get("tags") or {}
         hw = str(tags.get("highway") or "").strip().lower()
         if hw not in _ARTERIAL_HIGHWAYS:
@@ -271,20 +458,23 @@ def discover_boulder_bike_intersections(
             continue
         r = hw_ranks.get(hw, 5)
         for nid in el.get("nodes") or ():
-            if nid in nodes:
-                node_streets[nid].add(name)
-                if r < node_hw_rank[nid]:
-                    node_hw_rank[nid] = r
+            nid_i = int(nid)
+            pt = osm_nodes.get(nid_i)
+            if pt is not None and min_lat <= pt[0] <= max_lat and min_lon <= pt[1] <= max_lon:
+                node_streets[nid_i].add(name)
+                if r < node_hw_rank[nid_i]:
+                    node_hw_rank[nid_i] = r
 
-    # Raw candidate nodes where >= 2 distinct named arterial/collector streets meet
+    # Raw candidate nodes where >= 2 distinct base-named arterial/collector streets meet
     raw_pts: list[dict] = []
     for nid, streets in node_streets.items():
-        if len(streets) < 2:
+        base_names = {_normalize_street_base(s) for s in streets}
+        if len(base_names) < 2:
             continue
-        lat, lon = nodes[nid]
-        # Must touch a Boulder bike lane/protected bikeway within ~35 m AND DRCOG pavement
+        lat, lon = osm_nodes[nid]
+        # Must touch a bike lane/protected bikeway/paved trail within ~35 m AND DRCOG pavement
         d_deg = 0.00035
-        if not bike_idx.query_bbox(lon - d_deg, lat - d_deg, lon + d_deg, lat + d_deg):
+        if not discovery_bike_idx.query_bbox(lon - d_deg, lat - d_deg, lon + d_deg, lat + d_deg):
             continue
         if not pave_idx.query_bbox(lon - d_deg, lat - d_deg, lon + d_deg, lat + d_deg):
             continue
@@ -295,10 +485,10 @@ def discover_boulder_bike_intersections(
             "hw_rank": node_hw_rank[nid],
         })
 
-    # Cluster nearby nodes (<= 26 m) sharing street names (collapses divided-boulevard 4-node boxes to 1 center!)
+    # Cluster nearby nodes (<= 32 m) to collapse divided-boulevard 4-node boxes to 1 center
     used = [False] * len(raw_pts)
     clusters: list[dict] = []
-    mx = 111320.0 * math.cos(math.radians(40.015))
+    mx = 111320.0 * math.cos(math.radians(39.98))
     my = 110540.0
 
     for i, pi in enumerate(raw_pts):
@@ -307,7 +497,6 @@ def discover_boulder_bike_intersections(
         used[i] = True
         grp = [pi]
         streets_all = set(pi["streets"])
-        # Single-pass BFS clustering within 28 m
         changed = True
         while changed:
             changed = False
@@ -315,7 +504,7 @@ def discover_boulder_bike_intersections(
                 if used[j]:
                     continue
                 if any(
-                    math.hypot((pj["lon"] - g["lon"]) * mx, (pj["lat"] - g["lat"]) * my) <= 28.0
+                    math.hypot((pj["lon"] - g["lon"]) * mx, (pj["lat"] - g["lat"]) * my) <= 32.0
                     for g in grp
                 ):
                     used[j] = True
@@ -325,27 +514,49 @@ def discover_boulder_bike_intersections(
 
         c_lat = sum(g["lat"] for g in grp) / len(grp)
         c_lon = sum(g["lon"] for g in grp) / len(grp)
+        # Pick representative street names with distinct normalized base names
         sorted_st = sorted(streets_all)
-        name = " & ".join(sorted_st[:2])
+        distinct_st: list[str] = []
+        seen_bases: set[str] = set()
+        for st in sorted_st:
+            b = _normalize_street_base(st)
+            if b not in seen_bases:
+                seen_bases.add(b)
+                distinct_st.append(st)
+        if len(distinct_st) < 2:
+            continue
+        name = " & ".join(distinct_st[:2])
         best_hw = min(g["hw_rank"] for g in grp)
-        # Priority score: lower = higher priority
-        prio_hits = sum(1 for st in sorted_st if st.lower() in PRIORITY_CORRIDORS)
+        prio_hits = sum(1 for st in distinct_st if st.lower() in PRIORITY_CORRIDORS or _normalize_street_base(st) in PRIORITY_CORRIDORS)
         prio_idx = min(
-            (PRIORITY_CORRIDORS.index(st.lower()) for st in sorted_st if st.lower() in PRIORITY_CORRIDORS),
+            (
+                PRIORITY_CORRIDORS.index(st.lower())
+                if st.lower() in PRIORITY_CORRIDORS
+                else PRIORITY_CORRIDORS.index(_normalize_street_base(st))
+                for st in distinct_st
+                if st.lower() in PRIORITY_CORRIDORS or _normalize_street_base(st) in PRIORITY_CORRIDORS
+            ),
             default=99,
         )
-        # Boost intersections with protected bike lanes!
-        near_bikes = bike_idx.query_bbox(c_lon - 0.0004, c_lat - 0.00035, c_lon + 0.0004, c_lat + 0.00035)
+        near_bikes = onroad_bike_idx.query_bbox(c_lon - 0.0004, c_lat - 0.00035, c_lon + 0.0004, c_lat + 0.00035)
         has_prot = any(p["protected"] for _, p in near_bikes)
+        area = classify_area(c_lat, c_lon)
 
         clusters.append({
             "slug": _slugify(name),
             "name": name,
+            "area": area,
             "lat": round(c_lat, 6),
             "lon": round(c_lon, 6),
-            "streets": sorted_st,
+            "streets": distinct_st,
             "has_protected": has_prot,
-            "sort_key": (0 if has_prot and prio_hits >= 2 else (1 if prio_hits >= 2 else (2 if has_prot else 3)), prio_idx, best_hw, name),
+            "sort_key": (
+                0 if has_prot and prio_hits >= 2 else (1 if prio_hits >= 2 else (2 if has_prot else 3)),
+                prio_idx,
+                best_hw,
+                area,
+                name,
+            ),
         })
 
     clusters.sort(key=lambda c: c["sort_key"])
@@ -360,26 +571,255 @@ def discover_boulder_bike_intersections(
     return clusters
 
 
-def fetch_or_load_cached_aerial(slug: str, proj: CropProjection, cache_dir: str) -> Image.Image | None:
-    os.makedirs(cache_dir, exist_ok=True)
-    path = os.path.join(cache_dir, f"{slug}.png")
-    if not os.path.isfile(path):
-        url = (
-            f"{BOULDER_AERIAL_EXPORT_URL}"
-            f"?bbox={proj.bbox_3857_str()}&bboxSR=3857&imageSR=3857"
-            f"&size={proj.img_size},{proj.img_size}&format=png&f=image"
-        )
-        req = urllib.request.Request(url, headers={"User-Agent": "ColoradoBikeMapBatchExtractor/1.0"})
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = resp.read()
-        with open(path, "wb") as handle:
-            handle.write(data)
-    img = Image.open(path).convert("RGB")
+# Backward-compatible alias
+discover_boulder_bike_intersections = discover_front_range_bike_intersections
+
+
+# --- Pluggable aerial orthophoto providers ---
+
+_DRAPP2022_INDEX_LOCK = threading.Lock()
+_DRAPP2022_TILE_INDEX: list[tuple[tuple[float, float, float, float], str]] | None = None
+
+
+def _load_drapp2022_tile_index(cache_dir: str) -> list[tuple[tuple[float, float, float, float], str]]:
+    """Load/cache the Colorado OIT DRAPP 2022 GeoTIFF tile footprint index for UNIFIED_SERVICE_BBOX."""
+    global _DRAPP2022_TILE_INDEX
+    if _DRAPP2022_TILE_INDEX is not None:
+        return _DRAPP2022_TILE_INDEX
+    with _DRAPP2022_INDEX_LOCK:
+        if _DRAPP2022_TILE_INDEX is not None:
+            return _DRAPP2022_TILE_INDEX
+        os.makedirs(cache_dir, exist_ok=True)
+        idx_path = os.path.join(cache_dir, "drapp2022_tile_index.json")
+        if os.path.isfile(idx_path):
+            with open(idx_path, "r", encoding="utf-8") as handle:
+                raw_tiles = json.load(handle)
+        else:
+            min_lat, min_lon, max_lat, max_lon = UNIFIED_SERVICE_BBOX
+            raw_tiles = []
+            offset = 0
+            page_size = 1000
+            while True:
+                params = urllib.parse.urlencode({
+                    "geometry": f"{min_lon},{min_lat},{max_lon},{max_lat}",
+                    "geometryType": "esriGeometryEnvelope",
+                    "inSR": "4326",
+                    "spatialRel": "esriSpatialRelIntersects",
+                    "outFields": "tile,path",
+                    "returnGeometry": "true",
+                    "outSR": "4326",
+                    "resultOffset": str(offset),
+                    "resultRecordCount": str(page_size),
+                    "f": "json",
+                })
+                req = urllib.request.Request(
+                    f"{OIT_DRAPP2022_INDEX_QUERY_URL}?{params}",
+                    headers={"User-Agent": "ColoradoBikeMapBatchExtractor/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if "error" in data:
+                    raise RuntimeError(f"OIT DRAPP2022 tile index query error: {data['error']}")
+                feats = data.get("features") or []
+                for feat in feats:
+                    attrs = feat.get("attributes") or {}
+                    path_url = str(attrs.get("path") or "").strip()
+                    rings = (feat.get("geometry") or {}).get("rings") or []
+                    if not path_url or not rings:
+                        continue
+                    xs = [float(pt[0]) for ring in rings for pt in ring]
+                    ys = [float(pt[1]) for ring in rings for pt in ring]
+                    raw_tiles.append({
+                        "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                        "path": path_url,
+                    })
+                if not data.get("exceededTransferLimit") or not feats:
+                    break
+                offset += len(feats)
+            if not raw_tiles:
+                raise RuntimeError("OIT DRAPP2022 tile index query returned 0 tiles")
+            tmp_path = idx_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                json.dump(raw_tiles, handle, separators=(",", ":"))
+            os.replace(tmp_path, idx_path)
+        _DRAPP2022_TILE_INDEX = [(tuple(t["bbox"]), t["path"]) for t in raw_tiles]
+        return _DRAPP2022_TILE_INDEX
+
+
+def _fetch_drapp2022_s3_crop(proj: CropProjection, cache_dir: str) -> Image.Image | None:
+    """Crop & reproject 3-inch DRAPP 2022 GeoTIFF(s) from unsigned AWS Open Data S3 into EPSG:3857.
+
+    Raises RuntimeError on missing optional dependencies (``rasterio``/``pyproj``) or transient
+    S3/GDAL read failures so callers treat them as retryable rather than caching ``.blank``.
+    Returns ``None`` only when the tile index genuinely has no coverage or clean reads are blank.
+    """
+    try:
+        import rasterio
+        from rasterio.warp import Resampling, reproject
+        from pyproj import Transformer
+    except ImportError as exc:
+        raise RuntimeError(
+            "drapp_2022_3in_s3 provider requires optional packages 'rasterio' and 'pyproj'"
+        ) from exc
+
+    tiles = _load_drapp2022_tile_index(cache_dir)
+    matching_urls = [
+        url for (minx, miny, maxx, maxy), url in tiles
+        if not (maxx < proj.min_lon or minx > proj.max_lon or maxy < proj.min_lat or miny > proj.max_lat)
+    ]
+    if not matching_urls:
+        return None
+
+    dst = np.zeros((3, proj.img_size, proj.img_size), dtype=np.uint8)
+    filled = np.zeros((proj.img_size, proj.img_size), dtype=np.bool_)
+    dst_transform = rasterio.transform.from_bounds(
+        proj.min_x, proj.min_y, proj.max_x, proj.max_y, proj.img_size, proj.img_size
+    )
+    read_errors: list[str] = []
+
+    with rasterio.Env(
+        GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+        AWS_NO_SIGN_REQUEST="YES",
+        CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif",
+    ):
+        for tif_url in matching_urls:
+            try:
+                with rasterio.open(tif_url) as src:
+                    tr = Transformer.from_crs("EPSG:3857", src.crs, always_xy=True)
+                    xs, ys = tr.transform(
+                        [proj.min_x, proj.max_x, proj.min_x, proj.max_x],
+                        [proj.min_y, proj.min_y, proj.max_y, proj.max_y],
+                    )
+                    win = rasterio.windows.from_bounds(
+                        min(xs) - 10.0, min(ys) - 10.0, max(xs) + 10.0, max(ys) + 10.0, src.transform
+                    )
+                    win = win.round_offsets().round_lengths().intersection(
+                        rasterio.windows.Window(0, 0, src.width, src.height)
+                    )
+                    if win.width < 16 or win.height < 16:
+                        continue
+                    data = src.read([1, 2, 3], window=win)
+                    part = np.zeros_like(dst)
+                    reproject(
+                        source=data,
+                        destination=part,
+                        src_transform=src.window_transform(win),
+                        src_crs=src.crs,
+                        dst_transform=dst_transform,
+                        dst_crs="EPSG:3857",
+                        resampling=Resampling.bilinear,
+                    )
+                    valid = (part[0] > 0) | (part[1] > 0) | (part[2] > 0)
+                    write_mask = valid & (~filled)
+                    if np.any(write_mask):
+                        dst[:, write_mask] = part[:, write_mask]
+                        filled |= write_mask
+            except Exception as exc:
+                read_errors.append(f"{tif_url}: {exc}")
+                continue
+
+    if float(filled.mean()) < 0.80:
+        if read_errors:
+            raise RuntimeError(f"Transient DRAPP2022 S3 read failure(s): {'; '.join(read_errors)}")
+        return None
+    rgb = np.transpose(dst, (1, 2, 0))
+    if float(rgb.std()) < 8.0:
+        return None
+    return Image.fromarray(rgb, mode="RGB")
+
+
+def _fetch_arcgis_export_crop(
+    base_url: str,
+    proj: CropProjection,
+    timeout: int = 25,
+) -> Image.Image | None:
+    url = (
+        f"{base_url}"
+        f"?bbox={proj.bbox_3857_str()}&bboxSR=3857&imageSR=3857"
+        f"&size={proj.img_size},{proj.img_size}&format=png&f=image"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "ColoradoBikeMapBatchExtractor/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read()
+    img = Image.open(io.BytesIO(data)).convert("RGB")
     arr = np.array(img)
-    # Reject blank/all-white out-of-extent responses
     if float(arr.std()) < 8.0:
         return None
     return img
+
+
+def fetch_or_load_cached_aerial(
+    slug: str,
+    proj: CropProjection,
+    cache_dir: str,
+    providers: tuple[str, ...] = DEFAULT_PROVIDERS,
+) -> tuple[Image.Image | None, str | None]:
+    """Fetch a 768x768 0.10 m/px aerial crop through the pluggable imagery-provider chain.
+
+    Returns ``(image, aerial_source)`` or ``(None, None)`` when no configured provider covers
+    the intersection with valid non-blank imagery.
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+    lat, lon = proj.center_lat, proj.center_lon
+    coord_key = f"{lat:.5f}_{lon:.5f}".replace("-", "m").replace(".", "p")
+
+    for provider in providers:
+        # Fast spatial pre-filter to avoid useless HTTP calls outside known service extents
+        if provider == "boulder_2024_3in" and not _in_bbox(lat, lon, BOULDER_2024_SERVER_BBOX):
+            continue
+        if provider == "drcog_2024_3in" and not _in_bbox(lat, lon, DRCOG_2024_SERVER_BBOX):
+            continue
+
+        # Key cache files by coordinates + provider so same-named intersections in different towns
+        # can never collide; only reuse legacy Boulder {slug}.png inside BOULDER_AERIAL_BBOX.
+        legacy_path = (
+            os.path.join(cache_dir, f"{slug}.png")
+            if (provider == "boulder_2024_3in" and _in_bbox(lat, lon, BOULDER_AERIAL_BBOX))
+            else None
+        )
+        prov_path = os.path.join(cache_dir, f"{slug}__{coord_key}__{provider}.png")
+        blank_path = os.path.join(cache_dir, f"{slug}__{coord_key}__{provider}.blank")
+
+        if os.path.isfile(blank_path):
+            continue
+
+        cached_path = prov_path if os.path.isfile(prov_path) else (
+            legacy_path if (legacy_path and os.path.isfile(legacy_path)) else None
+        )
+        if cached_path:
+            try:
+                img = Image.open(cached_path).convert("RGB")
+                if float(np.array(img).std()) >= 8.0:
+                    return img, provider
+                # Mark cached blank PNG so we skip it cleanly next time
+                open(blank_path, "wb").close()
+                continue
+            except Exception:
+                pass
+
+        # Fetch live from provider
+        img: Image.Image | None = None
+        try:
+            if provider == "boulder_2024_3in":
+                img = _fetch_arcgis_export_crop(BOULDER_AERIAL_EXPORT_URL, proj)
+            elif provider == "drcog_2024_3in":
+                img = _fetch_arcgis_export_crop(DRCOG_2024_IMAGESERVER_EXPORT_URL, proj)
+            elif provider == "drapp_2022_3in_s3":
+                img = _fetch_drapp2022_s3_crop(proj, cache_dir)
+            else:
+                raise ValueError(f"Unknown aerial imagery provider: {provider}")
+        except Exception:
+            # Transient error or unavailable optional dependency: never write a blank sentinel
+            continue
+
+        if img is None:
+            open(blank_path, "wb").close()
+            continue
+
+        img.save(prov_path, format="PNG")
+        return img, provider
+
+    return None, None
 
 
 def rasterize_crop_pavement(
@@ -414,7 +854,7 @@ def rasterize_crop_pavement(
                 [proj.lonlat_to_px(lon, lat) for lon, lat in ring.coords]
                 for ring in pg.interiors
             ]
-            target_draw = draw_med if pave_kind in ("median", "island") else draw_corr
+            target_draw = draw_med if pave_kind in ("median", "median_green", "island") else draw_corr
             target_draw.polygon(ext, fill=255)
             for h in holes:
                 target_draw.polygon(h, fill=0)
@@ -422,7 +862,7 @@ def rasterize_crop_pavement(
             if not px_pg.is_valid:
                 px_pg = px_pg.buffer(0)
             if not px_pg.is_empty:
-                if pave_kind in ("median", "island"):
+                if pave_kind in ("median", "median_green", "island"):
                     med_polys_px.append(px_pg)
                 else:
                     corr_polys_px.append(px_pg)
@@ -506,13 +946,14 @@ def extract_intersection_geojson(
     cache_dir: str,
     *,
     osm_oneway_idx: SpatialIndex | None = None,
+    providers: tuple[str, ...] = DEFAULT_PROVIDERS,
     qc_out_dir: str | None = None,
 ) -> dict | None:
-    """Extract parametric aerial-guided WGS84 GeoJSON features for a single Boulder intersection."""
+    """Extract parametric aerial-guided WGS84 GeoJSON features for a single Front Range intersection."""
     slug = inter["slug"]
     proj = CropProjection(inter["lat"], inter["lon"], ground_size_m=76.8, img_size=768)
-    aerial_img = fetch_or_load_cached_aerial(slug, proj, cache_dir)
-    if aerial_img is None:
+    aerial_img, aerial_source = fetch_or_load_cached_aerial(slug, proj, cache_dir, providers=providers)
+    if aerial_img is None or aerial_source is None:
         return None
     rgb = np.array(aerial_img)
 
@@ -520,7 +961,13 @@ def extract_intersection_geojson(
     if corridor_u is None or float(pavement_mask.mean()) < 0.08:
         return None
 
-    green_res = extract_green_bike_features(rgb, pavement_mask, apron_mask, proj.m_per_px)
+    green_res = extract_green_bike_features(
+        rgb,
+        pavement_mask,
+        apron_mask,
+        proj.m_per_px,
+        strict_green=(aerial_source != "boulder_2024_3in"),
+    )
     white_res = extract_white_markings(rgb, pavement_mask, green_res["green_pixel_mask"], proj.m_per_px)
 
     # Evidence gate: require real aerial markings (either >=2 crosswalks OR >=1 green bike feature)
@@ -994,7 +1441,7 @@ def extract_intersection_geojson(
         props = {
             "mark_kind": mark_kind,
             "intersection_id": slug,
-            "aerial_source": "boulder_2024_3in",
+            "aerial_source": aerial_source,
         }
         props.update(extra_props)
         features.append({"type": "Feature", "properties": props, "geometry": geom})
@@ -1084,6 +1531,8 @@ def extract_intersection_geojson(
         qc_card = {
             "slug": slug,
             "name": inter["name"],
+            "area": inter.get("area", classify_area(inter["lat"], inter["lon"])),
+            "aerial_source": aerial_source,
             "lat": inter["lat"],
             "lon": inter["lon"],
             "confidence": confidence,
@@ -1105,6 +1554,8 @@ def extract_intersection_geojson(
         "intersection": {
             "id": slug,
             "name": inter["name"],
+            "area": inter.get("area", classify_area(inter["lat"], inter["lon"])),
+            "aerial_source": aerial_source,
             "lat": inter["lat"],
             "lon": inter["lon"],
             "radius_m": 28.0,
@@ -1209,8 +1660,8 @@ const tot = CARDS.reduce((a, c) => {{
   return a;
 }}, {{ n: 0 }});
 
-document.getElementById("stats").innerHTML = [
-  [tot.n, "Boulder Intersections", ""],
+  document.getElementById("stats").innerHTML = [
+  [tot.n, "Front Range Intersections", ""],
   [tot.crosswalk || 0, "Curb-to-Curb Crosswalks", ""],
   [tot.bike_crosswalk || 0, "Green Bike Zebras", "green"],
   [tot.bike_merge_zone || 0, "Car-Bike Merge Zones", "green"],
@@ -1222,7 +1673,7 @@ const picker = document.getElementById("picker");
 CARDS.forEach((c, i) => {{
   const o = document.createElement("option");
   o.value = i;
-  o.textContent = `${{i + 1}}. ${{c.name}} (cw:${{c.counts.crosswalk}}, bz:${{c.counts.bike_crosswalk}}, sb:${{c.counts.stop_bar}})`;
+  o.textContent = `${{i + 1}}. [${{c.area || "front_range"}}] ${{c.name}} (${{c.aerial_source || "aerial"}} · cw:${{c.counts.crosswalk}}, bz:${{c.counts.bike_crosswalk}}, sb:${{c.counts.stop_bar}})`;
   picker.appendChild(o);
 }});
 picker.onchange = () => {{ idx = Number(picker.value); render(); }};
@@ -1234,7 +1685,7 @@ function renderRecon(c) {{
   ctx.fillRect(0, 0, 768, 768);
   for (const pass of ["corridor", "median"]) {{
     for (const poly of c.pavement_polys) {{
-      const isMed = (poly.kind === "median" || poly.kind === "island");
+      const isMed = (poly.kind === "median" || poly.kind === "median_green" || poly.kind === "island");
       if ((pass === "median") !== isMed) continue;
       ctx.beginPath();
       for (let i = 0; i < poly.ext.length; i += 2) {{
@@ -1309,10 +1760,11 @@ function renderRecon(c) {{
 function render() {{
   const c = CARDS[idx];
   picker.value = idx;
-  document.getElementById("leftTitle").textContent = c.name;
-  document.getElementById("confTag").textContent = `conf ${{Math.round(c.confidence * 100)}}%`;
+  document.getElementById("leftTitle").textContent = `${{c.name}} (${{c.area || "front_range"}})`;
+  document.getElementById("confTag").textContent = `${{c.aerial_source || "aerial"}} · conf ${{Math.round(c.confidence * 100)}}%`;
   document.getElementById("aerialImg").src = showCv ? c.cv_uri : c.aerial_uri;
   document.getElementById("chips").innerHTML =
+    `<span class="chip">${{c.aerial_source || "aerial"}}</span>` +
     `<span class="chip">CW ${{c.counts.crosswalk}}</span>` +
     `<span class="chip">Bike Zebra ${{c.counts.bike_crosswalk}}</span>` +
     `<span class="chip">Merge ${{c.counts.bike_merge_zone}}</span>` +
@@ -1325,7 +1777,7 @@ function render() {{
   CARDS.forEach((it, i) => {{
     const btn = document.createElement("button");
     btn.className = "mini" + (i === idx ? " active" : "");
-    btn.innerHTML = `<div class="mini-name">${{it.name}}</div><div class="mini-meta">cw:${{it.counts.crosswalk}} bz:${{it.counts.bike_crosswalk}} mz:${{it.counts.bike_merge_zone}} bx:${{it.counts.bike_box}}</div>`;
+    btn.innerHTML = `<div class="mini-name">${{it.name}}</div><div class="mini-meta">${{it.area || ""}} · cw:${{it.counts.crosswalk}} bz:${{it.counts.bike_crosswalk}}</div>`;
     btn.onclick = () => {{ idx = i; render(); }};
     strip.appendChild(btn);
   }});
@@ -1342,77 +1794,158 @@ render();
         handle.write(html)
 
 
+def _feat_midpoint(geom: dict) -> tuple[float, float] | None:
+    gtype = geom.get("type")
+    coords = geom.get("coordinates")
+    if not coords:
+        return None
+    if gtype == "Point":
+        return (float(coords[0]), float(coords[1]))
+    if gtype == "LineString":
+        return (0.5 * (float(coords[0][0]) + float(coords[-1][0])), 0.5 * (float(coords[0][1]) + float(coords[-1][1])))
+    if gtype == "Polygon" and coords[0]:
+        ring = coords[0]
+        return (sum(float(p[0]) for p in ring) / len(ring), sum(float(p[1]) for p in ring) / len(ring))
+    return None
+
+
+def _load_existing_boulder_baseline(path: str | None) -> tuple[list[dict], dict[str, list[dict]]]:
+    """Load existing high-confidence extracted intersections keyed by intersection_id."""
+    if not path or not os.path.isfile(path):
+        return [], {}
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    inters = data.get("intersections") or []
+    feats_by_id: dict[str, list[dict]] = defaultdict(list)
+    for feat in data.get("features") or []:
+        props = dict(feat.get("properties") or {})
+        iid = str(props.get("intersection_id") or "")
+        if not iid:
+            continue
+        props.setdefault("aerial_source", "boulder_2024_3in")
+        feats_by_id[iid].append({"type": "Feature", "properties": props, "geometry": feat["geometry"]})
+    cleaned_inters: list[dict] = []
+    for inter in inters:
+        rec = dict(inter)
+        rec.setdefault("aerial_source", "boulder_2024_3in")
+        rec.setdefault("area", classify_area(float(rec["lat"]), float(rec["lon"])))
+        cleaned_inters.append(rec)
+    return cleaned_inters, feats_by_id
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Batch extract Boulder 2024 aerial intersection markings")
+    parser = argparse.ArgumentParser(description="Batch extract Front Range aerial intersection markings")
     parser.add_argument("--limit", type=int, default=25, help="Max intersections to process (0 = all)")
-    parser.add_argument("--all", action="store_true", help="Process all discovered Boulder bike intersections")
+    parser.add_argument("--all", action="store_true", help="Process all discovered Front Range bike intersections")
     parser.add_argument("--out", default=DEFAULT_OUT_PATH, help="Output GeoJSON path (default: backend/aerial_markings.json)")
-    parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Local cache dir for fetched 2024 aerial PNGs")
+    parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Local cache dir for fetched aerial PNGs")
+    parser.add_argument(
+        "--providers",
+        default=",".join(DEFAULT_PROVIDERS),
+        help="Comma-separated ordered aerial providers (default: boulder_2024_3in,drcog_2024_3in,drapp_2022_3in_s3)",
+    )
+    parser.add_argument(
+        "--areas",
+        default=None,
+        help="Optional comma-separated area filter (e.g. boulder,gunbarrel_boco,louisville_lafayette,superior,erie,broomfield,westminster)",
+    )
+    parser.add_argument(
+        "--preserve-existing",
+        default=None,
+        help="Optional existing aerial_markings.json whose high-confidence Boulder intersections are preserved/merged when not replaced",
+    )
+    parser.add_argument("--workers", type=int, default=4, help="Parallel worker threads for aerial crop fetch & CV (default: 4)")
     parser.add_argument("--qc-html", default=None, help="Optional path to write interactive visual QC HTML sheet")
+    parser.add_argument("--qc-areas", default=None, help="Optional comma-separated area filter for QC cards written to --qc-html")
+    parser.add_argument("--qc-max", type=int, default=40, help="Max cards to embed in --qc-html (default: 40)")
     args = parser.parse_args()
 
-    print("Loading DRCOG 2024 pavement polygons & Boulder GIS bike network...")
+    providers = tuple(p.strip() for p in args.providers.split(",") if p.strip())
+    area_filter = {a.strip() for a in args.areas.split(",") if a.strip()} if args.areas else None
+    qc_area_filter = {a.strip() for a in args.qc_areas.split(",") if a.strip()} if args.qc_areas else None
+
+    osm_paths = [p for p in UNIFIED_GRAPH_CONFIG["osm_cache_files"] if os.path.isfile(p)]
+    stress_paths = [p for p in UNIFIED_GRAPH_CONFIG["stress_cache_files"] if os.path.isfile(p)]
+    offstreet_paths = [p for p in UNIFIED_GRAPH_CONFIG["offstreet_cache_files"] if os.path.isfile(p)]
+
+    print(f"Loading DRCOG 2024 pavement polygons + {len(osm_paths)} OSM files + {len(stress_paths)} GIS bike-lane layers...")
     pavement_features = load_pavement_features(DEFAULT_PAVEMENT_PATH)
-    pave_idx = build_pavement_index(pavement_features)
-    bike_idx = build_bike_lane_index(os.path.join(BACKEND_DIR, "boulder_bike_stress_data.json"))
+    pave_idx = build_pavement_index(pavement_features, bbox=UNIFIED_SERVICE_BBOX)
+    osm_nodes, osm_ways = load_merged_osm_network(osm_paths, bbox=UNIFIED_SERVICE_BBOX)
+    onroad_bike_idx, discovery_bike_idx = build_bike_lane_index(
+        stress_paths,
+        osm_nodes=osm_nodes,
+        osm_ways=osm_ways,
+        offstreet_paths=offstreet_paths,
+    )
 
-    boulder_osm = os.path.join(BACKEND_DIR, "boulder_osm_data.json")
-    print("Building OSM crosswalk & one-way indices...")
-    osm_markings, _ = build_road_markings_features(pavement_features, osm_paths=[boulder_osm], aerial_markings_path=None)
+    print("Building Front Range OSM crosswalk & one-way indices...")
+    osm_markings, _ = build_road_markings_features(pavement_features, osm_paths=osm_paths, aerial_markings_path=None)
     osm_cw_idx = build_osm_crosswalk_index(osm_markings)
-    osm_oneway_idx = build_osm_oneway_index(boulder_osm)
+    osm_oneway_idx = build_osm_oneway_index(osm_nodes, osm_ways)
 
-    candidates = discover_boulder_bike_intersections(boulder_osm, bike_idx, pave_idx)
-    print(f"Discovered {len(candidates)} Boulder bike-corridor arterial/collector intersections.")
+    candidates = discover_front_range_bike_intersections(
+        osm_nodes,
+        osm_ways,
+        discovery_bike_idx,
+        onroad_bike_idx,
+        pave_idx,
+        bbox=UNIFIED_SERVICE_BBOX,
+    )
+    if area_filter:
+        candidates = [c for c in candidates if c["area"] in area_filter]
+    area_cand_counts = Counter(c["area"] for c in candidates)
+    print(f"Discovered {len(candidates)} Front Range bike-corridor intersections: {dict(sorted(area_cand_counts.items()))}")
 
     limit = 0 if args.all else int(args.limit)
     batch = candidates if limit <= 0 else candidates[:limit]
-    print(f"Extracting top {len(batch)} intersections (cache: {args.cache_dir})...")
+    print(f"Extracting {len(batch)} intersections with providers={list(providers)} (workers={args.workers}, cache={args.cache_dir})...")
 
     qc_dir = os.path.join(os.path.dirname(os.path.abspath(args.qc_html)), "qc_overlays") if args.qc_html else None
-    intersections_out: list[dict] = []
-    features_out: list[dict] = []
-    qc_cards: list[dict] = []
-    # Cross-intersection dedupe index: mark_kind -> list of (lon, lat) midpoints already emitted
-    seen_midpoints: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    mx_dedupe = 111320.0 * math.cos(math.radians(40.015))
-    my_dedupe = 110540.0
 
-    def _feat_midpoint(geom: dict) -> tuple[float, float] | None:
-        gtype = geom.get("type")
-        coords = geom.get("coordinates")
-        if not coords:
-            return None
-        if gtype == "Point":
-            return (float(coords[0]), float(coords[1]))
-        if gtype == "LineString":
-            return (0.5 * (float(coords[0][0]) + float(coords[-1][0])), 0.5 * (float(coords[0][1]) + float(coords[-1][1])))
-        if gtype == "Polygon" and coords[0]:
-            ring = coords[0]
-            return (sum(float(p[0]) for p in ring) / len(ring), sum(float(p[1]) for p in ring) / len(ring))
-        return None
-
-    for i, inter in enumerate(batch, start=1):
+    # Pre-fetch & extract concurrently (while keeping deterministic candidate ordering for merge/dedupe)
+    def _run_one(inter: dict) -> tuple[dict, dict | None, str | None]:
+        want_qc = bool(qc_dir and (qc_area_filter is None or inter["area"] in qc_area_filter))
         try:
             res = extract_intersection_geojson(
                 inter,
                 pave_idx,
-                bike_idx,
+                onroad_bike_idx,
                 osm_cw_idx,
                 args.cache_dir,
                 osm_oneway_idx=osm_oneway_idx,
-                qc_out_dir=qc_dir,
+                providers=providers,
+                qc_out_dir=qc_dir if want_qc else None,
             )
+            return inter, res, None
         except Exception as exc:
-            print(f"  [{i}/{len(batch)}] SKIP {inter['name']}: {exc}")
-            continue
-        if res is None:
-            print(f"  [{i}/{len(batch)}] SKIP {inter['name']} (insufficient aerial evidence)")
-            continue
-        meta = res["intersection"]
+            return inter, None, str(exc)
+
+    raw_results: list[tuple[dict, dict | None, str | None]] = []
+    if args.workers > 1 and len(batch) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+            raw_results = list(pool.map(_run_one, batch))
+    else:
+        raw_results = [_run_one(inter) for inter in batch]
+
+    intersections_out: list[dict] = []
+    features_out: list[dict] = []
+    qc_cards: list[dict] = []
+    # Cross-intersection dedupe indices
+    seen_midpoints: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    seen_centers: list[tuple[float, float]] = []
+    seen_ids: set[str] = set()
+    mx_dedupe = 111320.0 * math.cos(math.radians(39.98))
+    my_dedupe = 110540.0
+
+    def _accept_record(meta: dict, feats: list[dict], qc_card: dict | None = None) -> bool:
+        lat, lon = float(meta["lat"]), float(meta["lon"])
+        # Prevent duplicate/overlapping intersection records within 22 m
+        if any(math.hypot((lon - olon) * mx_dedupe, (lat - olat) * my_dedupe) < 22.0 for olon, olat in seen_centers):
+            return False
         deduped_feats: list[dict] = []
         new_midpoints: list[tuple[str, tuple[float, float]]] = []
-        for feat in res["features"]:
+        for feat in feats:
             mk = str((feat.get("properties") or {}).get("mark_kind") or "")
             mp = _feat_midpoint(feat["geometry"])
             if mp is not None and mk in ("crosswalk", "bike_crosswalk", "stop_bar", "bike_merge_zone", "bike_box"):
@@ -1425,26 +1958,69 @@ def main() -> int:
                     continue
                 new_midpoints.append((mk, mp))
             deduped_feats.append(feat)
+        if not deduped_feats:
+            return False
+        # Ensure unique intersection ID
+        iid = str(meta["id"])
+        if iid in seen_ids:
+            suffix = 2
+            while f"{iid}_{suffix}" in seen_ids:
+                suffix += 1
+            iid = f"{iid}_{suffix}"
+            meta = dict(meta, id=iid)
+            for feat in deduped_feats:
+                feat["properties"]["intersection_id"] = iid
+        seen_ids.add(iid)
+        seen_centers.append((lon, lat))
         for mk, mp in new_midpoints:
             seen_midpoints[mk].append(mp)
-        if not deduped_feats:
-            continue
         intersections_out.append(meta)
         features_out.extend(deduped_feats)
-        if res["qc_card"]:
-            qc_cards.append(res["qc_card"])
-        c = meta["counts"]
-        print(
-            f"  [{i}/{len(batch)}] OK   {inter['name']:36s} "
-            f"cw={c['crosswalk']} bz={c['bike_crosswalk']} mz={c['bike_merge_zone']} "
-            f"box={c['bike_box']} pc={c['protected_corner']} sb={c['stop_bar']} (conf={meta['confidence']})"
-        )
+        if qc_card is not None:
+            qc_cards.append(qc_card)
+        return True
+
+    ok_count = 0
+    for i, (inter, res, err) in enumerate(raw_results, start=1):
+        if err is not None:
+            print(f"  [{i}/{len(batch)}] ERR  {inter['name']}: {err}")
+            continue
+        if res is None:
+            continue
+        meta = res["intersection"]
+        if _accept_record(meta, res["features"], res["qc_card"]):
+            ok_count += 1
+            c = meta["counts"]
+            print(
+                f"  [{i}/{len(batch)}] OK   [{meta['area']:18s}] {inter['name']:36s} "
+                f"src={meta['aerial_source']:16s} cw={c['crosswalk']} bz={c['bike_crosswalk']} "
+                f"mz={c['bike_merge_zone']} box={c['bike_box']} pc={c['protected_corner']} sb={c['stop_bar']} (conf={meta['confidence']})"
+            )
+
+    # Preserve/merge any existing high-confidence intersections not replaced by this run
+    preserved_count = 0
+    if args.preserve_existing:
+        prev_inters, prev_feats_by_id = _load_existing_boulder_baseline(args.preserve_existing)
+        for prev in prev_inters:
+            pfeats = prev_feats_by_id.get(prev["id"], [])
+            if not pfeats:
+                continue
+            if _accept_record(prev, pfeats, None):
+                preserved_count += 1
+        if preserved_count:
+            print(f"Preserved {preserved_count} existing baseline intersections from {args.preserve_existing}")
+
+    source_counts = Counter(it.get("aerial_source", "unknown") for it in intersections_out)
+    area_counts = Counter(it.get("area", "front_range") for it in intersections_out)
 
     payload = {
         "type": "FeatureCollection",
         "metadata": {
-            "version": 1,
-            "source": "boulder_2024_3in_aerial",
+            "version": 2,
+            "source": "front_range_aerial_orthophotos",
+            "providers": list(providers),
+            "source_counts": dict(sorted(source_counts.items())),
+            "area_counts": dict(sorted(area_counts.items())),
             "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "intersections_processed": len(batch),
             "intersections_extracted": len(intersections_out),
@@ -1458,10 +2034,23 @@ def main() -> int:
         json.dump(payload, handle, separators=(",", ":"))
     size_kb = os.path.getsize(args.out) / 1024.0
     print(f"\nWrote {args.out} ({size_kb:.1f} KB, {len(intersections_out)} intersections, {len(features_out)} features)")
+    print(f"  By source: {dict(sorted(source_counts.items()))}")
+    print(f"  By area  : {dict(sorted(area_counts.items()))}")
 
     if args.qc_html and qc_cards:
-        write_qc_html(qc_cards, args.qc_html)
-        print(f"Wrote visual QC sheet: {args.qc_html} ({len(qc_cards)} intersections)")
+        # Sort QC cards to showcase highest-feature / highest-confidence intersections first
+        qc_sorted = sorted(
+            qc_cards,
+            key=lambda c: (
+                -(c["counts"]["bike_crosswalk"] * 3 + c["counts"]["bike_box"] * 3 + c["counts"]["bike_merge_zone"] * 2 + c["counts"]["crosswalk"]),
+                -c["confidence"],
+                c["name"],
+            ),
+        )
+        if args.qc_max > 0:
+            qc_sorted = qc_sorted[: args.qc_max]
+        write_qc_html(qc_sorted, args.qc_html)
+        print(f"Wrote visual QC sheet: {args.qc_html} ({len(qc_sorted)} of {len(qc_cards)} intersections)")
 
     return 0
 
