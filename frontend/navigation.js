@@ -794,6 +794,15 @@ const Navigation = (() => {
         }
 
         state.position = { lat: smoothLat, lng: smoothLng, accuracy, speed };
+        if (typeof window.onNavigationLocationUpdate === 'function') {
+            window.onNavigationLocationUpdate(smoothLat, smoothLng);
+            const updatedRegion = typeof window.getNavigationHelperContext === 'function'
+                ? window.getNavigationHelperContext()?.region
+                : null;
+            if (updatedRegion) {
+                state.routeRegion = updatedRegion;
+            }
+        }
 
         // Seamlessly exit manual fallback once a live GPS lock is acquired
         if (state.manualFallback || state.gpsFallbackTimer) {

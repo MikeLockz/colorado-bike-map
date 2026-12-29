@@ -228,7 +228,7 @@ struct MainMapView: View {
                     fitMap(to: historyFitCoordinates(start: startCoord, end: endCoord), insets: .historyBanner)
                 } else if viewModel.routeResponse != nil {
                     fitMap(to: routeFitCoordinates(for: viewModel.routeResponse), insets: .routeCard)
-                } else if viewModel.hasManualRegionSelection {
+                } else if viewModel.consumePendingRegionCameraFocus() {
                     centerMapOnActiveRegion()
                 }
             }
@@ -237,11 +237,15 @@ struct MainMapView: View {
             if let loc = newLocation {
                 DispatchQueue.main.async {
                     viewModel.currentLocation = loc.coordinate
-                    viewModel.selectAutomaticRegion(for: loc.coordinate)
+                    viewModel.syncAutomaticRegion(isNavigating: navigationManager.isActive)
                     // Auto-initialize starting point to current location if not set yet
                     if viewModel.startLocation == nil,
-                       viewModel.routingRegions.first(where: { $0.id == viewModel.activeRegionId })?.contains(loc.coordinate) == true {
-                        viewModel.setStartLocation(loc.coordinate, startName: nil)
+                       viewModel.isWithinServiceArea(loc.coordinate) {
+                        viewModel.setStartLocation(
+                            loc.coordinate,
+                            startName: nil,
+                            updateRegion: !viewModel.hasManualRegionSelection
+                        )
                     }
 
                     if !hasCenteredInitialLocation && !viewModel.hasManualRegionSelection && viewModel.routeResponse == nil && viewModel.selectedHistoryRoute == nil && !viewModel.isSelectingHomeLocation && mapSelectionMode == nil {
@@ -268,9 +272,23 @@ struct MainMapView: View {
                 seedHomeSelectionFromCurrentLocation()
             }
         }
-        .onChange(of: viewModel.activeRegionId) { _, _ in
+        .onChange(of: viewModel.regionCameraFocusToken) { _, newToken in
+            guard newToken != nil else { return }
+            _ = viewModel.consumePendingRegionCameraFocus()
             if !navigationManager.isActive {
                 centerMapOnActiveRegion()
+            }
+        }
+        .onChange(of: cameraPosition) { _, newPos in
+            guard !navigationManager.isActive,
+                  let center = newPos.camera?.centerCoordinate ?? newPos.region?.center else { return }
+            viewModel.mapViewportCenter = center
+            if !viewModel.hasManualRegionSelection,
+               viewModel.startLocation == nil,
+               viewModel.endLocation == nil,
+               viewModel.selectedHistoryRoute == nil,
+               viewModel.currentLocation.flatMap({ viewModel.resolveNamedRegionId(for: $0) }) == nil {
+                viewModel.syncAutomaticRegion()
             }
         }
         .onChange(of: viewModel.startLocation) { _, newLoc in
@@ -606,7 +624,11 @@ struct MainMapView: View {
         locationManager.startUpdating()
         
         if let userLoc = locationManager.currentLocation {
+            viewModel.currentLocation = userLoc.coordinate
+            viewModel.syncAutomaticRegion(forceAuto: true, preferLocation: true)
             centerMap(on: userLoc.coordinate, spanDelta: 0.02)
+        } else {
+            viewModel.enableAutomaticRegionSelection()
         }
     }
 
@@ -893,11 +915,23 @@ struct MainMapView: View {
 
                 if viewModel.routingRegions.count > 1 {
                     Menu {
+                        Button {
+                            viewModel.enableAutomaticRegionSelection()
+                        } label: {
+                            if !viewModel.hasManualRegionSelection {
+                                Label("Auto", systemImage: "checkmark")
+                            } else {
+                                Text("Auto")
+                            }
+                        }
+
+                        Divider()
+
                         ForEach(viewModel.routingRegions) { region in
                             Button {
                                 viewModel.setActiveRegion(region.id, manual: true)
                             } label: {
-                                if region.id == viewModel.activeRegionId {
+                                if viewModel.hasManualRegionSelection && region.id == viewModel.activeRegionId {
                                     Label(region.name, systemImage: "checkmark")
                                 } else {
                                     Text(region.name)
@@ -906,7 +940,7 @@ struct MainMapView: View {
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "map")
+                            Image(systemName: viewModel.regionSelectionSource == .autoLocation ? "location.fill" : "map")
                                 .font(.caption2)
                             Text(viewModel.routingRegions.first(where: { $0.id == viewModel.activeRegionId })?.name ?? "Area")
                                 .font(.caption.weight(.semibold))

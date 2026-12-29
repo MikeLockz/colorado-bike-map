@@ -454,7 +454,7 @@ test('applySharedRoutePayload exits viewer on route failure and respects user Ex
     assert.ok(fnStart > 0 && fnEnd > fnStart);
 
     const makeSandbox = (loadPresetImpl) => {
-        const calls = { enter: [], exit: [] };
+        const calls = { enter: [], exit: [], autoRegion: [] };
         const sandbox = {
             unifiedRoutingEnabled: true,
             regionsConfig: {},
@@ -470,6 +470,9 @@ test('applySharedRoutePayload exits viewer on route failure and respects user Ex
             activeRouteBoundsPoints: [],
             map: {},
             document: { querySelectorAll: () => [] },
+            syncAutoRegion(opts) {
+                calls.autoRegion.push(opts);
+            },
             switchAppSection() {},
             enterSharedRouteViewerMode(opts) {
                 sandbox.isSharedRouteViewerActive = true;

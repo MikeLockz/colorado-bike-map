@@ -866,4 +866,93 @@ struct ColoradoBikeMapTests {
         #expect(BikeRouteDesignation.multiUsePath.inspectionLabel(rawFacilityType: "Multi-Use Path") == "Multi-Use Path")
     }
 
+    @Test @MainActor func autoRegionResolvesOverlappingBboxesAndCorridor() {
+        let vm = MapViewModel()
+        vm.unifiedRoutingEnabled = true
+
+        // Overlapping towns inside Broomfield's larger bbox should resolve to their specific town
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 40.015, longitude: -105.24)) == "boulder")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.94, longitude: -105.075)) == "broomfield")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.978, longitude: -105.132)) == "louisville_lafayette")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.952, longitude: -105.168)) == "superior")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 40.025, longitude: -105.050)) == "erie")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.895, longitude: -105.055)) == "westminster")
+
+        // Corridor coordinate (Davidson Mesa) falls back to nearest named region within service area
+        let corridorRegion = vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.970, longitude: -105.175))
+        #expect(corridorRegion != nil)
+
+        // Outside Front Range returns nil
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 0, longitude: 0)) == nil)
+    }
+
+    @Test @MainActor func autoRegionReactsToUserLocationRouteAndManualOverride() {
+        let vm = MapViewModel()
+        vm.unifiedRoutingEnabled = true
+
+        let boulderCoord = CLLocationCoordinate2D(latitude: 40.015, longitude: -105.24)
+        let louisvilleCoord = CLLocationCoordinate2D(latitude: 39.978, longitude: -105.132)
+        let erieCoord = CLLocationCoordinate2D(latitude: 40.050, longitude: -105.050)
+        let superiorCoord = CLLocationCoordinate2D(latitude: 39.946, longitude: -105.162)
+
+        // 1. User location auto-selects without firing manual camera jump token
+        vm.selectAutomaticRegion(for: louisvilleCoord)
+        #expect(vm.activeRegionId == "louisville_lafayette")
+        #expect(vm.regionSelectionSource == .autoLocation)
+        #expect(vm.hasManualRegionSelection == false)
+        #expect(vm.consumePendingRegionCameraFocus() == false)
+
+        // 2. Manual selection holds against ambient GPS ticks and triggers camera focus
+        vm.setActiveRegion("erie", manual: true)
+        #expect(vm.activeRegionId == "erie")
+        #expect(vm.hasManualRegionSelection == true)
+        #expect(vm.consumePendingRegionCameraFocus() == true)
+
+        vm.selectAutomaticRegion(for: louisvilleCoord)
+        #expect(vm.activeRegionId == "erie")
+        #expect(vm.hasManualRegionSelection == true)
+
+        // 3. Setting a route point re-engages auto mode and follows the route location
+        vm.setStartLocation(boulderCoord, startName: "Boulder")
+        #expect(vm.activeRegionId == "boulder")
+        #expect(vm.regionSelectionSource == .autoRoute)
+        #expect(vm.hasManualRegionSelection == false)
+        #expect(vm.consumePendingRegionCameraFocus() == false)
+
+        // Ambient GPS tick in Louisville does not override active route in Boulder
+        vm.selectAutomaticRegion(for: louisvilleCoord)
+        #expect(vm.activeRegionId == "boulder")
+        #expect(vm.regionSelectionSource == .autoRoute)
+
+        // Setting a destination in Superior reactively switches to Superior
+        vm.setEndLocation(superiorCoord, destinationName: "Superior")
+        #expect(vm.activeRegionId == "superior")
+        #expect(vm.regionSelectionSource == .autoRoute)
+
+        // Clearing destination snaps back to start (Boulder)
+        vm.clearEndLocation()
+        #expect(vm.activeRegionId == "boulder")
+        #expect(vm.regionSelectionSource == .autoRoute)
+
+        // Clearing start snaps back to user location (Louisville & Lafayette)
+        vm.clearStartLocation()
+        #expect(vm.activeRegionId == "louisville_lafayette")
+        #expect(vm.regionSelectionSource == .autoLocation)
+
+        // Active navigation follows live GPS across borders even with a route set
+        vm.setStartLocation(boulderCoord, startName: "Boulder")
+        #expect(vm.activeRegionId == "boulder")
+        vm.currentLocation = erieCoord
+        vm.syncAutomaticRegion(isNavigating: true)
+        #expect(vm.activeRegionId == "erie")
+        #expect(vm.regionSelectionSource == .autoLocation)
+
+        // Tapping Auto clears manual override
+        vm.setActiveRegion("westminster", manual: true)
+        #expect(vm.activeRegionId == "westminster")
+        vm.enableAutomaticRegionSelection()
+        #expect(vm.hasManualRegionSelection == false)
+        #expect(vm.activeRegionId == "boulder")
+    }
+
 }

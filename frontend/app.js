@@ -19,6 +19,12 @@ let unifiedGraphId = "front_range";
 let serviceBbox = [39.88, -105.30, 40.09, -104.98];
 let unifiedResourcesLoaded = false;
 let regionSwitchGeneration = 0;
+const AUTO_REGION_OPTION_VALUE = "__auto__";
+let regionSelectionMode = "auto"; // "auto" | "manual"
+let autoRegionSource = "default"; // "route" | "location" | "map" | "default"
+let lastKnownUserLocation = null; // { lat, lng }
+let lastRouteRegionAnchor = "start"; // "start" | "end" | "waypoint"
+let mapMoveRegionDebounceTimer = null;
 let allPresets = [];
 let startMarker = null;
 let endMarker = null;
@@ -622,11 +628,17 @@ async function loadBackendConfig() {
         // 4. Save presets and render active region presets
         allPresets = config.presets || [];
         const savedRegion = sessionStorage.getItem("active_routing_region");
-        const deepLinkRegion = initialUrlMapView ? getRegionForCoords(initialUrlMapView.lat, initialUrlMapView.lon) : null;
+        const deepLinkRegion = initialUrlMapView ? resolveNamedRegionForCoords(initialUrlMapView.lat, initialUrlMapView.lon) : null;
+        const hasSavedManualRegion = Boolean(savedRegion && regionsConfig[savedRegion] && !deepLinkRegion);
         const initialRegion = (deepLinkRegion && regionsConfig[deepLinkRegion])
             ? deepLinkRegion
-            : ((savedRegion && regionsConfig[savedRegion]) ? savedRegion : defaultRegionId);
-        switchRegion(initialRegion, { manual: false, preserveCamera: Boolean(initialUrlMapView || hasIncomingSharedRoute) });
+            : (hasSavedManualRegion ? savedRegion : defaultRegionId);
+        regionSelectionMode = hasSavedManualRegion ? "manual" : "auto";
+        autoRegionSource = deepLinkRegion ? "map" : "default";
+        switchRegion(initialRegion, {
+            manual: hasSavedManualRegion,
+            preserveCamera: Boolean(initialUrlMapView || hasIncomingSharedRoute)
+        });
         if (initialUrlMapView && map) {
             map.jumpTo({ center: [initialUrlMapView.lon, initialUrlMapView.lat], zoom: initialUrlMapView.zoom });
         }
@@ -731,7 +743,6 @@ function fallbackLocalRendering() {
     ];
     populateRegionSelector();
     switchRegion(defaultRegionId, { manual: false });
-    switchRegion("boulder");
 
     initSliders();
     initEventListeners();
@@ -1281,6 +1292,16 @@ function initMap() {
     map.on("mousemove", handleMapMouseMove);
     map.on("mouseout", clearHoverFeedback);
     map.on("movestart", hideMapContextMenu);
+    map.on("moveend", () => {
+        clearTimeout(mapMoveRegionDebounceTimer);
+        mapMoveRegionDebounceTimer = setTimeout(() => {
+            if (regionSelectionMode !== "auto") return;
+            if (document.getElementById("nav-overlay")?.classList.contains("visible")) return;
+            if (startMarker || endMarker || getActiveWaypointObjects().length > 0 || activePlanMapSource === "history") return;
+            if (lastKnownUserLocation && resolveNamedRegionForCoords(lastKnownUserLocation.lat, lastKnownUserLocation.lng)) return;
+            syncAutoRegion({ preserveCamera: true });
+        }, 250);
+    });
     map.on("zoom", () => renderActiveCrossingsForCurrentZoom());
     map.on("zoomend", () => renderActiveCrossingsForCurrentZoom());
 
@@ -1799,6 +1820,7 @@ function setupMarkerEvents(target, marker) {
             setCurrentRouteTitle();
         }
         fetchNearestPlaceImmediately(target, getMarkerLatLng(marker));
+        syncAutoRegion({ force: true, preferTarget: target, explicitCoords: getMarkerLatLng(marker), preserveCamera: true });
         updateSaveRouteButtonState();
         calculateRoute({ skipFitBounds: true });
     });
@@ -1870,6 +1892,9 @@ function setRoutePoint(target, latlngLike, options = {}) {
     activeSavedRouteId = null;
     activeOfficialRouteType = null;
     clearSharedRouteViewState();
+    if (!options.skipAutoRegion) {
+        syncAutoRegion({ force: true, preferTarget: target, explicitCoords: latlng, preserveCamera: true });
+    }
     updateRoutePlannerToolbarState();
     updateSaveRouteButtonState();
     if (startMarker && endMarker && !options.skipCalculate) {
@@ -2007,6 +2032,7 @@ function addStopAtCoordinate(latlngLike, options = {}) {
     }
     renderWaypointRows();
     syncWaypointMarkers();
+    syncAutoRegion({ force: true, preferTarget: "waypoint", explicitCoords: ll, preserveCamera: true });
     updateRoutePlannerToolbarState();
     updateSaveRouteButtonState();
     if (!options.label && wp.kind === "stop") {
@@ -2035,6 +2061,7 @@ function setWaypointCoordinate(waypointId, latlngLike, options = {}) {
     }
     renderWaypointRows();
     syncWaypointMarkers();
+    syncAutoRegion({ force: true, preferTarget: "waypoint", explicitCoords: ll, preserveCamera: true });
     updateRoutePlannerToolbarState();
     updateSaveRouteButtonState();
     if (startMarker && endMarker && !options.skipCalculate) {
@@ -2049,6 +2076,7 @@ function removeWaypointById(waypointId, options = {}) {
     currentWaypoints.splice(idx, 1);
     renderWaypointRows();
     syncWaypointMarkers();
+    syncAutoRegion({ preserveCamera: true });
     updateRoutePlannerToolbarState();
     updateSaveRouteButtonState();
     if (startMarker && endMarker && !options.skipCalculate) {
@@ -2270,6 +2298,7 @@ function syncWaypointMarkers() {
             wp.lat = ll.lat;
             wp.lon = ll.lng;
             detachOfficialAndSavedState();
+            syncAutoRegion({ force: true, preferTarget: "waypoint", explicitCoords: ll, preserveCamera: true });
             if (wp.kind === "stop") {
                 fetchNearestPlaceImmediately(wp.id, ll);
             }
@@ -3193,6 +3222,7 @@ function initEventListeners() {
             lastRouteLegs = [];
             clearPolylines();
             document.getElementById("route-info").classList.add("hidden");
+            syncAutoRegion({ preserveCamera: true });
             updateRoutePlannerToolbarState();
             updateSaveRouteButtonState();
         });
@@ -3221,6 +3251,7 @@ function initEventListeners() {
             setCurrentRouteTitle();
             clearPolylines();
             document.getElementById("route-info").classList.add("hidden");
+            syncAutoRegion({ preserveCamera: true });
             updateRoutePlannerToolbarState();
             updateSaveRouteButtonState();
         });
@@ -4582,9 +4613,14 @@ function initShareRouteControls() {
 
 async function applySharedRoutePayload(route) {
     if (!route) return;
-    if (!unifiedRoutingEnabled && route.region && regionsConfig[route.region] && activeRegionId !== route.region) {
-        switchRegion(route.region, { manual: true });
-    }
+    syncAutoRegion({
+        force: true,
+        explicitCoords: Number.isFinite(Number(route.start_lat)) && Number.isFinite(Number(route.start_lon))
+            ? { lat: Number(route.start_lat), lng: Number(route.start_lon) }
+            : null,
+        explicitRegion: route.region,
+        preserveCamera: true
+    });
     activeSavedRouteId = null;
     activeOfficialRouteType = null;
     isViewingSharedRoute = true;
@@ -4948,9 +4984,14 @@ async function syncPendingSavedRoutes() {
 async function applySavedRoute(route) {
     if (!route) return;
     clearSharedRouteViewState();
-    if (!unifiedRoutingEnabled && route.region && regionsConfig[route.region] && activeRegionId !== route.region) {
-        switchRegion(route.region, { manual: true });
-    }
+    syncAutoRegion({
+        force: true,
+        explicitCoords: Number.isFinite(Number(route.start_lat)) && Number.isFinite(Number(route.start_lon))
+            ? { lat: Number(route.start_lat), lng: Number(route.start_lon) }
+            : null,
+        explicitRegion: route.region,
+        preserveCamera: true
+    });
     activeSavedRouteId = route.local_id;
     activeOfficialRouteType = null;
     document.querySelectorAll(".preset-item.active").forEach(el => el.classList.remove("active"));
@@ -5100,6 +5141,7 @@ function clearRoute() {
     lastRouteElevationGainMeters = null;
     updateSaveRouteButtonState();
     document.querySelectorAll(".history-item").forEach(x => x.classList.remove("active"));
+    syncAutoRegion({ preserveCamera: true });
 }
 
 function clearWaypoints() {
@@ -5406,6 +5448,12 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
                 popupHtml: "<strong>Valmont Bike Park</strong><br>End of Official Tour"
             });
             updateRouteInputValue("end", "Valmont Bike Park");
+            syncAutoRegion({
+                force: true,
+                explicitCoords: { lat: 40.030, lng: -105.234 },
+                explicitRegion: "boulder",
+                preserveCamera: true
+            });
             
             // Render turn-by-turn directions
             renderTurnByTurn(routeType);
@@ -5485,6 +5533,12 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
 
     renderWaypointRows();
     syncWaypointMarkers();
+    syncAutoRegion({
+        force: true,
+        preferTarget: "start",
+        explicitCoords: startLatLng,
+        preserveCamera: true
+    });
 
     // Render official turn-by-turn directions if applicable
     renderTurnByTurn(routeType);
@@ -5751,27 +5805,127 @@ function generateDynamicCues(segments, legs = null, activeWaypoints = null) {
 let userGPSMarker = null;
 
 // Multi-Region helper functions
-function getRegionForCoords(lat, lon) {
+function getMostSpecificNamedRegionForCoords(lat, lon) {
+    const numLat = Number(lat);
+    const numLon = Number(lon);
+    if (!Number.isFinite(numLat) || !Number.isFinite(numLon)) return null;
+    let bestId = null;
+    let bestArea = Infinity;
+    let bestOrder = Infinity;
     for (const [rId, config] of Object.entries(regionsConfig)) {
-        const bbox = config.bbox; // [min_lat, min_lon, max_lat, max_lon]
-        if (lat >= bbox[0] && lat <= bbox[2] && lon >= bbox[1] && lon <= bbox[3]) {
-            return rId;
+        const bbox = config?.bbox; // [min_lat, min_lon, max_lat, max_lon]
+        if (!Array.isArray(bbox) || bbox.length !== 4) continue;
+        if (numLat >= bbox[0] && numLat <= bbox[2] && numLon >= bbox[1] && numLon <= bbox[3]) {
+            const area = Math.abs(bbox[2] - bbox[0]) * Math.abs(bbox[3] - bbox[1]);
+            const order = Number.isFinite(Number(config?.display_order)) ? Number(config.display_order) : 999;
+            if (area < bestArea || (area === bestArea && (order < bestOrder || (order === bestOrder && String(rId) < String(bestId))))) {
+                bestArea = area;
+                bestOrder = order;
+                bestId = rId;
+            }
         }
     }
-    if (
+    return bestId;
+}
+
+function isWithinUnifiedServiceBbox(lat, lon) {
+    const numLat = Number(lat);
+    const numLon = Number(lon);
+    return (
+        Number.isFinite(numLat) &&
+        Number.isFinite(numLon) &&
         unifiedRoutingEnabled &&
         Array.isArray(serviceBbox) &&
         serviceBbox.length === 4 &&
-        lat >= serviceBbox[0] && lat <= serviceBbox[2] &&
-        lon >= serviceBbox[1] && lon <= serviceBbox[3]
-    ) {
+        numLat >= serviceBbox[0] && numLat <= serviceBbox[2] &&
+        numLon >= serviceBbox[1] && numLon <= serviceBbox[3]
+    );
+}
+
+function getRegionForCoords(lat, lon) {
+    const named = getMostSpecificNamedRegionForCoords(lat, lon);
+    if (named) return named;
+    if (isWithinUnifiedServiceBbox(lat, lon)) {
         return unifiedGraphId;
     }
     return null;
 }
 
+function resolveNamedRegionForCoords(lat, lon) {
+    const numLat = Number(lat);
+    const numLon = Number(lon);
+    if (!Number.isFinite(numLat) || !Number.isFinite(numLon)) return null;
+    const containing = getMostSpecificNamedRegionForCoords(numLat, numLon);
+    if (containing) return containing;
+    if (!isWithinUnifiedServiceBbox(numLat, numLon)) return null;
+
+    // Coordinate is in a Front Range corridor between named bboxes: pick nearest named region.
+    let bestId = null;
+    let bestBboxDistSq = Infinity;
+    let bestCenterDistSq = Infinity;
+    let bestOrder = Infinity;
+    for (const [rId, config] of Object.entries(regionsConfig)) {
+        const bbox = config?.bbox;
+        if (!Array.isArray(bbox) || bbox.length !== 4) continue;
+        const clampedLat = Math.max(bbox[0], Math.min(bbox[2], numLat));
+        const clampedLon = Math.max(bbox[1], Math.min(bbox[3], numLon));
+        const dLat = numLat - clampedLat;
+        const dLon = numLon - clampedLon;
+        const bboxDistSq = dLat * dLat + dLon * dLon;
+        const centerLat = Array.isArray(config.center) ? Number(config.center[0]) : (bbox[0] + bbox[2]) / 2;
+        const centerLon = Array.isArray(config.center) ? Number(config.center[1]) : (bbox[1] + bbox[3]) / 2;
+        const centerDistSq = (numLat - centerLat) ** 2 + (numLon - centerLon) ** 2;
+        const order = Number.isFinite(Number(config?.display_order)) ? Number(config.display_order) : 999;
+        if (
+            bboxDistSq < bestBboxDistSq ||
+            (bboxDistSq === bestBboxDistSq && (
+                centerDistSq < bestCenterDistSq ||
+                (centerDistSq === bestCenterDistSq && order < bestOrder)
+            ))
+        ) {
+            bestBboxDistSq = bboxDistSq;
+            bestCenterDistSq = centerDistSq;
+            bestOrder = order;
+            bestId = rId;
+        }
+    }
+    return bestId;
+}
+
 function isWithinServiceArea(lat, lon) {
     return getRegionForCoords(lat, lon) !== null;
+}
+
+function syncRegionSelectorUI() {
+    const activeName = regionsConfig[activeRegionId]?.name || activeRegionId;
+    for (const selectId of ["region-select", "header-region-select"]) {
+        const select = document.getElementById(selectId);
+        if (!select) continue;
+        const autoOption = select.querySelector(`option[value="${AUTO_REGION_OPTION_VALUE}"]`);
+        if (autoOption) {
+            autoOption.textContent = `Auto · ${activeName}`;
+        }
+        const desiredValue = regionSelectionMode === "auto" && autoOption ? AUTO_REGION_OPTION_VALUE : activeRegionId;
+        if (select.value !== desiredValue) {
+            select.value = desiredValue;
+        }
+    }
+    const activeLabel = document.getElementById("active-region-label");
+    if (activeLabel) activeLabel.textContent = activeName;
+    const statusEl = document.getElementById("region-auto-status");
+    if (statusEl) {
+        if (regionSelectionMode === "manual") {
+            statusEl.textContent = `Jumped to ${activeName}. Returns to Auto when you plan a route or locate yourself.`;
+        } else if (autoRegionSource === "route") {
+            statusEl.textContent = `Auto-selected from your route (${activeName}). Pick an area to jump the map.`;
+        } else if (autoRegionSource === "location") {
+            statusEl.textContent = `Auto-selected from your location (${activeName}). Pick an area to jump the map.`;
+        } else if (autoRegionSource === "map") {
+            statusEl.textContent = `Auto-selected from the map area (${activeName}). Pick an area to jump the map.`;
+        } else {
+            statusEl.textContent = "Automatically matches your location or active route. Pick an area to jump the map.";
+        }
+    }
 }
 
 function populateRegionSelector() {
@@ -5788,15 +5942,154 @@ function populateRegionSelector() {
     });
     selects.forEach((select) => {
         select.innerHTML = "";
+        const autoOpt = document.createElement("option");
+        autoOpt.value = AUTO_REGION_OPTION_VALUE;
+        autoOpt.textContent = `Auto · ${regionsConfig[activeRegionId]?.name || "Auto"}`;
+        select.appendChild(autoOpt);
         for (const [rId, config] of sortedRegions) {
             const opt = document.createElement("option");
             opt.value = rId;
             opt.textContent = config.name;
             select.appendChild(opt);
         }
-        select.onchange = (e) => switchRegion(e.target.value, { manual: true });
+        select.onchange = (e) => {
+            if (e.target.value === AUTO_REGION_OPTION_VALUE) {
+                enableAutoRegionSelection();
+            } else {
+                switchRegion(e.target.value, { manual: true });
+            }
+        };
     });
+    syncRegionSelectorUI();
 }
+
+function enableAutoRegionSelection() {
+    regionSelectionMode = "auto";
+    sessionStorage.removeItem("active_routing_region");
+    const hasRoute = Boolean(startMarker || endMarker || getActiveWaypointObjects().length > 0 || activePlanMapSource === "history");
+    syncAutoRegion({ force: true, preserveCamera: hasRoute });
+}
+
+function recordUserLocationForRegion(lat, lon, { forceAuto = false, isNavigation = false, preferLocation = forceAuto, preserveCamera = true } = {}) {
+    const numLat = Number(lat);
+    const numLon = Number(lon);
+    if (!Number.isFinite(numLat) || !Number.isFinite(numLon)) return false;
+    lastKnownUserLocation = { lat: numLat, lng: numLon };
+    return syncAutoRegion({ force: forceAuto, isNavigation, preferLocation, preserveCamera });
+}
+
+function syncAutoRegion({
+    force = false,
+    preferTarget = null,
+    explicitCoords = null,
+    explicitRegion = null,
+    isNavigation = false,
+    preferLocation = false,
+    preserveCamera = true
+} = {}) {
+    if (preferTarget === "start" || preferTarget === "end" || preferTarget === "waypoint") {
+        lastRouteRegionAnchor = preferTarget;
+    }
+    if (force) {
+        regionSelectionMode = "auto";
+        sessionStorage.removeItem("active_routing_region");
+    }
+    if (regionSelectionMode === "manual") {
+        syncRegionSelectorUI();
+        return false;
+    }
+
+    let resolvedRegion = null;
+    let resolvedSource = "default";
+
+    // 1. Live GPS during active navigation (or explicit Locate Me) follows the rider's location first.
+    if ((isNavigation || preferLocation) && lastKnownUserLocation) {
+        const navRegion = resolveNamedRegionForCoords(lastKnownUserLocation.lat, lastKnownUserLocation.lng);
+        if (navRegion) {
+            resolvedRegion = navRegion;
+            resolvedSource = "location";
+        }
+    }
+
+    // 2. Active route points take priority over ambient user location when planning/viewing a route.
+    if (!resolvedRegion) {
+        const startLL = startMarker ? getMarkerLatLng(startMarker) : null;
+        const endLL = endMarker ? getMarkerLatLng(endMarker) : null;
+        const wpCoords = getActiveWaypointObjects().map(wp => ({ lat: wp.lat, lng: wp.lon }));
+        const anchor = preferTarget || lastRouteRegionAnchor;
+        const routeCandidates = [];
+        if (explicitCoords && Number.isFinite(Number(explicitCoords.lat)) && Number.isFinite(Number(explicitCoords.lng ?? explicitCoords.lon))) {
+            routeCandidates.push({
+                lat: Number(explicitCoords.lat),
+                lng: Number(explicitCoords.lng ?? explicitCoords.lon)
+            });
+        }
+        if (anchor === "end") {
+            if (endLL) routeCandidates.push(endLL);
+            if (startLL) routeCandidates.push(startLL);
+            routeCandidates.push(...wpCoords);
+        } else if (anchor === "waypoint") {
+            routeCandidates.push(...wpCoords.slice().reverse());
+            if (startLL) routeCandidates.push(startLL);
+            if (endLL) routeCandidates.push(endLL);
+        } else {
+            if (startLL) routeCandidates.push(startLL);
+            if (endLL) routeCandidates.push(endLL);
+            routeCandidates.push(...wpCoords);
+        }
+
+        for (const candidate of routeCandidates) {
+            const matched = resolveNamedRegionForCoords(candidate.lat, candidate.lng);
+            if (matched) {
+                resolvedRegion = matched;
+                resolvedSource = "route";
+                break;
+            }
+        }
+        if (!resolvedRegion && explicitRegion && regionsConfig[explicitRegion]) {
+            resolvedRegion = explicitRegion;
+            resolvedSource = "route";
+        }
+    }
+
+    // 3. User location when no route is active.
+    if (!resolvedRegion && lastKnownUserLocation) {
+        const locRegion = resolveNamedRegionForCoords(lastKnownUserLocation.lat, lastKnownUserLocation.lng);
+        if (locRegion) {
+            resolvedRegion = locRegion;
+            resolvedSource = "location";
+        }
+    }
+
+    // 4. Map viewport center when browsing without a route or in-area GPS fix.
+    if (!resolvedRegion && map && typeof map.getCenter === "function") {
+        const center = map.getCenter();
+        if (center && Number.isFinite(center.lat) && Number.isFinite(center.lng)) {
+            const mapRegion = resolveNamedRegionForCoords(center.lat, center.lng);
+            if (mapRegion) {
+                resolvedRegion = mapRegion;
+                resolvedSource = "map";
+            }
+        }
+    }
+
+    if (!resolvedRegion) {
+        resolvedRegion = regionsConfig[defaultRegionId] ? defaultRegionId : activeRegionId;
+        resolvedSource = "default";
+    }
+
+    autoRegionSource = resolvedSource;
+    if (resolvedRegion && regionsConfig[resolvedRegion] && resolvedRegion !== activeRegionId) {
+        switchRegion(resolvedRegion, { manual: false, preserveCamera, preserveRouteState: true });
+        return true;
+    }
+    syncRegionSelectorUI();
+    return false;
+}
+
+window.onNavigationLocationUpdate = function(lat, lng) {
+    recordUserLocationForRegion(lat, lng, { isNavigation: true, preserveCamera: true });
+};
 
 let initialRegionLookupPromise = null;
 
@@ -5805,26 +6098,38 @@ function selectInitialRegionFromLocation() {
         const startGeneration = regionSwitchGeneration;
         let settled = false;
         let safetyTimer = null;
-        const finish = (regionId) => {
+        const finish = (coordsOrNull) => {
             if (settled) return;
             settled = true;
             if (safetyTimer) {
                 clearTimeout(safetyTimer);
                 safetyTimer = null;
             }
+            if (coordsOrNull && Number.isFinite(coordsOrNull.lat) && Number.isFinite(coordsOrNull.lng)) {
+                lastKnownUserLocation = coordsOrNull;
+            }
             const userOrRouteTookOver =
                 regionSwitchGeneration !== startGeneration ||
+                regionSelectionMode === "manual" ||
                 hasIncomingSharedRoute ||
                 isViewingSharedRoute ||
                 Boolean(startMarker) ||
                 Boolean(endMarker);
-            if (!userOrRouteTookOver && regionId && regionId !== activeRegionId) {
-                switchRegion(regionId, { manual: false });
+            if (!userOrRouteTookOver && coordsOrNull) {
+                const regionId = resolveNamedRegionForCoords(coordsOrNull.lat, coordsOrNull.lng);
+                if (regionId) {
+                    autoRegionSource = "location";
+                    if (regionId !== activeRegionId) {
+                        switchRegion(regionId, { manual: false });
+                    } else {
+                        syncRegionSelectorUI();
+                    }
+                }
             }
             resolve();
         };
         if (!navigator.geolocation || hasSharedRouteQueryParams()) {
-            finish(defaultRegionId);
+            finish(null);
             return;
         }
         // Only query geolocation silently during startup if permission is already granted;
@@ -5841,30 +6146,30 @@ function selectInitialRegionFromLocation() {
             alreadyGranted = localStorage.getItem("geolocation_granted") === "true";
         }
         if (!alreadyGranted) {
-            finish(defaultRegionId);
+            finish(null);
             return;
         }
-        safetyTimer = setTimeout(() => finish(defaultRegionId), 3000);
+        safetyTimer = setTimeout(() => finish(null), 3000);
         try {
             navigator.geolocation.getCurrentPosition(
                 (position) => {
                     recordFreshBrowserPosition(position, { highAccuracy: false });
-                    finish(getRegionForCoords(position.coords.latitude, position.coords.longitude) || defaultRegionId);
+                    finish({ lat: position.coords.latitude, lng: position.coords.longitude });
                 },
-                () => finish(defaultRegionId),
+                () => finish(null),
                 { enableHighAccuracy: false, maximumAge: 300000, timeout: 2500 }
             );
         } catch (_) {
-            finish(defaultRegionId);
+            finish(null);
         }
     });
 }
 
-function switchRegion(regionId, { manual = false, preserveCamera = false } = {}) {
+function switchRegion(regionId, { manual = false, preserveCamera = false, preserveRouteState = false } = {}) {
     if (!regionsConfig[regionId]) {
         if (unifiedRoutingEnabled && regionId === unifiedGraphId) {
             if (unifiedResourcesLoaded) {
-                // Corridor coordinates (e.g. Superior/Louisville/Lafayette) keep the current map area
+                // Corridor coordinates keep the current named map area
                 // without clearing active routes or markers.
                 return;
             }
@@ -5876,18 +6181,13 @@ function switchRegion(regionId, { manual = false, preserveCamera = false } = {})
     }
     regionSwitchGeneration += 1;
     activeRegionId = regionId;
-    
-    // Update select element values if different
-    for (const selectId of ["region-select", "header-region-select"]) {
-        const select = document.getElementById(selectId);
-        if (select && select.value !== regionId) {
-            select.value = regionId;
-        }
+    regionSelectionMode = manual ? "manual" : "auto";
+    if (manual) {
+        sessionStorage.setItem("active_routing_region", regionId);
     }
-    const activeLabel = document.getElementById("active-region-label");
-    if (activeLabel) activeLabel.textContent = regionsConfig[regionId].name;
+    syncRegionSelectorUI();
     
-    if (!unifiedRoutingEnabled) {
+    if (!unifiedRoutingEnabled && !preserveRouteState) {
         // Clear map state when regions use isolated graphs
         if (startMarker) {
             removeMapMarker(startMarker);
@@ -5940,8 +6240,7 @@ function switchRegion(regionId, { manual = false, preserveCamera = false } = {})
             { padding: 24, duration: 500 }
         );
     }
-    
-    if (manual) sessionStorage.setItem("active_routing_region", regionId);
+
     console.log(`Switched active routing area to: ${regionId}`);
 }
 
@@ -6370,9 +6669,9 @@ async function autoLocateUser() {
         localStorage.removeItem("geolocation_denied");
         updateLocateButtonVisuals();
 
-        const matchedRegion = getRegionForCoords(lat, lon);
+        const matchedRegion = resolveNamedRegionForCoords(lat, lon);
         if (matchedRegion) {
-            switchRegion(matchedRegion);
+            recordUserLocationForRegion(lat, lon, { forceAuto: true, preserveCamera: true });
             map.easeTo({ center: [lon, lat], zoom: 15, duration: 500 });
 
             if (startMarker) {
@@ -6450,9 +6749,9 @@ function requestLocation() {
                 localStorage.removeItem("geolocation_denied");
                 updateLocateButtonVisuals();
 
-                const matchedRegion = getRegionForCoords(lat, lon);
+                const matchedRegion = resolveNamedRegionForCoords(lat, lon);
                 if (matchedRegion) {
-                    switchRegion(matchedRegion);
+                    recordUserLocationForRegion(lat, lon, { forceAuto: true, preserveCamera: true });
                     map.easeTo({ center: [lon, lat], zoom: 15, duration: 500 });
                     
                     if (startMarker) {
@@ -6587,9 +6886,9 @@ function onDemandLocate(isRetry = false) {
                 localStorage.removeItem("geolocation_denied");
                 updateLocateButtonVisuals();
 
-                const matchedRegion = getRegionForCoords(lat, lon);
+                const matchedRegion = resolveNamedRegionForCoords(lat, lon);
                 if (matchedRegion) {
-                    switchRegion(matchedRegion);
+                    recordUserLocationForRegion(lat, lon, { forceAuto: true, preserveCamera: true });
                     map.easeTo({ center: [lon, lat], zoom: 15, duration: 500 });
                     
                     if (startMarker) {
@@ -8365,11 +8664,9 @@ function getCurrentPositionCoords() {
 async function getCurrentStartCoords() {
     try {
         const coords = await getCurrentPositionCoords();
-        const matchedRegion = getRegionForCoords(coords[0], coords[1]);
+        const matchedRegion = resolveNamedRegionForCoords(coords[0], coords[1]);
         if (matchedRegion) {
-            if (matchedRegion !== activeRegionId) {
-                switchRegion(matchedRegion);
-            }
+            recordUserLocationForRegion(coords[0], coords[1], { forceAuto: true, preserveCamera: true });
             return coords;
         }
         showToast("Current location is outside routing zones. Cannot route from current location.");
@@ -9463,6 +9760,18 @@ async function loadHistoryRouteOnMap(routeId) {
         } else {
             map.easeTo({ center: [BOULDER_CO[1], BOULDER_CO[0]], zoom: ZOOM_LEVEL, duration: 400 });
         }
+
+        const historyAnchor = tickCoords.length > 0
+            ? { lat: tickCoords[0][0], lng: tickCoords[0][1] }
+            : (Number.isFinite(Number(route.start_lat)) && Number.isFinite(Number(route.start_lon))
+                ? { lat: Number(route.start_lat), lng: Number(route.start_lon) }
+                : null);
+        syncAutoRegion({
+            force: true,
+            explicitCoords: historyAnchor,
+            explicitRegion: route.region,
+            preserveCamera: true
+        });
         
         const distanceMiles = (getHistoryDisplayDistanceMeters(route) / 1609.34).toFixed(2);
         const duration = formatHistoryDuration(getHistoryDisplayDurationSeconds(route));

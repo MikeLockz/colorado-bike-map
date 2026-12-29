@@ -58,6 +58,16 @@ class MultiRegionContractTests(unittest.TestCase):
         # Davidson Mesa / US-36 Bikeway corridor between Boulder and Broomfield
         self.assertEqual(router.find_region_for_coordinate(39.970, -105.175), router.UNIFIED_GRAPH_ID)
 
+    def test_overlapping_region_bboxes_resolve_to_most_specific_region(self):
+        # Louisville & Lafayette, Superior, Erie, and Westminster overlap Broomfield's larger bbox.
+        self.assertEqual(router.find_region_for_coordinate(40.015, -105.24), "boulder")
+        self.assertEqual(router.find_region_for_coordinate(39.94, -105.075), "broomfield")
+        self.assertEqual(router.find_region_for_coordinate(39.978, -105.132), "louisville_lafayette")
+        self.assertEqual(router.find_region_for_coordinate(39.994, -105.090), "louisville_lafayette")
+        self.assertEqual(router.find_region_for_coordinate(39.952, -105.168), "superior")
+        self.assertEqual(router.find_region_for_coordinate(40.025, -105.050), "erie")
+        self.assertEqual(router.find_region_for_coordinate(39.895, -105.055), "westminster")
+
     def test_each_named_region_routes_and_preserves_region_label(self):
         for region_id, start in [("boulder", (40.015, -105.24)), ("broomfield", (39.94, -105.075))]:
             response = self.route(start, (start[0] + 0.001, start[1] + 0.001), region_id)
