@@ -21,6 +21,8 @@ const Navigation = (() => {
         heading: 0,            // Degrees from north
         lastCameraBearing: null,
         lastCameraUpdateMs: 0,
+        isFollowingCamera: true,
+        mapGestureHandlersBound: false,
         muted: false,
         mapInstance: null,
         userMarker: null,
@@ -50,6 +52,7 @@ const Navigation = (() => {
 
     // --- Constants ---
     const MAX_NAV_WAYPOINTS = 25;
+    const NAV_DEFAULT_ZOOM = 16.5;
     const STOP_PASS_RADIUS_METERS = 45;
     const CASUAL_SPEED_MPS = 4.47;  // 10 mph in m/s
     const PRE_ANNOUNCE_DIST = 200;  // meters — "In 600 feet..."
@@ -60,6 +63,7 @@ const Navigation = (() => {
     const ANNOUNCED_CONFIRM = new Set();
     let navControlsInitialized = false;
     let navFallbackControlsInitialized = false;
+    let navCameraControlsInitialized = false;
 
     function normalizeNavWaypoints(rawWaypoints) {
         if (!Array.isArray(rawWaypoints)) return [];
@@ -175,6 +179,7 @@ const Navigation = (() => {
 
         initNavStopsControls();
         initNavFallbackControls();
+        initNavCameraControls();
         setStopsDrawerOpen(false);
         setMapPickMode(false);
         renderManualFallbackUI();
@@ -183,6 +188,9 @@ const Navigation = (() => {
         state.mapInstance = mapInstance;
         state.lastCameraBearing = null;
         state.lastCameraUpdateMs = 0;
+        state.isFollowingCamera = true;
+        bindMapGestureListeners(mapInstance);
+        renderRecenterButton();
         state.originalMapState = {
             center: mapInstance.getCenter(),
             zoom: mapInstance.getZoom(),
@@ -225,9 +233,12 @@ const Navigation = (() => {
         // Zoom in cleanly on the route start in flat 2D navigation
         const startCoord = state.routeCoords[0];
         if (startCoord && Number.isFinite(startCoord[0]) && Number.isFinite(startCoord[1])) {
-            mapInstance.easeTo({ center: [startCoord[1], startCoord[0]], zoom: 16.5, bearing: 0, pitch: 0, duration: 400 });
+            mapInstance.easeTo(
+                { center: [startCoord[1], startCoord[0]], zoom: NAV_DEFAULT_ZOOM, bearing: 0, pitch: 0, duration: 400 },
+                { navProgrammatic: true }
+            );
         } else {
-            mapInstance.easeTo({ zoom: 17, pitch: 0, duration: 400 });
+            mapInstance.easeTo({ zoom: 17, pitch: 0, duration: 400 }, { navProgrammatic: true });
         }
 
         // Request wake lock (best-effort)
@@ -242,6 +253,97 @@ const Navigation = (() => {
         requestDeviceOrientation();
 
         renderNavStopsUI();
+    }
+
+    function renderRecenterButton() {
+        const btn = document.getElementById('btn-nav-recenter');
+        const row = document.getElementById('nav-recenter-row') || btn?.parentElement;
+        const shouldShow = Boolean(state.active && !state.isFollowingCamera && !state.isPickingStopOnMap);
+        if (btn) btn.classList.toggle('hidden', !shouldShow);
+        if (row) row.classList.toggle('hidden', !shouldShow);
+    }
+
+    function pauseCameraFollow() {
+        if (!state.active || !state.isFollowingCamera) return;
+        state.isFollowingCamera = false;
+        renderRecenterButton();
+    }
+
+    function recenterCamera(options = {}) {
+        if (!state.active || !state.mapInstance) return false;
+        state.isFollowingCamera = true;
+        state.lastCameraBearing = null;
+        state.lastCameraUpdateMs = 0;
+        renderRecenterButton();
+
+        const duration = Number.isFinite(options.duration) ? options.duration : 400;
+        if (state.position && Number.isFinite(state.position.lat) && Number.isFinite(state.position.lng)) {
+            state.mapInstance.easeTo(
+                {
+                    center: [state.position.lng, state.position.lat],
+                    zoom: NAV_DEFAULT_ZOOM,
+                    bearing: state.heading || 0,
+                    pitch: 0,
+                    duration
+                },
+                { navProgrammatic: true }
+            );
+            state.lastCameraBearing = state.heading || 0;
+            state.lastCameraUpdateMs = Date.now();
+            return true;
+        }
+
+        const activeManeuver = state.maneuvers[state.currentManeuverIdx];
+        const fallbackCoord = activeManeuver?.triggerCoord || state.routeCoords[0];
+        if (fallbackCoord && Number.isFinite(fallbackCoord[0]) && Number.isFinite(fallbackCoord[1])) {
+            state.mapInstance.easeTo(
+                {
+                    center: [fallbackCoord[1], fallbackCoord[0]],
+                    zoom: NAV_DEFAULT_ZOOM,
+                    bearing: 0,
+                    pitch: 0,
+                    duration
+                },
+                { navProgrammatic: true }
+            );
+            return true;
+        }
+        return false;
+    }
+
+    function onMapUserCameraInteraction(e) {
+        if (!state.active) return;
+        if (e && e.navProgrammatic) return;
+        if (e && !e.originalEvent) return;
+        pauseCameraFollow();
+    }
+
+    function bindMapGestureListeners(mapInstance) {
+        if (!mapInstance || typeof mapInstance.on !== 'function') return;
+        if (state.mapGestureHandlersBound) return;
+        mapInstance.on('movestart', onMapUserCameraInteraction);
+        mapInstance.on('dragstart', onMapUserCameraInteraction);
+        mapInstance.on('zoomstart', onMapUserCameraInteraction);
+        mapInstance.on('rotatestart', onMapUserCameraInteraction);
+        state.mapGestureHandlersBound = true;
+    }
+
+    function unbindMapGestureListeners(mapInstance) {
+        if (!mapInstance || typeof mapInstance.off !== 'function') return;
+        if (!state.mapGestureHandlersBound) return;
+        mapInstance.off('movestart', onMapUserCameraInteraction);
+        mapInstance.off('dragstart', onMapUserCameraInteraction);
+        mapInstance.off('zoomstart', onMapUserCameraInteraction);
+        mapInstance.off('rotatestart', onMapUserCameraInteraction);
+        state.mapGestureHandlersBound = false;
+    }
+
+    function initNavCameraControls() {
+        if (navCameraControlsInitialized) return;
+        navCameraControlsInitialized = true;
+        document.getElementById('btn-nav-recenter')?.addEventListener('click', () => {
+            recenterCamera();
+        });
     }
 
     function computeRouteTotalMeters() {
@@ -360,15 +462,25 @@ const Navigation = (() => {
         const remaining = Math.max(0, totalMeters - (Number(maneuver.distanceFromStart) || 0));
         renderBottomBarStats(remaining);
 
+        if (options.userStep && !state.isFollowingCamera) {
+            state.isFollowingCamera = true;
+            renderRecenterButton();
+        }
+
         if (maneuver.triggerCoord && state.mapInstance && !state.isPickingStopOnMap) {
-            const [lat, lng] = maneuver.triggerCoord;
-            state.mapInstance.easeTo({
-                center: [lng, lat],
-                zoom: 16.5,
-                bearing: 0,
-                pitch: 0,
-                duration: 380
-            });
+            if (options.userStep || state.isFollowingCamera) {
+                const [lat, lng] = maneuver.triggerCoord;
+                state.mapInstance.easeTo(
+                    {
+                        center: [lng, lat],
+                        zoom: NAV_DEFAULT_ZOOM,
+                        bearing: 0,
+                        pitch: 0,
+                        duration: 380
+                    },
+                    { navProgrammatic: true }
+                );
+            }
             updateManualStepMarker(maneuver.triggerCoord);
         }
 
@@ -508,13 +620,13 @@ const Navigation = (() => {
         if (prevBtn) {
             prevBtn.addEventListener('click', () => {
                 if (!state.active) return;
-                focusManualStep(state.currentManeuverIdx - 1, { announce: true });
+                focusManualStep(state.currentManeuverIdx - 1, { announce: true, userStep: true });
             });
         }
         if (nextBtn) {
             nextBtn.addEventListener('click', () => {
                 if (!state.active) return;
-                focusManualStep(state.currentManeuverIdx + 1, { announce: true });
+                focusManualStep(state.currentManeuverIdx + 1, { announce: true, userStep: true });
             });
         }
         if (retryBtn) {
@@ -574,14 +686,20 @@ const Navigation = (() => {
 
         // Restore map view (including bearing & pitch)
         const targetMap = mapInstance || state.mapInstance;
+        unbindMapGestureListeners(targetMap);
+        state.isFollowingCamera = true;
+        renderRecenterButton();
         if (state.originalMapState && targetMap) {
-            targetMap.easeTo({
-                center: state.originalMapState.center,
-                zoom: state.originalMapState.zoom,
-                bearing: state.originalMapState.bearing || 0,
-                pitch: state.originalMapState.pitch || 0,
-                duration: 500
-            });
+            targetMap.easeTo(
+                {
+                    center: state.originalMapState.center,
+                    zoom: state.originalMapState.zoom,
+                    bearing: state.originalMapState.bearing || 0,
+                    pitch: state.originalMapState.pitch || 0,
+                    duration: 500
+                },
+                { navProgrammatic: true }
+            );
         }
         state.mapInstance = null;
         state.lastCameraBearing = null;
@@ -705,14 +823,17 @@ const Navigation = (() => {
         // Update blue dot & heading cone
         updateUserMarker(mapInstance, smoothLat, smoothLng);
 
-        // Smoothly re-center and rotate map natively with MapLibre GL JS (paused while picking a stop on map)
-        if (!state.isPickingStopOnMap) {
-            mapInstance.easeTo({
-                center: [smoothLng, smoothLat],
-                bearing: state.heading,
-                pitch: 0,
-                duration: 450
-            });
+        // Smoothly re-center and rotate map natively with MapLibre GL JS (paused while user explores or picks a stop)
+        if (!state.isPickingStopOnMap && state.isFollowingCamera) {
+            mapInstance.easeTo(
+                {
+                    center: [smoothLng, smoothLat],
+                    bearing: state.heading,
+                    pitch: 0,
+                    duration: 450
+                },
+                { navProgrammatic: true }
+            );
             state.lastCameraBearing = state.heading;
             state.lastCameraUpdateMs = Date.now();
         }
@@ -863,16 +984,21 @@ const Navigation = (() => {
         const now = Date.now();
         const prev = state.lastCameraBearing;
         let delta = prev === null ? 360 : Math.abs(((state.heading - prev + 540) % 360) - 180);
-        if (delta < 3 && (now - state.lastCameraUpdateMs) < 1000) return;
 
         if (state.headingConeMarker) {
             state.headingConeMarker.setRotation(state.heading);
         }
-        state.mapInstance.easeTo({
-            bearing: state.heading,
-            pitch: 0,
-            duration: 250
-        });
+        if (!state.isFollowingCamera || state.isPickingStopOnMap) return;
+        if (delta < 3 && (now - state.lastCameraUpdateMs) < 1000) return;
+
+        state.mapInstance.easeTo(
+            {
+                bearing: state.heading,
+                pitch: 0,
+                duration: 250
+            },
+            { navProgrammatic: true }
+        );
         state.lastCameraBearing = state.heading;
         state.lastCameraUpdateMs = now;
     }
@@ -1347,6 +1473,7 @@ const Navigation = (() => {
         if (state.isPickingStopOnMap) {
             setStopsDrawerOpen(false);
         }
+        renderRecenterButton();
     }
 
     function handleMapClick(latlng) {
@@ -2400,7 +2527,8 @@ const Navigation = (() => {
         start,
         stop,
         toggleMute,
-        stepManeuver: (delta) => focusManualStep(state.currentManeuverIdx + delta, { announce: true }),
+        recenter: recenterCamera,
+        stepManeuver: (delta) => focusManualStep(state.currentManeuverIdx + delta, { announce: true, userStep: true }),
         retryGps: () => retryGpsWatch(state.sessionToken, { explicitRetry: true }),
         handleMapClick,
         addNextStop: addNextStopDuringNavigation,

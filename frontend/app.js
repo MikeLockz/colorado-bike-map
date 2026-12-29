@@ -1414,6 +1414,11 @@ function onMapClick(e) {
         return;
     }
 
+    // Do not place route pins or open route-planning menus on map taps during active navigation
+    if (typeof Navigation !== "undefined" && Navigation.state?.active) {
+        return;
+    }
+
     if (!startMarker) {
         setRoutePoint("start", latlng, { popup: "Start Point", preserveWaypoints: true });
         updatePlaygroundStartText("Custom Start");
@@ -6938,11 +6943,14 @@ function buildClusterCrossingPopup(cluster) {
             zoomBtn.addEventListener("click", (ev) => {
                 ev.stopPropagation();
                 popup.remove();
-                map.easeTo({
-                    center: [cluster.lon, cluster.lat],
-                    zoom: expansionZoom,
-                    duration: 450
-                });
+                map.easeTo(
+                    {
+                        center: [cluster.lon, cluster.lat],
+                        zoom: expansionZoom,
+                        duration: 450
+                    },
+                    { originalEvent: ev }
+                );
             });
         }
 
