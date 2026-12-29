@@ -5,7 +5,7 @@
 //   (no automated bulk prefetching)
 
 const TILES_CACHE = "cbm-tiles-v1";
-const STYLES_CACHE = "cbm-styles-v1";
+const STYLES_CACHE = "cbm-styles-v2";
 const BASEMAP_CACHE = "cbm-basemap-v1";
 const VALID_CACHES = new Set([TILES_CACHE, STYLES_CACHE, BASEMAP_CACHE]);
 const MAX_BASEMAP_ENTRIES = 600;
