@@ -23,16 +23,40 @@
     --color-offstreet-multiuse: #00b0ff;
     --color-ebike-restricted: #ff9100;
     
-    /* Official Bike Routes Color Scheme (distinct per facility, separate from emerald active route) */
+    /* Official Bike Routes Color Scheme (Dark OLED default; Daylight overrides below) */
     --color-route-spine: #22d3ee;
+    --color-route-spine-glow: rgba(34, 211, 238, 0.55);
     --color-route-loop: #f59e0b;
+    --color-route-loop-glow: rgba(245, 158, 11, 0.5);
     --color-route-multiuse: #2dd4bf;
     --color-route-protected: #818cf8;
+    --color-route-protected-barrier: rgba(248, 250, 252, 0.85);
     --color-route-lane: #38bdf8;
     --color-route-sidepath: #7fa9a0;
     --color-route-soft: #e2b07e;
+    --color-route-sharrow: #a78bfa;
+    --color-route-sharrow-glyph: #d8b4fe;
     --color-route-designated: #c084fc;
+    --color-route-connector: #94a3b8;
     --color-route-shoulder: #94a3b8;
+}
+
+body.map-theme-daylight {
+    --color-route-spine: #0369a1;
+    --color-route-spine-glow: rgba(3, 105, 161, 0.35);
+    --color-route-loop: #d97706;
+    --color-route-loop-glow: rgba(217, 119, 6, 0.35);
+    --color-route-multiuse: #0d9488;
+    --color-route-protected: #4f46e5;
+    --color-route-protected-barrier: #0f172a;
+    --color-route-lane: #0284c7;
+    --color-route-sidepath: #58938a;
+    --color-route-soft: #b45309;
+    --color-route-sharrow: #8b5cf6;
+    --color-route-sharrow-glyph: #6d28d9;
+    --color-route-designated: #7c3aed;
+    --color-route-connector: #475569;
+    --color-route-shoulder: #475569;
 }
 
 * {
@@ -2213,6 +2237,21 @@ input[type="range"]::-webkit-slider-thumb:hover {
     gap: 10px;
 }
 
+.layer-legend .legend-swatch {
+    width: 30px;
+    height: 14px;
+    border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+body.map-theme-daylight .layer-legend .legend-swatch {
+    background: #f2f3f5;
+    border: 1px solid rgba(15, 23, 42, 0.14);
+}
+
 .layer-legend .legend-line {
     width: 24px;
     height: 3px;
@@ -2221,14 +2260,33 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 /* Colors, weights, dashes & structure for bike designation legend lines */
-.legend-line.tier-spine { background-color: var(--color-route-spine); height: 5px; box-shadow: 0 0 6px rgba(34, 211, 238, 0.55); }
-.legend-line.tier-loop { background-color: var(--color-route-loop); height: 5px; box-shadow: 0 0 6px rgba(245, 158, 11, 0.5); }
+.legend-line.tier-spine { background-color: var(--color-route-spine); height: 5px; box-shadow: 0 0 6px var(--color-route-spine-glow); }
+.legend-line.tier-loop { background-color: var(--color-route-loop); height: 5px; box-shadow: 0 0 6px var(--color-route-loop-glow); }
 .legend-line.tier-major { background-color: var(--color-route-multiuse); height: 4px; }
 .legend-line.tier-secondary { background-color: var(--color-route-lane); height: 3px; }
 .legend-line.tier-soft { background: repeating-linear-gradient(90deg, var(--color-route-soft) 0 4px, transparent 4px 8px); height: 2.5px; opacity: 0.88; }
+.legend-line.sharrow {
+    position: relative;
+    height: 8px;
+    background-color: rgba(167, 139, 250, 0.28);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+body.map-theme-daylight .legend-line.sharrow {
+    background-color: rgba(139, 92, 246, 0.24);
+}
+.legend-line.sharrow::after {
+    content: "»";
+    color: var(--color-route-sharrow-glyph);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+}
 .legend-line.tier-local { background: repeating-linear-gradient(90deg, var(--color-route-designated) 0 5px, transparent 5px 9px); height: 2px; opacity: 0.78; }
+.legend-line.connector { background: repeating-linear-gradient(90deg, var(--color-route-connector) 0 2px, transparent 2px 5px); height: 2px; opacity: 0.78; }
 .legend-line.multiuse { background-color: var(--color-route-multiuse); height: 4px; }
-.legend-line.protected { background-color: var(--color-route-protected); height: 3.5px; border-top: 1.5px dashed rgba(248, 250, 252, 0.85); }
+.legend-line.protected { background-color: var(--color-route-protected); height: 3.5px; border-top: 1.5px dashed var(--color-route-protected-barrier); }
 .legend-line.bike-lane { background-color: var(--color-route-lane); height: 2.5px; opacity: 0.84; }
 .legend-line.sidepath { background: repeating-linear-gradient(90deg, var(--color-route-sidepath) 0 7px, transparent 7px 11px); height: 2.5px; opacity: 0.7; }
 .legend-line.designated { background-color: var(--color-route-designated); }

@@ -2161,15 +2161,7 @@ struct MainMapView: View {
     }
 
     private func colorForBikeRouteCategory(_ category: String) -> Color {
-        switch category {
-        case "paths": return Color(red: 0.18, green: 0.83, blue: 0.75)      // Multi-use paved path (teal)
-        case "sidepath": return Color(red: 0.50, green: 0.66, blue: 0.63)   // Roadside sidepath (muted sage)
-        case "soft": return Color(red: 0.89, green: 0.69, blue: 0.49)       // Soft / gravel trail (sandstone)
-        case "protected": return Color(red: 0.51, green: 0.55, blue: 0.97)  // Protected bike lane (indigo)
-        case "lanes": return Color(red: 0.22, green: 0.74, blue: 0.97)      // On-street bike lane (sky blue)
-        case "designated": return Color(red: 0.75, green: 0.52, blue: 0.99) // Sharrow / designated street (violet)
-        default: return Color.primaryMint
-        }
+        BikeRouteDesignation.color(forInspectedCategory: category, theme: viewModel.mapTheme)
     }
 
     @ViewBuilder

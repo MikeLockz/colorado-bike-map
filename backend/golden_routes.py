@@ -19,15 +19,31 @@ INFRA_COLORS = {
 }
 
 OFFICIAL_LAYER_COLORS = {
+    "featured": "#22d3ee",
+    "loop": "#f59e0b",
     "paths": "#2dd4bf",
-    "sidepath": "#7fa9a0",
-    "soft": "#e2b07e",
-    "connectors": "#94a3b8",
     "protected": "#818cf8",
     "lanes": "#38bdf8",
+    "sidepath": "#7fa9a0",
+    "soft": "#e2b07e",
+    "sharrow": "#a78bfa",
     "designated": "#c084fc",
-    "featured": "#22d3ee",
+    "connectors": "#94a3b8",
     "other": "#94a3b8",
+}
+
+OFFICIAL_LAYER_COLORS_DAYLIGHT = {
+    "featured": "#0369a1",
+    "loop": "#d97706",
+    "paths": "#0d9488",
+    "protected": "#4f46e5",
+    "lanes": "#0284c7",
+    "sidepath": "#58938a",
+    "soft": "#b45309",
+    "sharrow": "#8b5cf6",
+    "designated": "#7c3aed",
+    "connectors": "#475569",
+    "other": "#475569",
 }
 
 GOLDEN_LAYER_INSPECTIONS = [

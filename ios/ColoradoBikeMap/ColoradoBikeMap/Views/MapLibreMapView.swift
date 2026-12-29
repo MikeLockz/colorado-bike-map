@@ -453,22 +453,30 @@ struct MapLibreMapView: UIViewRepresentable {
                 let attrs = feature.attributes
                 let name = (attrs["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let onroadSubtype = (attrs["onroad_subtype"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let facility = onroadSubtype == "sharrow"
-                    ? "Shared Lane (Sharrow)"
-                    : (attrs["FACILITYTYPE"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let rawCategory = (attrs["route_category"] as? String) ?? "other"
                 let pathSubtype = (attrs["path_subtype"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let category: String
-                if rawCategory == "paths", pathSubtype == "sidepath" {
-                    category = "sidepath"
-                } else if rawCategory == "paths", pathSubtype == "soft" {
-                    category = "soft"
+                let featuredRoute = (attrs["featured_route"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let featuredTier = (attrs["featured_tier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let designation = BikeRouteDesignation.resolve(
+                    routeCategory: rawCategory,
+                    pathSubtype: pathSubtype,
+                    onroadSubtype: onroadSubtype,
+                    featuredRoute: featuredRoute,
+                    featuredTier: featuredTier
+                )
+                let category = designation?.rawValue ?? rawCategory
+                let rawFacility = (attrs["FACILITYTYPE"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let facility: String
+                if let designation {
+                    facility = designation.inspectionLabel(rawFacilityType: rawFacility)
+                } else if let rawFacility, !rawFacility.isEmpty {
+                    facility = rawFacility
                 } else {
-                    category = rawCategory
+                    facility = "Bike Route"
                 }
                 let inspected = InspectedBikeRoute(
                     name: (name?.isEmpty == false ? name! : "Official Bike Route"),
-                    facilityType: (facility?.isEmpty == false ? facility! : "Bike Route"),
+                    facilityType: facility,
                     category: category,
                     coordinate: coordinate
                 )

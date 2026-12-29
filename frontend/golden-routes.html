@@ -146,10 +146,33 @@
     gap: 5px;
   }
   .swatch {
-    width: 12px;
+    width: 16px;
     height: 4px;
     border-radius: 2px;
     display: inline-block;
+  }
+  .swatch-well {
+    width: 24px;
+    height: 12px;
+    border-radius: 3px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .swatch-well.daylight {
+    background: #f2f3f5;
+    border: 1px solid rgba(15, 23, 42, 0.16);
+  }
+  .swatch-sharrow {
+    width: 18px;
+    height: 8px;
+    border-radius: 2px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
   }
   .panel {
     background: var(--card);
@@ -544,13 +567,30 @@ const LEGEND_ITEMS = [
   ["crossing_unsafe", "Unsafe Crossing"],
 ];
 const LAYER_LEGEND_ITEMS = [
+  ["featured", "Regional Spine"],
+  ["loop", "Official Loops"],
   ["paths", "Paved Path"],
-  ["sidepath", "Sidepath (dashed)"],
-  ["soft", "Soft Surface"],
-  ["protected", "Protected Lane"],
-  ["lanes", "Bike Lane"],
-  ["designated", "Designated Route"],
+  ["protected", "Protected Lane (Barrier + →)"],
+  ["lanes", "Bike Lane (→)"],
+  ["sidepath", "Sidepath"],
+  ["soft", "Soft Trail"],
+  ["sharrow", "Sharrow (»)"],
+  ["designated", "Designated St"],
+  ["connectors", "Connector"],
 ];
+const OFFICIAL_LAYER_COLORS_DAYLIGHT_FALLBACK = {
+  featured: "#0369a1",
+  loop: "#d97706",
+  paths: "#0d9488",
+  protected: "#4f46e5",
+  lanes: "#0284c7",
+  sidepath: "#58938a",
+  soft: "#b45309",
+  sharrow: "#8b5cf6",
+  designated: "#7c3aed",
+  connectors: "#475569",
+  other: "#475569",
+};
 const OFFICIAL_BIKE_ROUTE_LAYERS = [
   "bike-routes-designated",
   "bike-routes-sharrows-band",
@@ -996,20 +1036,52 @@ function makePinElement(cls, text) {
   return el;
 }
 
-function renderLegend(colors, layerColors, featuredLegend) {
+function buildLayerSwatchHtml(key, color, isDaylight) {
+  const wellClass = isDaylight ? "swatch-well daylight" : "swatch-well";
+  let inner = "";
+  if (key === "featured") {
+    const glow = isDaylight ? "rgba(3,105,161,0.35)" : "rgba(34,211,238,0.55)";
+    inner = `<span class="swatch" style="width:18px;height:5px;background:${color};box-shadow:0 0 5px ${glow}"></span>`;
+  } else if (key === "loop") {
+    const glow = isDaylight ? "rgba(217,119,6,0.35)" : "rgba(245,158,11,0.5)";
+    inner = `<span class="swatch" style="width:18px;height:5px;background:${color};box-shadow:0 0 5px ${glow}"></span>`;
+  } else if (key === "protected") {
+    const barrier = isDaylight ? "#0f172a" : "rgba(248,250,252,0.85)";
+    inner = `<span class="swatch" style="width:18px;height:3.5px;background:${color};border-top:1.5px dashed ${barrier}"></span>`;
+  } else if (key === "sidepath") {
+    inner = `<span class="swatch" style="width:18px;height:2.5px;background:repeating-linear-gradient(90deg,${color} 0 6px,transparent 6px 10px);opacity:0.75"></span>`;
+  } else if (key === "soft") {
+    inner = `<span class="swatch" style="width:18px;height:2.5px;background:repeating-linear-gradient(90deg,${color} 0 4px,transparent 4px 8px);opacity:0.9"></span>`;
+  } else if (key === "sharrow") {
+    const bg = isDaylight ? "rgba(139,92,246,0.24)" : "rgba(167,139,250,0.28)";
+    const glyph = isDaylight ? "#6d28d9" : "#d8b4fe";
+    inner = `<span class="swatch-sharrow" style="background:${bg};color:${glyph}">»</span>`;
+  } else if (key === "designated") {
+    inner = `<span class="swatch" style="width:18px;height:2px;background:repeating-linear-gradient(90deg,${color} 0 5px,transparent 5px 9px);opacity:0.8"></span>`;
+  } else if (key === "connectors") {
+    inner = `<span class="swatch" style="width:18px;height:2px;background:repeating-linear-gradient(90deg,${color} 0 2px,transparent 2px 5px);opacity:0.8"></span>`;
+  } else {
+    const h = key === "paths" ? "4px" : "2.5px";
+    inner = `<span class="swatch" style="width:18px;height:${h};background:${color}"></span>`;
+  }
+  return `<span class="${wellClass}">${inner}</span>`;
+}
+
+function renderLegend(colors, layerColors, featuredLegend, daylightLayerColors = null) {
   const el = document.getElementById("legend");
+  const isDaylight = mapTheme === "daylight";
+  const activeLayerColors = isDaylight
+    ? (daylightLayerColors || OFFICIAL_LAYER_COLORS_DAYLIGHT_FALLBACK)
+    : layerColors;
   const chips = LEGEND_ITEMS.map(([k, label]) =>
     `<span class="legend-chip"><span class="swatch" style="background:${colors[k] || "#60a5fa"}"></span>${label}</span>`
   ).join("");
-  const layerChips = layerColors
+  const layerChips = activeLayerColors
     ? LAYER_LEGEND_ITEMS.map(([k, label]) =>
-        `<span class="legend-chip"><span class="swatch" style="background:${layerColors[k] || "#94a3b8"}"></span>${label}</span>`
+        `<span class="legend-chip">${buildLayerSwatchHtml(k, activeLayerColors[k] || "#94a3b8", isDaylight)}${label}</span>`
       ).join("")
     : "";
-  const featuredChips = (featuredLegend || []).map(item =>
-    `<span class="legend-chip"><span class="swatch" style="background:${item.color};height:5px"></span>${escapeHtml(item.label)}</span>`
-  ).join("");
-  el.innerHTML = chips + layerChips + featuredChips +
+  el.innerHTML = chips + layerChips +
     `<span class="legend-chip"><span class="pin pin-s" style="width:13px;height:13px;font-size:8px">S</span>Start</span>` +
     `<span class="legend-chip"><span class="pin pin-e" style="width:13px;height:13px;font-size:8px">E</span>End</span>`;
 }
@@ -1194,6 +1266,9 @@ function applyLayerInspectionToMap(targetMap, inspection, layerColors, markerSin
   const laneColor = isDark ? "#38bdf8" : "#0284c7";
   const protectedColor = isDark ? "#818cf8" : "#4f46e5";
   const designatedColor = isDark ? "#c084fc" : "#7c3aed";
+  const connectorColor = isDark ? "#94a3b8" : "#475569";
+  const loopColor = isDark ? "#f59e0b" : "#d97706";
+  const spineColor = isDark ? "#22d3ee" : "#0369a1";
 
   const lineFeatures = (inspection.polylines || []).flatMap(pl => {
     const line = toGeoLine(pl.c);
@@ -1288,10 +1363,10 @@ function applyLayerInspectionToMap(targetMap, inspection, layerColors, markerSin
     filter: ["==", ["get", "route_category"], "connectors"],
     layout: { "line-cap": "round", "line-join": "round" },
     paint: {
-      "line-color": pathColor,
-      "line-width": ["interpolate", ["linear"], ["zoom"], 15, 1.8, 17, 3.0],
-      "line-opacity": ["interpolate", ["linear"], ["zoom"], 15, 0.0, 16, 0.82],
-      "line-dasharray": [1.0, 1.8],
+      "line-color": connectorColor,
+      "line-width": ["interpolate", ["linear"], ["zoom"], 15, 1.4, 17, 2.4],
+      "line-opacity": ["interpolate", ["linear"], ["zoom"], 15, 0.0, 16, 0.68],
+      "line-dasharray": [0.8, 1.8],
     },
   });
   ensureLayer({
@@ -1334,6 +1409,7 @@ function applyLayerInspectionToMap(targetMap, inspection, layerColors, markerSin
       "line-opacity": 0.92,
     },
   });
+  const featuredTierColorExpr = ["match", ["coalesce", ["get", "featured_tier"], "signature"], "loop", loopColor, spineColor];
   ensureLayer({
     id: "gr-insp-featured-halo",
     type: "line",
@@ -1341,7 +1417,7 @@ function applyLayerInspectionToMap(targetMap, inspection, layerColors, markerSin
     filter: ["!=", ["get", "featured_route"], ""],
     layout: { "line-cap": "round", "line-join": "round" },
     paint: {
-      "line-color": ["coalesce", ["get", "featured_color"], pathColor],
+      "line-color": featuredTierColorExpr,
       "line-width": ["interpolate", ["linear"], ["zoom"], 10, 4.5, 14, 8.6, 17, 11.4],
       "line-opacity": isDark ? 0.30 : 0.22,
       "line-blur": 1.2,
@@ -1354,7 +1430,7 @@ function applyLayerInspectionToMap(targetMap, inspection, layerColors, markerSin
     filter: ["!=", ["get", "featured_route"], ""],
     layout: { "line-cap": "round", "line-join": "round" },
     paint: {
-      "line-color": ["coalesce", ["get", "featured_color"], pathColor],
+      "line-color": featuredTierColorExpr,
       "line-width": ["interpolate", ["linear"], ["zoom"], 10, 2.4, 14, 4.2, 17, 5.8],
       "line-opacity": 0.96,
     },
@@ -1375,7 +1451,7 @@ function applyLayerInspectionToMap(targetMap, inspection, layerColors, markerSin
       "text-padding": 4,
     },
     paint: {
-      "text-color": ["coalesce", ["get", "featured_color"], labelColor],
+      "text-color": featuredTierColorExpr,
       "text-halo-color": labelHalo,
       "text-halo-width": 1.8,
     },
@@ -1639,7 +1715,12 @@ function renderOverview(data) {
 function renderDashboard(data) {
   latestData = data;
   clearMaps();
-  renderLegend(data.infra_colors || {}, data.official_layer_colors || null, data.featured_routes_legend || []);
+  renderLegend(
+    data.infra_colors || {},
+    data.official_layer_colors || null,
+    data.featured_routes_legend || [],
+    data.official_layer_colors_daylight || null
+  );
   initWeightSliders(data);
 
   const summary = data.summary || { total: 0, passed: 0, failed: 0 };
@@ -1766,8 +1847,9 @@ function renderDashboard(data) {
     const modeLabel = isCompare ? "SIDE-BY-SIDE" : (insp.render_source === "pmtiles" ? "LIVE PMTILES" : "BIKE LAYER");
     const featLegendMap = Object.fromEntries((data.featured_routes_legend || []).map(f => [f.slug, f]));
     const featPills = (insp.featured_routes || []).map(slug => {
-      const meta = featLegendMap[slug] || { label: slug, color: "#38bdf8" };
-      return `<span class="feat-pill"><span class="feat-dot" style="background:${meta.color}"></span>${escapeHtml(meta.label)}</span>`;
+      const meta = featLegendMap[slug] || { label: slug, color: "#22d3ee", daylight_color: "#0369a1", tier: "signature" };
+      const dotColor = mapTheme === "daylight" ? (meta.daylight_color || meta.color) : meta.color;
+      return `<span class="feat-pill" data-feat-tier="${escapeHtml(meta.tier || "signature")}"><span class="feat-dot" style="background:${dotColor}"></span>${escapeHtml(meta.label)}</span>`;
     }).join("");
 
     const mapBodyHtml = isCompare
@@ -2032,6 +2114,20 @@ document.getElementById("btn-weights-reset").addEventListener("click", () => {
 document.getElementById("btn-basemap").addEventListener("click", async function() {
   mapTheme = mapTheme === "dark" ? "daylight" : "dark";
   this.textContent = mapTheme === "dark" ? "Daylight Map" : "Dark Map";
+  if (latestData) {
+    renderLegend(
+      latestData.infra_colors || {},
+      latestData.official_layer_colors || null,
+      latestData.featured_routes_legend || [],
+      latestData.official_layer_colors_daylight || null
+    );
+    const loopColor = mapTheme === "daylight" ? "#d97706" : "#f59e0b";
+    const spineColor = mapTheme === "daylight" ? "#0369a1" : "#22d3ee";
+    document.querySelectorAll(".feat-pill[data-feat-tier]").forEach(pill => {
+      const dot = pill.querySelector(".feat-dot");
+      if (dot) dot.style.background = pill.dataset.featTier === "loop" ? loopColor : spineColor;
+    });
+  }
   const url = styleUrl();
   let baseStyle = null;
   try {

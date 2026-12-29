@@ -2016,6 +2016,82 @@ class RawGisNormalizationTests(unittest.TestCase):
         router._harmonize_seam_bridge_subtypes(named_middle)
         self.assertEqual(named_middle[1]["path_subtype"], "paved")
 
+    def test_legends_match_dark_and_daylight_style_palettes(self):
+        """Ensure web CSS, HTML, golden_routes, and featured specs stay in sync with map styles."""
+        from pathlib import Path
+        from golden_routes import OFFICIAL_LAYER_COLORS, OFFICIAL_LAYER_COLORS_DAYLIGHT
+        import app as router
+
+        repo_root = Path(__file__).resolve().parent.parent
+        style_css = (repo_root / "frontend" / "style.css").read_text(encoding="utf-8")
+        index_html = (repo_root / "frontend" / "index.html").read_text(encoding="utf-8")
+        golden_html = (repo_root / "frontend" / "golden-routes.html").read_text(encoding="utf-8")
+
+        # Verify web Bike Designations legend exposes all 10 designation classes
+        for cls in (
+            "tier-spine",
+            "tier-loop",
+            "multiuse",
+            "protected",
+            "bike-lane",
+            "sidepath",
+            "tier-soft",
+            "sharrow",
+            "tier-local",
+            "connector",
+        ):
+            self.assertIn(f'legend-line {cls}', index_html)
+
+        # Extract exact hexes from dark.json and daylight.json and verify CSS + golden_routes parity
+        dark_style = json.loads((repo_root / "backend" / "map_styles" / "dark.json").read_text(encoding="utf-8"))
+        daylight_style = json.loads((repo_root / "backend" / "map_styles" / "daylight.json").read_text(encoding="utf-8"))
+
+        def layer_by_id(style_doc, lid):
+            return next(l for l in style_doc["layers"] if l["id"] == lid)
+
+        for theme, style_doc, palette in (
+            ("dark", dark_style, OFFICIAL_LAYER_COLORS),
+            ("daylight", daylight_style, OFFICIAL_LAYER_COLORS_DAYLIGHT),
+        ):
+            featured_paint = layer_by_id(style_doc, "bike-routes-featured")["paint"]["line-color"]
+            # ["match", ..., "loop", loop_hex, spine_hex]
+            loop_hex = featured_paint[-2]
+            spine_hex = featured_paint[-1]
+            self.assertEqual(palette["featured"], spine_hex, f"{theme} spine")
+            self.assertEqual(palette["loop"], loop_hex, f"{theme} loop")
+            self.assertEqual(palette["protected"], layer_by_id(style_doc, "bike-routes-protected")["paint"]["line-color"], f"{theme} protected")
+            self.assertEqual(palette["sharrow"], layer_by_id(style_doc, "bike-routes-sharrows-band")["paint"]["line-color"], f"{theme} sharrow")
+            self.assertEqual(palette["connectors"], layer_by_id(style_doc, "bike-routes-connectors")["paint"]["line-color"], f"{theme} connectors")
+
+            # Check CSS variables exist for both themes
+            for var_name, expected_hex in (
+                ("--color-route-spine", spine_hex),
+                ("--color-route-loop", loop_hex),
+                ("--color-route-multiuse", palette["paths"]),
+                ("--color-route-protected", palette["protected"]),
+                ("--color-route-lane", palette["lanes"]),
+                ("--color-route-sidepath", palette["sidepath"]),
+                ("--color-route-soft", palette["soft"]),
+                ("--color-route-sharrow", palette["sharrow"]),
+                ("--color-route-designated", palette["designated"]),
+                ("--color-route-connector", palette["connectors"]),
+            ):
+                self.assertIn(f"{var_name}: {expected_hex};", style_css, f"{theme} {var_name}")
+
+        # Verify BIKE_ROUTE_FEATURED_SPECS colors match dark/daylight vector tier colors
+        for spec in router.BIKE_ROUTE_FEATURED_SPECS:
+            if spec["tier"] == "loop":
+                self.assertEqual(spec["color"], OFFICIAL_LAYER_COLORS["loop"])
+                self.assertEqual(spec["daylight_color"], OFFICIAL_LAYER_COLORS_DAYLIGHT["loop"])
+            else:
+                self.assertEqual(spec["color"], OFFICIAL_LAYER_COLORS["featured"])
+                self.assertEqual(spec["daylight_color"], OFFICIAL_LAYER_COLORS_DAYLIGHT["featured"])
+
+        # Verify golden-routes.html includes sharrow + connectors + daylight legend support
+        self.assertIn('["sharrow", "Sharrow (»)"]', golden_html)
+        self.assertIn('["connectors", "Connector"]', golden_html)
+        self.assertIn("official_layer_colors_daylight", golden_html)
+
 
 if __name__ == "__main__":
     unittest.main()

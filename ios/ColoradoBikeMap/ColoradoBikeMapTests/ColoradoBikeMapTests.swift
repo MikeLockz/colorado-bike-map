@@ -793,4 +793,77 @@ struct ColoradoBikeMapTests {
         #expect(capturedRequests.last?.waypoints.map(\.name) == ["Valmont Bike Park"])
     }
 
+    @Test func bikeRouteDesignationPaletteMatchesDarkAndDaylightStyles() async throws {
+        // Every bike designation present in dark.json / daylight.json must appear in the iOS legend
+        #expect(BikeRouteDesignation.allCases.count == 10)
+        #expect(BikeRouteDesignation.regionalSpine.hexColor(for: .dark) == "#22d3ee")
+        #expect(BikeRouteDesignation.regionalSpine.hexColor(for: .daylight) == "#0369a1")
+        #expect(BikeRouteDesignation.officialLoop.hexColor(for: .dark) == "#f59e0b")
+        #expect(BikeRouteDesignation.officialLoop.hexColor(for: .daylight) == "#d97706")
+        #expect(BikeRouteDesignation.multiUsePath.hexColor(for: .dark) == "#2dd4bf")
+        #expect(BikeRouteDesignation.multiUsePath.hexColor(for: .daylight) == "#0d9488")
+        #expect(BikeRouteDesignation.protectedLane.hexColor(for: .dark) == "#818cf8")
+        #expect(BikeRouteDesignation.protectedLane.hexColor(for: .daylight) == "#4f46e5")
+        #expect(BikeRouteDesignation.protectedLane.barrierHexColor(for: .dark) == "#f8fafc")
+        #expect(BikeRouteDesignation.protectedLane.barrierHexColor(for: .daylight) == "#0f172a")
+        #expect(BikeRouteDesignation.bikeLane.hexColor(for: .dark) == "#38bdf8")
+        #expect(BikeRouteDesignation.bikeLane.hexColor(for: .daylight) == "#0284c7")
+        #expect(BikeRouteDesignation.sidepath.hexColor(for: .dark) == "#7fa9a0")
+        #expect(BikeRouteDesignation.sidepath.hexColor(for: .daylight) == "#58938a")
+        #expect(BikeRouteDesignation.softTrail.hexColor(for: .dark) == "#e2b07e")
+        #expect(BikeRouteDesignation.softTrail.hexColor(for: .daylight) == "#b45309")
+        #expect(BikeRouteDesignation.sharrow.hexColor(for: .dark) == "#a78bfa")
+        #expect(BikeRouteDesignation.sharrow.hexColor(for: .daylight) == "#8b5cf6")
+        #expect(BikeRouteDesignation.sharrow.glyphHexColor(for: .dark) == "#d8b4fe")
+        #expect(BikeRouteDesignation.sharrow.glyphHexColor(for: .daylight) == "#6d28d9")
+        #expect(BikeRouteDesignation.designatedStreet.hexColor(for: .dark) == "#c084fc")
+        #expect(BikeRouteDesignation.designatedStreet.hexColor(for: .daylight) == "#7c3aed")
+        #expect(BikeRouteDesignation.connector.hexColor(for: .dark) == "#94a3b8")
+        #expect(BikeRouteDesignation.connector.hexColor(for: .daylight) == "#475569")
+
+        // Feature attribute resolution prioritizes featured tiers, sharrow subtype, and path subtypes
+        #expect(BikeRouteDesignation.resolve(
+            routeCategory: "paths",
+            pathSubtype: "paved",
+            onroadSubtype: nil,
+            featuredRoute: "b180",
+            featuredTier: "loop"
+        ) == .officialLoop)
+        #expect(BikeRouteDesignation.resolve(
+            routeCategory: "paths",
+            pathSubtype: "paved",
+            onroadSubtype: nil,
+            featuredRoute: "boulder_creek",
+            featuredTier: "signature"
+        ) == .regionalSpine)
+        #expect(BikeRouteDesignation.resolve(
+            routeCategory: "designated",
+            pathSubtype: nil,
+            onroadSubtype: "sharrow",
+            featuredRoute: "",
+            featuredTier: ""
+        ) == .sharrow)
+        #expect(BikeRouteDesignation.resolve(
+            routeCategory: "paths",
+            pathSubtype: "sidepath",
+            onroadSubtype: nil,
+            featuredRoute: nil,
+            featuredTier: nil
+        ) == .sidepath)
+        #expect(BikeRouteDesignation.resolve(
+            routeCategory: "connectors",
+            pathSubtype: nil,
+            onroadSubtype: nil,
+            featuredRoute: nil,
+            featuredTier: nil
+        ) == .connector)
+
+        // Inspection labels preserve physical facility type alongside featured tier designations
+        #expect(BikeRouteDesignation.regionalSpine.inspectionLabel(rawFacilityType: "Multi-Use Path") == "Regional Spine · Multi-Use Path")
+        #expect(BikeRouteDesignation.regionalSpine.inspectionLabel(rawFacilityType: "") == "Regional Spine Trail")
+        #expect(BikeRouteDesignation.officialLoop.inspectionLabel(rawFacilityType: "Multi-Use Path") == "Official Loop · Multi-Use Path")
+        #expect(BikeRouteDesignation.sharrow.inspectionLabel(rawFacilityType: "Designated Bike Route") == "Shared Lane (Sharrow)")
+        #expect(BikeRouteDesignation.multiUsePath.inspectionLabel(rawFacilityType: "Multi-Use Path") == "Multi-Use Path")
+    }
+
 }
