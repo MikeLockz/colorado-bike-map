@@ -90,7 +90,10 @@ struct NavigationCameraFollowState: Equatable {
         isFollowing = true
     }
 
-    mutating func handleUserCameraGesture() {
+    mutating func handleUserCameraGesture(forRevision revision: Int? = nil) {
+        if let revision, revision != recenterRevision {
+            return
+        }
         isFollowing = false
     }
 
@@ -316,7 +319,7 @@ struct MapLibreMapView: UIViewRepresentable {
     let onEndDragChanged: (CLLocationCoordinate2D) -> Void
     let onEndDragEnded: (CLLocationCoordinate2D) -> Void
     let onHomeDragChanged: (CLLocationCoordinate2D) -> Void
-    var onUserCameraGesture: () -> Void = {}
+    var onUserCameraGesture: (Int) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -520,23 +523,17 @@ struct MapLibreMapView: UIViewRepresentable {
             if isUserGesture && !isApplyingCamera && !reason.contains(.transitionCancelled) {
                 isUserCameraGestureActive = true
                 if parent.isNavigationActive {
+                    let gestureRevision = parent.cameraForceApplyNonce
                     let callback = parent.onUserCameraGesture
                     DispatchQueue.main.async {
-                        callback()
+                        callback(gestureRevision)
                     }
                 }
             }
         }
 
         func mapView(_ mapView: MLNMapView, regionDidChangeWith reason: MLNCameraChangeReason, animated: Bool) {
-            let isUserGesture = MapLibreMapView.isUserInteractionCameraReason(reason)
             isUserCameraGestureActive = false
-            if isUserGesture && !isApplyingCamera && !reason.contains(.transitionCancelled) && parent.isNavigationActive {
-                let callback = parent.onUserCameraGesture
-                DispatchQueue.main.async {
-                    callback()
-                }
-            }
 
             guard !isApplyingCamera else { return }
             let cam = mapView.camera

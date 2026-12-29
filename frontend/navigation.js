@@ -257,9 +257,10 @@ const Navigation = (() => {
 
     function renderRecenterButton() {
         const btn = document.getElementById('btn-nav-recenter');
-        if (!btn) return;
+        const row = document.getElementById('nav-recenter-row') || btn?.parentElement;
         const shouldShow = Boolean(state.active && !state.isFollowingCamera && !state.isPickingStopOnMap);
-        btn.classList.toggle('hidden', !shouldShow);
+        if (btn) btn.classList.toggle('hidden', !shouldShow);
+        if (row) row.classList.toggle('hidden', !shouldShow);
     }
 
     function pauseCameraFollow() {

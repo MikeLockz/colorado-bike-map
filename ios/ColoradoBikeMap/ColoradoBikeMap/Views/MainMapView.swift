@@ -699,10 +699,10 @@ struct MainMapView: View {
         }
     }
 
-    private func handleNavigationUserCameraGesture() {
+    private func handleNavigationUserCameraGesture(forRevision revision: Int) {
         guard navigationManager.isActive, navCameraFollowState.isFollowing else { return }
         withAnimation(.easeInOut(duration: 0.2)) {
-            navCameraFollowState.handleUserCameraGesture()
+            navCameraFollowState.handleUserCameraGesture(forRevision: revision)
         }
     }
 

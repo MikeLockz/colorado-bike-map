@@ -257,9 +257,16 @@ struct ColoradoBikeMapTests {
         #expect(follow.recenterRevision == initialRev + 1)
         #expect(follow.shouldShowRecenterButton(isNavigationActive: true, isPickingStopOnMap: false) == false)
 
-        // Ending navigation resets follow state for the next session
-        follow.handleUserCameraGesture()
+        // A stale queued gesture callback from before Re-center must NOT pause follow again
+        follow.handleUserCameraGesture(forRevision: initialRev)
+        #expect(follow.isFollowing == true)
+        #expect(follow.shouldShowRecenterButton(isNavigationActive: true, isPickingStopOnMap: false) == false)
+
+        // A fresh gesture matching the current revision DOES pause follow
+        follow.handleUserCameraGesture(forRevision: follow.recenterRevision)
         #expect(follow.isFollowing == false)
+
+        // Ending navigation resets follow state for the next session
         follow.endNavigation()
         #expect(follow.isFollowing == true)
     }

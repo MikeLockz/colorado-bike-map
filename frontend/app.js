@@ -1302,11 +1302,6 @@ function onMapClick(e) {
         return;
     }
 
-    // Do not open route-planning menus on accidental taps while exploring the map in active navigation
-    if (typeof Navigation !== "undefined" && Navigation.state?.active) {
-        return;
-    }
-
     // Inspector is only available in the isolated debug surface.
     if (debugModeEnabled && (inspectModeActive || (e.originalEvent && e.originalEvent.shiftKey))) {
         inspectEdge(latlng);
@@ -1352,6 +1347,11 @@ function onMapClick(e) {
     }
 
     if (isSharedRouteViewerActive) {
+        return;
+    }
+
+    // Do not place route pins or open route-planning menus on map taps during active navigation
+    if (typeof Navigation !== "undefined" && Navigation.state?.active) {
         return;
     }
 
@@ -6858,11 +6858,14 @@ function buildClusterCrossingPopup(cluster) {
             zoomBtn.addEventListener("click", (ev) => {
                 ev.stopPropagation();
                 popup.remove();
-                map.easeTo({
-                    center: [cluster.lon, cluster.lat],
-                    zoom: expansionZoom,
-                    duration: 450
-                });
+                map.easeTo(
+                    {
+                        center: [cluster.lon, cluster.lat],
+                        zoom: expansionZoom,
+                        duration: 450
+                    },
+                    { originalEvent: ev }
+                );
             });
         }
 

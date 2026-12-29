@@ -47,6 +47,8 @@ function createNavCameraHarness() {
         if (!elements.has(id)) elements.set(id, makeElement(id));
         return elements.get(id);
     };
+    const recenterRow = getEl('nav-recenter-row');
+    recenterRow.classList.add('hidden');
     const recenterBtn = getEl('btn-nav-recenter');
     recenterBtn.classList.add('hidden');
 
@@ -165,6 +167,7 @@ function createNavCameraHarness() {
         Navigation: sandbox.Navigation,
         mapInstance,
         easeCalls,
+        recenterRow,
         recenterBtn,
         getEl,
         markers,
@@ -184,7 +187,7 @@ test('index.html and style.css include the active-navigation Re-center control',
 });
 
 test('active navigation pauses camera follow on user drag/zoom and resumes on Re-center click', () => {
-    const { Navigation, mapInstance, easeCalls, recenterBtn, getEl, emitGps, emitHeading } = createNavCameraHarness();
+    const { Navigation, mapInstance, easeCalls, recenterRow, recenterBtn, getEl, emitGps, emitHeading } = createNavCameraHarness();
     const segments = [
         { name: 'Boulder Creek Path', type: 'separated_path', length: 600, coords: [[40.015, -105.27], [40.019, -105.265]] },
     ];
@@ -194,8 +197,9 @@ test('active navigation pauses camera follow on user drag/zoom and resumes on Re
         destination: { lat: 40.019, lng: -105.265 },
     });
 
-    // Starts in follow mode with Re-center hidden and programmatic initial zoom
+    // Starts in follow mode with Re-center (and its row wrapper) hidden and programmatic initial zoom
     assert.equal(Navigation.state.isFollowingCamera, true);
+    assert.equal(recenterRow.classList.contains('hidden'), true);
     assert.equal(recenterBtn.classList.contains('hidden'), true);
     assert.equal(easeCalls.length, 1);
     assert.equal(easeCalls[0].eventData?.navProgrammatic, true);
@@ -203,12 +207,14 @@ test('active navigation pauses camera follow on user drag/zoom and resumes on Re
     // Live GPS fix moves camera while following
     emitGps(40.0152, -105.2698, 1000);
     assert.equal(Navigation.state.isFollowingCamera, true);
+    assert.equal(recenterRow.classList.contains('hidden'), true);
     assert.equal(recenterBtn.classList.contains('hidden'), true);
     assert.equal(easeCalls.length, 2);
 
-    // User drags the map -> follow pauses immediately and Re-center pill appears
+    // User drags the map -> follow pauses immediately and Re-center pill & row appear
     mapInstance.emit('dragstart', { type: 'dragstart', originalEvent: { type: 'pointerdown' } });
     assert.equal(Navigation.state.isFollowingCamera, false);
+    assert.equal(recenterRow.classList.contains('hidden'), false);
     assert.equal(recenterBtn.classList.contains('hidden'), false);
 
     // Further GPS ticks & compass rotations must NOT snap the camera back while user explores
@@ -219,15 +225,18 @@ test('active navigation pauses camera follow on user drag/zoom and resumes on Re
     assert.equal(Navigation.state.heading, 135, 'heading still tracks compass while unlocked');
     assert.ok(Navigation.state.position.lat > 40.0155, 'GPS position still updates while unlocked');
 
-    // Entering map stop-pick hides Re-center, cancelling pick reveals it again while unlocked
+    // Entering map stop-pick hides Re-center & row, cancelling pick reveals them again while unlocked
     getEl('btn-nav-pick-on-map').click();
+    assert.equal(recenterRow.classList.contains('hidden'), true);
     assert.equal(recenterBtn.classList.contains('hidden'), true);
     getEl('btn-nav-cancel-pick').click();
+    assert.equal(recenterRow.classList.contains('hidden'), false);
     assert.equal(recenterBtn.classList.contains('hidden'), false);
 
     // Clicking Re-center smoothly snaps back to current location, zoom 16.5, and current heading
     recenterBtn.click();
     assert.equal(Navigation.state.isFollowingCamera, true);
+    assert.equal(recenterRow.classList.contains('hidden'), true);
     assert.equal(recenterBtn.classList.contains('hidden'), true);
     assert.equal(easeCalls.length, callsBeforeExplore + 1);
     const recenterCall = easeCalls[easeCalls.length - 1];
@@ -236,14 +245,16 @@ test('active navigation pauses camera follow on user drag/zoom and resumes on Re
     assert.equal(recenterCall.opts.pitch, 0);
     assert.equal(recenterCall.eventData?.navProgrammatic, true);
 
-    // Zoom gesture (pinch/wheel/zoom button) also unlocks camera and shows Re-center
-    mapInstance.emit('zoomstart', { type: 'zoomstart', originalEvent: { type: 'wheel' } });
+    // User-triggered easeTo (e.g., crossing-cluster "Zoom in" button with originalEvent) also unlocks camera
+    mapInstance.easeTo({ center: [-105.268, 40.017], zoom: 17.5, duration: 450 }, { originalEvent: { type: 'click' } });
     assert.equal(Navigation.state.isFollowingCamera, false);
+    assert.equal(recenterRow.classList.contains('hidden'), false);
     assert.equal(recenterBtn.classList.contains('hidden'), false);
 
-    // Stopping navigation unbinds gesture listeners and resets follow/button state
+    // Stopping navigation unbinds gesture listeners and resets follow/button/row state
     Navigation.stop(mapInstance);
     assert.equal(Navigation.state.isFollowingCamera, true);
+    assert.equal(recenterRow.classList.contains('hidden'), true);
     assert.equal(recenterBtn.classList.contains('hidden'), true);
     assert.equal(mapInstance.listenerCount('movestart'), 0);
     assert.equal(mapInstance.listenerCount('dragstart'), 0);
