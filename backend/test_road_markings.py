@@ -319,6 +319,77 @@ class TestRoadMarkings(unittest.TestCase):
         adj_x = (adj_arrows[0]["geometry"]["coordinates"][0] - LON0) * M_PER_DEG_LON
         self.assertLess(adj_x, base_x - 4.0, f"Expected arrow shifted upstream of stop bar: base={base_x}, adj={adj_x}")
 
+    def test_internal_corridor_seam_ignored_for_lane_sizing(self):
+        # Two abutting DRCOG corridor polygons meeting along an internal tile seam at y=-2.0
+        # inside a 17.5 m wide 5-lane eastbound carriageway (y=-8.5..+9.0). Lanes must span
+        # the full outer curb-to-curb carriageway rather than stopping at the y=-2.0 seam.
+        osm = {
+            "elements": [
+                _node(1, 0, 0),
+                _node(2, 100, 0),
+                _way(10, [1, 2], {"highway": "primary", "oneway": "yes", "lanes": "5"}),
+            ]
+        }
+        pave = [
+            _rect_pave(-5, -8.5, 105, -2.0),
+            _rect_pave(-5, -2.0, 105, 9.0),
+        ]
+        feats, _ = road_markings.build_road_markings_features(pave, osm_data=osm, aerial_markings_path=None)
+        dashes = [f for f in feats if f["properties"]["mark_kind"] == "lane_dash"]
+        self.assertEqual(len(dashes), 4)
+        ys = sorted((d["geometry"]["coordinates"][0][1] - LAT0) * M_PER_DEG_LAT for d in dashes)
+        # Span across the 4 interior dividers of a 5-lane ~16.8 m carriageway should be ~10 m (not ~5.5 m)
+        self.assertGreater(ys[-1] - ys[0], 9.0)
+        self.assertLess(ys[0], -3.0)
+
+    def test_car_lane_dividers_stop_at_aerial_stop_bar_and_never_cross_divided_intersection(self):
+        # Divided intersection with a short 22 m interior connector between two major nodes (x=60, x=82)
+        # and an aerial intersection with crosswalks + stop bars bounding [52..90].
+        osm = {
+            "elements": [
+                _node(1, 0, 0),
+                _node(2, 60, 0),
+                _node(3, 82, 0),
+                _node(4, 150, 0),
+                _node(5, 60, -40),
+                _node(6, 60, 40),
+                _node(7, 82, -40),
+                _node(8, 82, 40),
+                _way(10, [1, 2], {"highway": "primary", "oneway": "yes", "lanes": "3"}),
+                _way(11, [2, 3], {"highway": "primary", "oneway": "yes", "lanes": "3"}),
+                _way(12, [3, 4], {"highway": "primary", "oneway": "yes", "lanes": "3"}),
+                _way(13, [5, 2, 6], {"highway": "primary", "oneway": "yes", "lanes": "2"}),
+                _way(14, [7, 3, 8], {"highway": "primary", "oneway": "yes", "lanes": "2"}),
+            ]
+        }
+        def _ll(x, y):
+            return [round(LON0 + x / M_PER_DEG_LON, 6), round(LAT0 + y / M_PER_DEG_LAT, 6)]
+        aerial = {
+            "intersections": [{"id": "div_inter", "lat": LAT0, "lon": round(LON0 + 71.0 / M_PER_DEG_LON, 6), "radius_m": 28.0}],
+            "features": [
+                {"type": "Feature", "properties": {"mark_kind": "crosswalk", "intersection_id": "div_inter", "aerial_source": "drcog_2024_3in"},
+                 "geometry": {"type": "LineString", "coordinates": [_ll(55, -14), _ll(55, 14)]}},
+                {"type": "Feature", "properties": {"mark_kind": "crosswalk", "intersection_id": "div_inter", "aerial_source": "drcog_2024_3in"},
+                 "geometry": {"type": "LineString", "coordinates": [_ll(87, -14), _ll(87, 14)]}},
+                {"type": "Feature", "properties": {"mark_kind": "stop_bar", "intersection_id": "div_inter", "aerial_source": "drcog_2024_3in"},
+                 "geometry": {"type": "LineString", "coordinates": [_ll(51, -14), _ll(51, 0)]}},
+            ],
+        }
+        feats, _ = road_markings.build_road_markings_features([], osm_data=osm, aerial_markings_data=aerial)
+        # No lane_dash may cross past the x=51 stop bar or sit inside the 2D box [51..87] x [-14..+14]
+        for f in feats:
+            if f["properties"]["mark_kind"] in ("lane_dash", "lane_solid", "center_yellow"):
+                xs = [(pt[0] - LON0) * M_PER_DEG_LON for pt in f["geometry"]["coordinates"]]
+                ys = [(pt[1] - LAT0) * M_PER_DEG_LAT for pt in f["geometry"]["coordinates"]]
+                if max(xs) < 100.0 and min(xs) < 55.0 and max(abs(y) for y in ys) < 10.0:
+                    self.assertLessEqual(max(xs), 50.6, f"Lane divider crossed stop bar at x=51: xs={xs}")
+                # Nothing stranded inside the 2D intersection box [51..87] x [-14..+14]
+                for x, y in zip(xs, ys):
+                    self.assertFalse(
+                        51.0 <= x <= 87.0 and -13.5 <= y <= 13.5,
+                        f"Car lane line vertex inside intersection box: ({x:.1f}, {y:.1f})",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
