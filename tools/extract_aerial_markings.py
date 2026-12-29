@@ -193,6 +193,51 @@ def build_osm_crosswalk_index(osm_markings: list[dict]) -> SpatialIndex:
     return idx
 
 
+def build_osm_oneway_index(osm_path: str) -> SpatialIndex:
+    """Index OSM car roadways with explicit oneway direction (ENU unit vector) for stop-bar checks."""
+    idx = SpatialIndex(cell=0.002)
+    with open(osm_path, "r", encoding="utf-8") as handle:
+        osm = json.load(handle)
+    min_lat, min_lon, max_lat, max_lon = BOULDER_AERIAL_BBOX
+    nodes: dict[int, tuple[float, float]] = {}
+    for el in osm.get("elements", []):
+        if el.get("type") == "node" and "lat" in el and "lon" in el:
+            lat, lon = float(el["lat"]), float(el["lon"])
+            if min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
+                nodes[el["id"]] = (lon, lat)
+
+    car_hw = _ARTERIAL_HIGHWAYS | {"residential", "living_street", "primary_link", "secondary_link", "tertiary_link"}
+    for el in osm.get("elements", []):
+        if el.get("type") != "way":
+            continue
+        tags = el.get("tags") or {}
+        hw = str(tags.get("highway") or "").strip().lower()
+        if hw not in car_hw:
+            continue
+        ow_raw = str(tags.get("oneway") or "").strip().lower()
+        is_oneway = ow_raw in ("yes", "1", "true", "-1")
+        nids = [n for n in (el.get("nodes") or ()) if n in nodes]
+        if len(nids) < 2:
+            continue
+        if ow_raw == "-1":
+            nids = list(reversed(nids))
+        for n0, n1 in zip(nids, nids[1:]):
+            lon0, lat0 = nodes[n0]
+            lon1, lat1 = nodes[n1]
+            mx = 111320.0 * math.cos(math.radians(0.5 * (lat0 + lat1)))
+            my = 110540.0
+            dx = (lon1 - lon0) * mx
+            dy = (lat1 - lat0) * my
+            L = math.hypot(dx, dy)
+            if L < 1.0:
+                continue
+            idx.add(
+                LineString([(lon0, lat0), (lon1, lat1)]),
+                {"oneway": is_oneway, "ux": dx / L, "uy": dy / L},
+            )
+    return idx
+
+
 def discover_boulder_bike_intersections(
     osm_path: str,
     bike_idx: SpatialIndex,
@@ -460,6 +505,7 @@ def extract_intersection_geojson(
     osm_cw_idx: SpatialIndex,
     cache_dir: str,
     *,
+    osm_oneway_idx: SpatialIndex | None = None,
     qc_out_dir: str | None = None,
 ) -> dict | None:
     """Extract parametric aerial-guided WGS84 GeoJSON features for a single Boulder intersection."""
@@ -723,17 +769,26 @@ def extract_intersection_geojson(
             if angle_diff_rad(ang, cw["angle"]) <= math.radians(22.0):
                 signed_out_m = ((mx - cw["mid_px"][0]) * cw["nx"] + (my - cw["mid_px"][1]) * cw["ny"]) * m_per_px
                 along_m = abs((mx - cw["mid_px"][0]) * cw["ux"] + (my - cw["mid_px"][1]) * cw["uy"]) * m_per_px
-                if -10.5 <= signed_out_m <= 1.5 and along_m <= 0.5 * cw["length_m"] + 3.5 and abs(signed_out_m) < best_perp:
+                if -15.5 <= signed_out_m <= 1.5 and along_m <= 0.5 * cw["length_m"] + 3.5 and abs(signed_out_m) < best_perp:
                     best_perp = abs(signed_out_m)
                     matched_cw = cw
 
         if matched_cw is not None:
-            if any(t["cw_ref"] is matched_cw for t in throat_bcs):
-                continue
             c_ux, c_uy = matched_cw["ux"], matched_cw["uy"]
-            in_off_px = max(22.0, min(92.0, (mx - matched_cw["mid_px"][0]) * (-matched_cw["nx"]) + (my - matched_cw["mid_px"][1]) * (-matched_cw["ny"])))
+            in_off_px = max(22.0, min(145.0, (mx - matched_cw["mid_px"][0]) * (-matched_cw["nx"]) + (my - matched_cw["mid_px"][1]) * (-matched_cw["ny"])))
             base_x = matched_cw["mid_px"][0] - matched_cw["nx"] * in_off_px
             base_y = matched_cw["mid_px"][1] - matched_cw["ny"] * in_off_px
+            # Deduplicate parallel bike crossrides by lateral separation (< 2.5 m) rather than cw_ref
+            # so dual parallel crossrides (e.g. contraflow SB + NB 13th & Spruce) are both preserved.
+            if any(
+                angle_diff_rad(math.atan2(c_uy, c_ux) % math.pi, math.atan2(t["uy"], t["ux"]) % math.pi) <= math.radians(22.0)
+                and abs(
+                    (base_x - 0.5 * (t["p0_px"][0] + t["p1_px"][0])) * (-c_uy)
+                    + (base_y - 0.5 * (t["p0_px"][1] + t["p1_px"][1])) * c_ux
+                ) * m_per_px < 2.5
+                for t in throat_bcs
+            ):
+                continue
 
             t0 = (matched_cw["p0_px"][0] - base_x) * c_ux + (matched_cw["p0_px"][1] - base_y) * c_uy
             t1 = (matched_cw["p1_px"][0] - base_x) * c_ux + (matched_cw["p1_px"][1] - base_y) * c_uy
@@ -870,11 +925,45 @@ def extract_intersection_geojson(
 
         sb_mid_x = cw["mid_px"][0] + nx * setback_px
         sb_mid_y = cw["mid_px"][1] + ny * setback_px
+
+        # Check OSM one-way direction on this leg so we NEVER fabricate a stop bar on an outgoing
+        # one-way leg (e.g. west leg of westbound Spruce St) and span full incoming width on one-way approaches.
+        leg_oneway_mode = "twoway"
+        if osm_oneway_idx is not None:
+            sb_lon, sb_lat = proj.px_to_lonlat(sb_mid_x, sb_mid_y)
+            sb_pt = Point(sb_lon, sb_lat)
+            # Pixel (nx, ny) points outward from center; geographic ENU inward direction is (-nx, +ny)
+            in_ex, in_ey = -nx, ny
+            d_deg = 0.00012
+            saw_twoway = False
+            saw_inward = False
+            saw_outward = False
+            for r_shp, r_meta in osm_oneway_idx.query_bbox(sb_lon - d_deg, sb_lat - d_deg, sb_lon + d_deg, sb_lat + d_deg):
+                # Distance in approx meters
+                if r_shp.distance(sb_pt) * 100000.0 > 10.5:
+                    continue
+                dot_in = r_meta["ux"] * in_ex + r_meta["uy"] * in_ey
+                if abs(dot_in) < 0.72:
+                    continue
+                if not r_meta["oneway"]:
+                    saw_twoway = True
+                elif dot_in > 0.0:
+                    saw_inward = True
+                else:
+                    saw_outward = True
+            if not saw_twoway and saw_outward and not saw_inward:
+                continue  # Outgoing one-way leg: no stop bar!
+            if not saw_twoway and saw_inward and not saw_outward:
+                leg_oneway_mode = "oneway_in"
+
         full_span = _clip_ray_px(sb_mid_x, sb_mid_y, r_ux, r_uy, corridor_u, inset_px=6.0, max_half_px=175.0)
         if full_span is None:
             continue
         (fx0, fy0), (fx1, fy1) = full_span
-        sb_half = LineString([(0.5 * (fx0 + fx1), 0.5 * (fy0 + fy1)), (fx1, fy1)])
+        if leg_oneway_mode == "oneway_in":
+            sb_half = LineString([(fx0, fy0), (fx1, fy1)])
+        else:
+            sb_half = LineString([(0.5 * (fx0 + fx1), 0.5 * (fy0 + fy1)), (fx1, fy1)])
         if median_u is not None and sb_half.intersects(median_u):
             diff = sb_half.difference(median_u.buffer(3.0))
             parts = [diff] if diff.geom_type == "LineString" else (
@@ -883,7 +972,14 @@ def extract_intersection_geojson(
                 else []
             )
             if parts:
-                sb_half = max(parts, key=lambda g: g.length)
+                # On a median-divided leg (e.g. 13th St south of Spruce with contraflow bikeway on west),
+                # pick the right-side (incoming car) carriageway part!
+                sb_half = max(parts, key=lambda g: (
+                    (0.5 * (g.coords[0][0] + g.coords[-1][0]) - sb_mid_x) * r_ux
+                    + (0.5 * (g.coords[0][1] + g.coords[-1][1]) - sb_mid_y) * r_uy
+                    if leg_oneway_mode == "oneway_in"
+                    else g.length
+                ))
         if sb_half.length * m_per_px >= 3.2:
             param_stop_bars.append({
                 "p0_px": [round(sb_half.coords[0][0], 1), round(sb_half.coords[0][1], 1)],
@@ -1261,9 +1357,10 @@ def main() -> int:
     bike_idx = build_bike_lane_index(os.path.join(BACKEND_DIR, "boulder_bike_stress_data.json"))
 
     boulder_osm = os.path.join(BACKEND_DIR, "boulder_osm_data.json")
-    print("Building OSM crosswalk fallback index...")
+    print("Building OSM crosswalk & one-way indices...")
     osm_markings, _ = build_road_markings_features(pavement_features, osm_paths=[boulder_osm], aerial_markings_path=None)
     osm_cw_idx = build_osm_crosswalk_index(osm_markings)
+    osm_oneway_idx = build_osm_oneway_index(boulder_osm)
 
     candidates = discover_boulder_bike_intersections(boulder_osm, bike_idx, pave_idx)
     print(f"Discovered {len(candidates)} Boulder bike-corridor arterial/collector intersections.")
@@ -1303,6 +1400,7 @@ def main() -> int:
                 bike_idx,
                 osm_cw_idx,
                 args.cache_dir,
+                osm_oneway_idx=osm_oneway_idx,
                 qc_out_dir=qc_dir,
             )
         except Exception as exc:
@@ -1313,17 +1411,22 @@ def main() -> int:
             continue
         meta = res["intersection"]
         deduped_feats: list[dict] = []
+        new_midpoints: list[tuple[str, tuple[float, float]]] = []
         for feat in res["features"]:
             mk = str((feat.get("properties") or {}).get("mark_kind") or "")
             mp = _feat_midpoint(feat["geometry"])
             if mp is not None and mk in ("crosswalk", "bike_crosswalk", "stop_bar", "bike_merge_zone", "bike_box"):
+                # Only deduplicate against PREVIOUS intersections so parallel dual markings
+                # inside the SAME intersection (e.g. dual N-S crossrides at 13th & Spruce) survive!
                 if any(
                     math.hypot((mp[0] - olon) * mx_dedupe, (mp[1] - olat) * my_dedupe) < 4.5
                     for olon, olat in seen_midpoints[mk]
                 ):
                     continue
-                seen_midpoints[mk].append(mp)
+                new_midpoints.append((mk, mp))
             deduped_feats.append(feat)
+        for mk, mp in new_midpoints:
+            seen_midpoints[mk].append(mp)
         if not deduped_feats:
             continue
         intersections_out.append(meta)

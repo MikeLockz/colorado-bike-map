@@ -588,6 +588,39 @@ def build_road_markings_features(
                 return True
         return False
 
+    # Index aerial stop-bar segments so OSM turn arrows never collide with painted white stop bars
+    aerial_stop_bars: list[tuple[float, float, float, float]] = []
+    for raw_f in aerial_raw_features:
+        if str((raw_f.get("properties") or {}).get("mark_kind") or "") != "stop_bar":
+            continue
+        g = raw_f.get("geometry") or {}
+        c = g.get("coordinates") or []
+        if g.get("type") == "LineString" and len(c) >= 2:
+            aerial_stop_bars.append((float(c[0][0]), float(c[0][1]), float(c[-1][0]), float(c[-1][1])))
+
+    def _near_aerial_stop_bar(lon: float, lat: float, radius_m: float = 3.8) -> bool:
+        if not aerial_stop_bars:
+            return False
+        mx_s, my_s = _meters_per_deg(lat)
+        for x0, y0, x1, y1 in aerial_stop_bars:
+            # Fast bounding check (~40m)
+            if abs(lon - x0) > 0.0005 and abs(lon - x1) > 0.0005:
+                continue
+            if abs(lat - y0) > 0.0004 and abs(lat - y1) > 0.0004:
+                continue
+            ax, ay = (x0 - lon) * mx_s, (y0 - lat) * my_s
+            bx, by = (x1 - lon) * mx_s, (y1 - lat) * my_s
+            dx, dy = bx - ax, by - ay
+            len2 = dx * dx + dy * dy
+            if len2 <= 1e-6:
+                d = math.hypot(ax, ay)
+            else:
+                t = max(0.0, min(1.0, -(ax * dx + ay * dy) / len2))
+                d = math.hypot(ax + t * dx, ay + t * dy)
+            if d <= radius_m:
+                return True
+        return False
+
     intersections = _find_intersection_nodes(nodes, ways)
 
     # Index road nodes + local road tangents so we can identify road-crossing nodes and
@@ -1045,6 +1078,16 @@ def build_road_markings_features(
                 (apx, apy), (atx, aty) = _sample_at_s(pts, cum, tangents_full, s_pos)
                 a_lon = lon0 + apx / mx
                 a_lat = lat0 + apy / my
+                # If arrow lands on/near an aerial painted stop bar, push it 5.5m upstream
+                if _near_aerial_stop_bar(a_lon, a_lat, radius_m=3.8):
+                    shifted = s_pos - 5.5
+                    if shifted < 2.0:
+                        continue
+                    (apx, apy), (atx, aty) = _sample_at_s(pts, cum, tangents_full, shifted)
+                    a_lon = lon0 + apx / mx
+                    a_lat = lat0 + apy / my
+                    if _near_aerial_stop_bar(a_lon, a_lat, radius_m=2.8):
+                        continue
                 if _inside_intersection_box(a_lon, a_lat, extra_m=2.0):
                     continue
                 if not _claim_arrow_cluster(a_lon, a_lat, atx, aty):
@@ -1082,6 +1125,17 @@ def build_road_markings_features(
                 btx, bty = -atx, -aty
                 a_lon = lon0 + apx / mx
                 a_lat = lat0 + apy / my
+                # If arrow lands on/near an aerial painted stop bar, push it 5.5m upstream (along +s for backward lane)
+                if _near_aerial_stop_bar(a_lon, a_lat, radius_m=3.8):
+                    shifted = s_pos + 5.5
+                    if shifted > total_len - 2.0:
+                        continue
+                    (apx, apy), (atx, aty) = _sample_at_s(pts, cum, tangents_full, shifted)
+                    btx, bty = -atx, -aty
+                    a_lon = lon0 + apx / mx
+                    a_lat = lat0 + apy / my
+                    if _near_aerial_stop_bar(a_lon, a_lat, radius_m=2.8):
+                        continue
                 if _inside_intersection_box(a_lon, a_lat, extra_m=2.0):
                     continue
                 if not _claim_arrow_cluster(a_lon, a_lat, btx, bty):
