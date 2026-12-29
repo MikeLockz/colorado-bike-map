@@ -4889,7 +4889,7 @@ def is_within_unified_service_bbox(lat, lon):
     return s <= lat <= n and w <= lon <= e
 
 def find_region_for_coordinate(lat, lon):
-    """Return the named area or unified corridor containing a coordinate, or None if unsupported."""
+    """Return the most-specific named area or unified corridor containing a coordinate, or None if unsupported."""
     try:
         lat = float(lat)
         lon = float(lon)
@@ -4898,11 +4898,17 @@ def find_region_for_coordinate(lat, lon):
 
     if not math.isfinite(lat) or not math.isfinite(lon) or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
         return None
-        
+
+    matches = []
     for r_id, config in REGIONS.items():
         s, w, n, e = config["bbox"]
         if s <= lat <= n and w <= lon <= e:
-            return r_id
+            area = abs(n - s) * abs(e - w)
+            display_order = config.get("display_order", 999)
+            matches.append((area, display_order, r_id))
+    if matches:
+        matches.sort()
+        return matches[0][2]
     if is_within_unified_service_bbox(lat, lon):
         return UNIFIED_GRAPH_ID
     return None

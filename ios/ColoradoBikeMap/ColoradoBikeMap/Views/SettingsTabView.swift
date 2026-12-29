@@ -146,15 +146,42 @@ struct SettingsTabView: View {
         viewModel.routingRegions.first(where: { $0.id == viewModel.activeRegionId })?.name ?? "Select Region"
     }
 
+    private var regionStatusCaption: String {
+        switch viewModel.regionSelectionSource {
+        case .autoRoute:
+            return "Auto-selected from your active route (\(selectedRegionName)). Pick an area to jump the map."
+        case .autoLocation:
+            return "Auto-selected from your location (\(selectedRegionName)). Pick an area to jump the map."
+        case .autoMap:
+            return "Auto-selected from the map area (\(selectedRegionName)). Pick an area to jump the map."
+        case .autoDefault:
+            return "Automatically matches your location or active route. Pick an area to jump the map."
+        case .manual:
+            return "Jumped to \(selectedRegionName). Returns to Auto when you plan a route or locate yourself."
+        }
+    }
+
     private var regionSection: some View {
         settingsGroup(title: "ROUTING REGION") {
             VStack(alignment: .leading, spacing: 10) {
                 Menu {
+                    Button {
+                        viewModel.enableAutomaticRegionSelection()
+                    } label: {
+                        if !viewModel.hasManualRegionSelection {
+                            Label("Auto", systemImage: "checkmark")
+                        } else {
+                            Text("Auto")
+                        }
+                    }
+
+                    Divider()
+
                     ForEach(viewModel.routingRegions) { region in
                         Button {
                             viewModel.setActiveRegion(region.id)
                         } label: {
-                            if region.id == viewModel.activeRegionId {
+                            if viewModel.hasManualRegionSelection && region.id == viewModel.activeRegionId {
                                 Label(region.name, systemImage: "checkmark")
                             } else {
                                 Text(region.name)
@@ -163,7 +190,7 @@ struct SettingsTabView: View {
                     }
                 } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: "map.fill")
+                        Image(systemName: viewModel.regionSelectionSource == .autoLocation ? "location.fill" : "map.fill")
                             .foregroundColor(.primaryMint)
                             .frame(width: 24)
 
@@ -201,7 +228,7 @@ struct SettingsTabView: View {
                 .accessibilityLabel("Region")
                 .accessibilityValue(selectedRegionName)
 
-                Text("Routes stay inside one region. This choice resets on a cold app launch.")
+                Text(regionStatusCaption)
                     .font(.system(size: 12))
                     .foregroundColor(.onSurfaceVariant)
             }

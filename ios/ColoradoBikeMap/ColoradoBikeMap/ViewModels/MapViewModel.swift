@@ -11,6 +11,20 @@ class MapViewModel {
     private static let officialRoutesLayerPreferenceKey = "show_official_bike_routes_layer"
     private let logger = Logger(subsystem: "com.lockdev.ColoradoBikeMap", category: "MapViewModel")
 
+    enum RegionSelectionSource: Equatable {
+        case autoRoute
+        case autoLocation
+        case autoMap
+        case autoDefault
+        case manual
+    }
+
+    enum RouteRegionAnchor {
+        case start
+        case end
+        case waypoint
+    }
+
     // Dynamic configurations loaded from server
     var presets: [PresetConfig] = []
     var routingRegions: [RoutingRegion] = []
@@ -21,7 +35,11 @@ class MapViewModel {
     var mapViewportCenter: CLLocationCoordinate2D?
     var defaultRegionId: String = "boulder"
     private var allRegionPresets: [PresetConfig] = []
-    private(set) var hasManualRegionSelection = false
+    private(set) var regionSelectionSource: RegionSelectionSource = .autoDefault
+    var hasManualRegionSelection: Bool { regionSelectionSource == .manual }
+    private(set) var regionCameraFocusToken: UUID? = nil
+    private var pendingRegionCameraFocus: Bool = false
+    private var lastRouteRegionAnchor: RouteRegionAnchor = .start
     var weightsMetadata: [WeightConfig] = []
     var weights: [String: Double] = [:]
     var routeOffsets: [String: Double] = [:]
@@ -345,6 +363,7 @@ class MapViewModel {
                     self.serviceBbox = bbox
                 }
                 self.allRegionPresets = config.presets
+                self.syncAutomaticRegion()
                 self.applyActiveRegionResources()
                 self.weightsMetadata = config.weights
 
@@ -384,18 +403,188 @@ class MapViewModel {
         }
     }
 
-    func selectAutomaticRegion(for coordinate: CLLocationCoordinate2D?) {
-        guard !hasManualRegionSelection, !routingRegions.isEmpty else { return }
-        let matched = coordinate.flatMap { location in routingRegions.first(where: { $0.contains(location) })?.id }
-        setActiveRegion(matched ?? defaultRegionId, manual: false)
+    func consumePendingRegionCameraFocus() -> Bool {
+        guard pendingRegionCameraFocus else { return false }
+        pendingRegionCameraFocus = false
+        return true
     }
 
-    func setActiveRegion(_ regionId: String, manual: Bool = true) {
+    func isWithinServiceArea(_ coordinate: CLLocationCoordinate2D) -> Bool {
+        guard CLLocationCoordinate2DIsValid(coordinate) else { return false }
+        if routingRegions.contains(where: { $0.contains(coordinate) }) {
+            return true
+        }
+        if unifiedRoutingEnabled && serviceBbox.count == 4 {
+            return coordinate.latitude >= serviceBbox[0] &&
+                coordinate.latitude <= serviceBbox[2] &&
+                coordinate.longitude >= serviceBbox[1] &&
+                coordinate.longitude <= serviceBbox[3]
+        }
+        return false
+    }
+
+    func resolveNamedRegionId(for coordinate: CLLocationCoordinate2D) -> String? {
+        guard CLLocationCoordinate2DIsValid(coordinate), !routingRegions.isEmpty else { return nil }
+        if let containing = mostSpecificRegionId(for: coordinate) {
+            return containing
+        }
+        guard isWithinServiceArea(coordinate) else { return nil }
+
+        // Coordinate is inside the unified Front Range corridor between named bboxes:
+        // choose the nearest named area by clamped distance to its bbox.
+        return routingRegions.min { lhs, rhs in
+            let lhsScore = regionProximityKey(for: lhs, to: coordinate)
+            let rhsScore = regionProximityKey(for: rhs, to: coordinate)
+            return lhsScore < rhsScore
+        }?.id
+    }
+
+    private func regionProximityKey(
+        for region: RoutingRegion,
+        to coordinate: CLLocationCoordinate2D
+    ) -> (Double, Double, Int, String) {
+        let bboxDistSq: Double
+        if region.bbox.count == 4 {
+            let clampedLat = min(max(coordinate.latitude, region.bbox[0]), region.bbox[2])
+            let clampedLon = min(max(coordinate.longitude, region.bbox[1]), region.bbox[3])
+            let dLat = coordinate.latitude - clampedLat
+            let dLon = coordinate.longitude - clampedLon
+            bboxDistSq = dLat * dLat + dLon * dLon
+        } else {
+            bboxDistSq = Double.greatestFiniteMagnitude
+        }
+
+        let centerDistSq: Double
+        if region.center.count == 2 {
+            let dLat = coordinate.latitude - region.center[0]
+            let dLon = coordinate.longitude - region.center[1]
+            centerDistSq = dLat * dLat + dLon * dLon
+        } else if region.bbox.count == 4 {
+            let midLat = (region.bbox[0] + region.bbox[2]) / 2.0
+            let midLon = (region.bbox[1] + region.bbox[3]) / 2.0
+            let dLat = coordinate.latitude - midLat
+            let dLon = coordinate.longitude - midLon
+            centerDistSq = dLat * dLat + dLon * dLon
+        } else {
+            centerDistSq = Double.greatestFiniteMagnitude
+        }
+
+        return (bboxDistSq, centerDistSq, region.displayOrder ?? Int.max, region.id)
+    }
+
+    func enableAutomaticRegionSelection() {
+        syncAutomaticRegion(forceAuto: true)
+    }
+
+    func selectAutomaticRegion(for coordinate: CLLocationCoordinate2D?) {
+        if let coordinate {
+            currentLocation = coordinate
+        }
+        syncAutomaticRegion()
+    }
+
+    func syncAutomaticRegion(
+        forceAuto: Bool = false,
+        preferredAnchor: RouteRegionAnchor? = nil,
+        explicitCoordinate: CLLocationCoordinate2D? = nil,
+        explicitRegionId: String? = nil,
+        isNavigating: Bool = false,
+        preferLocation: Bool = false
+    ) {
+        if let preferredAnchor {
+            lastRouteRegionAnchor = preferredAnchor
+        }
+        guard !routingRegions.isEmpty else { return }
+        if !forceAuto && hasManualRegionSelection {
+            return
+        }
+
+        var resolvedRegionId: String? = nil
+        var resolvedSource: RegionSelectionSource = .autoDefault
+
+        // 1. Live GPS during active navigation or explicit Locate Me follows user location first.
+        if (isNavigating || preferLocation), let loc = currentLocation,
+           let matched = resolveNamedRegionId(for: loc) {
+            resolvedRegionId = matched
+            resolvedSource = .autoLocation
+        }
+
+        // 2. Active route points take priority over ambient user location when planning/viewing a route.
+        if resolvedRegionId == nil {
+            var routeCandidates: [CLLocationCoordinate2D] = []
+            if let explicitCoordinate, CLLocationCoordinate2DIsValid(explicitCoordinate) {
+                routeCandidates.append(explicitCoordinate)
+            }
+            if let historyRoute = selectedHistoryRoute {
+                if let firstTick = selectedHistoryRouteTicks.first {
+                    routeCandidates.append(CLLocationCoordinate2D(latitude: firstTick.lat, longitude: firstTick.lon))
+                }
+                routeCandidates.append(CLLocationCoordinate2D(latitude: historyRoute.startLat, longitude: historyRoute.startLon))
+                routeCandidates.append(CLLocationCoordinate2D(latitude: historyRoute.endLat, longitude: historyRoute.endLon))
+            }
+
+            let anchor = preferredAnchor ?? lastRouteRegionAnchor
+            let wpCoords = waypointCoordinates
+            switch anchor {
+            case .end:
+                if let endLocation { routeCandidates.append(endLocation) }
+                if let startLocation { routeCandidates.append(startLocation) }
+                routeCandidates.append(contentsOf: wpCoords)
+            case .waypoint:
+                routeCandidates.append(contentsOf: wpCoords.reversed())
+                if let startLocation { routeCandidates.append(startLocation) }
+                if let endLocation { routeCandidates.append(endLocation) }
+            case .start:
+                if let startLocation { routeCandidates.append(startLocation) }
+                if let endLocation { routeCandidates.append(endLocation) }
+                routeCandidates.append(contentsOf: wpCoords)
+            }
+
+            for candidate in routeCandidates {
+                if let matched = resolveNamedRegionId(for: candidate) {
+                    resolvedRegionId = matched
+                    resolvedSource = .autoRoute
+                    break
+                }
+            }
+            if resolvedRegionId == nil,
+               let explicitRegionId,
+               !explicitRegionId.isEmpty,
+               routingRegions.contains(where: { $0.id == explicitRegionId }) {
+                resolvedRegionId = explicitRegionId
+                resolvedSource = .autoRoute
+            }
+        }
+
+        // 3. User location when no route is active.
+        if resolvedRegionId == nil, let loc = currentLocation,
+           let matched = resolveNamedRegionId(for: loc) {
+            resolvedRegionId = matched
+            resolvedSource = .autoLocation
+        }
+
+        // 4. Map viewport center when browsing without a route or in-area GPS fix.
+        if resolvedRegionId == nil, let center = mapViewportCenter,
+           let matched = resolveNamedRegionId(for: center) {
+            resolvedRegionId = matched
+            resolvedSource = .autoMap
+        }
+
+        let targetId = resolvedRegionId ?? (routingRegions.contains(where: { $0.id == defaultRegionId }) ? defaultRegionId : activeRegionId)
+        regionSelectionSource = resolvedSource
+        setActiveRegion(targetId, manual: false, preserveRouteState: resolvedSource == .autoRoute)
+    }
+
+    func setActiveRegion(_ regionId: String, manual: Bool = true, preserveRouteState: Bool = false) {
         guard routingRegions.contains(where: { $0.id == regionId }) else { return }
-        if manual { hasManualRegionSelection = true }
+        if manual {
+            regionSelectionSource = .manual
+            pendingRegionCameraFocus = true
+            regionCameraFocusToken = UUID()
+        }
         guard activeRegionId != regionId else { return }
         activeRegionId = regionId
-        if !unifiedRoutingEnabled {
+        if !unifiedRoutingEnabled && !preserveRouteState {
             startGeocodeTask?.cancel()
             endGeocodeTask?.cancel()
             startLocation = nil
@@ -489,7 +678,15 @@ class MapViewModel {
             .min { lhs, rhs in
                 let lhsArea = abs(lhs.bbox[2] - lhs.bbox[0]) * abs(lhs.bbox[3] - lhs.bbox[1])
                 let rhsArea = abs(rhs.bbox[2] - rhs.bbox[0]) * abs(rhs.bbox[3] - rhs.bbox[1])
-                return lhsArea < rhsArea
+                if lhsArea != rhsArea {
+                    return lhsArea < rhsArea
+                }
+                let lhsOrder = lhs.displayOrder ?? Int.max
+                let rhsOrder = rhs.displayOrder ?? Int.max
+                if lhsOrder != rhsOrder {
+                    return lhsOrder < rhsOrder
+                }
+                return lhs.id < rhs.id
             }?
             .id
     }
@@ -554,6 +751,12 @@ class MapViewModel {
         startLocation = preset.startCoordinate
         endLocation = preset.endCoordinate
         waypoints = preset.waypoints
+        syncAutomaticRegion(
+            forceAuto: true,
+            preferredAnchor: .start,
+            explicitCoordinate: preset.startCoordinate,
+            explicitRegionId: preset.region
+        )
 
         // Lock/unlock sliders based on preset type (like official routes B180/B360)
         if preset.routeType != nil {
@@ -594,6 +797,12 @@ class MapViewModel {
         selectedPlayground = playground
         selectedDestinationName = playground.name
         endLocation = playground.coordinate
+        syncAutomaticRegion(
+            forceAuto: true,
+            preferredAnchor: .end,
+            explicitCoordinate: playground.coordinate,
+            explicitRegionId: playground.region
+        )
         activeSavedRouteId = nil
         activeSavedRouteName = nil
         clearSharedRouteViewState()
@@ -686,6 +895,7 @@ class MapViewModel {
             }
         }
         scheduleLiveReroute()
+        syncAutomaticRegion(forceAuto: true, preferredAnchor: .start, explicitCoordinate: coordinate)
     }
 
     func dragEndLocation(to coordinate: CLLocationCoordinate2D) {
@@ -728,6 +938,7 @@ class MapViewModel {
             }
         }
         scheduleLiveReroute()
+        syncAutomaticRegion(forceAuto: true, preferredAnchor: .end, explicitCoordinate: coordinate)
     }
 
     func clearStartLocation() {
@@ -743,6 +954,7 @@ class MapViewModel {
         routeResponse = nil
         routingError = nil
         isLoadingRoute = false
+        syncAutomaticRegion()
     }
 
     func clearEndLocation() {
@@ -759,12 +971,14 @@ class MapViewModel {
         routeResponse = nil
         routingError = nil
         isLoadingRoute = false
+        syncAutomaticRegion()
     }
 
     func setStartLocation(
         _ coordinate: CLLocationCoordinate2D,
         startName: String? = nil,
-        preserveWaypoints: Bool = false
+        preserveWaypoints: Bool = false,
+        updateRegion: Bool = true
     ) {
         startGeocodeTask?.cancel()
         liveRerouteTask?.cancel()
@@ -780,6 +994,9 @@ class MapViewModel {
         if let startName {
             selectedStartName = startName
             startLocation = coordinate
+            if updateRegion {
+                syncAutomaticRegion(forceAuto: true, preferredAnchor: .start, explicitCoordinate: coordinate)
+            }
             Task {
                 await fetchRoute()
             }
@@ -787,12 +1004,18 @@ class MapViewModel {
                   coordinateDistance(coordinate, to: home.coordinate) <= 20 {
             selectedStartName = "Home"
             startLocation = coordinate
+            if updateRegion {
+                syncAutomaticRegion(forceAuto: true, preferredAnchor: .start, explicitCoordinate: coordinate)
+            }
             Task {
                 await fetchRoute()
             }
         } else {
             selectedStartName = String(format: "near %.6f, %.6f", coordinate.latitude, coordinate.longitude)
             startLocation = coordinate
+            if updateRegion {
+                syncAutomaticRegion(forceAuto: true, preferredAnchor: .start, explicitCoordinate: coordinate)
+            }
             
             startGeocodeTask = Task {
                 var resolvedName = selectedStartName ?? ""
@@ -839,6 +1062,7 @@ class MapViewModel {
         if let trimmedName, !trimmedName.isEmpty {
             selectedDestinationName = trimmedName
             endLocation = coordinate
+            syncAutomaticRegion(forceAuto: true, preferredAnchor: .end, explicitCoordinate: coordinate)
             Task {
                 await fetchRoute()
             }
@@ -846,12 +1070,14 @@ class MapViewModel {
                   coordinateDistance(coordinate, to: home.coordinate) <= 50 {
             selectedDestinationName = "Home"
             endLocation = coordinate
+            syncAutomaticRegion(forceAuto: true, preferredAnchor: .end, explicitCoordinate: coordinate)
             Task {
                 await fetchRoute()
             }
         } else {
             selectedDestinationName = String(format: "near %.6f, %.6f", coordinate.latitude, coordinate.longitude)
             endLocation = coordinate
+            syncAutomaticRegion(forceAuto: true, preferredAnchor: .end, explicitCoordinate: coordinate)
             
             endGeocodeTask = Task {
                 var resolvedName = selectedDestinationName ?? ""
@@ -956,6 +1182,7 @@ class MapViewModel {
 
         plannerWaypoints.insert(slot, at: insertionIdx)
         syncResolvedWaypointsFromPlanner()
+        syncAutomaticRegion(forceAuto: true, preferredAnchor: .waypoint, explicitCoordinate: coordinate)
 
         if kind == .stop && trimmed.isEmpty && initialName != "Home" {
             geocodeWaypointSlot(id: slot.id, coordinate: coordinate)
@@ -994,6 +1221,7 @@ class MapViewModel {
         }
 
         syncResolvedWaypointsFromPlanner()
+        syncAutomaticRegion(forceAuto: true, preferredAnchor: .waypoint, explicitCoordinate: coordinate)
         if startLocation != nil && endLocation != nil {
             Task { await fetchRoute() }
         }
@@ -1063,6 +1291,7 @@ class MapViewModel {
             }
         }
         syncResolvedWaypointsFromPlanner()
+        syncAutomaticRegion(forceAuto: true, preferredAnchor: .waypoint, explicitCoordinate: coordinate)
         lastRouteWasLiveDrag = true
         lastRouteWasWaypointEdit = true
         if startLocation != nil && endLocation != nil {
@@ -1085,6 +1314,7 @@ class MapViewModel {
         activeSavedRouteName = nil
         clearSharedRouteViewState()
         syncResolvedWaypointsFromPlanner()
+        syncAutomaticRegion()
         lastRouteWasLiveDrag = false
         lastRouteWasWaypointEdit = true
         if wasResolved && startLocation != nil && endLocation != nil {
@@ -2077,9 +2307,6 @@ class MapViewModel {
         lastRouteWasLiveDrag = false
         lastRouteWasWaypointEdit = false
         clearSharedRouteViewState()
-        if !unifiedRoutingEnabled && !route.region.isEmpty && activeRegionId != route.region {
-            setActiveRegion(route.region, manual: true)
-        }
         startGeocodeTask?.cancel()
         endGeocodeTask?.cancel()
         selectedPlayground = nil
@@ -2098,6 +2325,12 @@ class MapViewModel {
         startLocation = route.startCoordinate
         endLocation = route.endCoordinate
         waypoints = route.waypoints
+        syncAutomaticRegion(
+            forceAuto: true,
+            preferredAnchor: .start,
+            explicitCoordinate: route.startCoordinate,
+            explicitRegionId: route.region
+        )
 
         Task {
             await fetchRoute()
@@ -2331,9 +2564,6 @@ class MapViewModel {
         weights: [String: Double]?,
         offsets: [String: Double]?
     ) {
-        if !unifiedRoutingEnabled && !region.isEmpty && activeRegionId != region {
-            setActiveRegion(region, manual: true)
-        }
         startGeocodeTask?.cancel()
         endGeocodeTask?.cancel()
         selectedPlayground = nil
@@ -2354,6 +2584,12 @@ class MapViewModel {
         startLocation = start
         endLocation = end
         self.waypoints = waypoints
+        syncAutomaticRegion(
+            forceAuto: true,
+            preferredAnchor: .start,
+            explicitCoordinate: start,
+            explicitRegionId: region
+        )
 
         Task {
             await fetchRoute()
@@ -2879,6 +3115,9 @@ class MapViewModel {
                         self.endLocation = nil
                         self.waypoints = []
                         self.routeResponse = nil
+                        let historyCoord = sortedTicks.first.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
+                            ?? CLLocationCoordinate2D(latitude: route.startLat, longitude: route.startLon)
+                        self.syncAutomaticRegion(forceAuto: true, explicitCoordinate: historyCoord)
                     }
                 }
                 return
@@ -2900,6 +3139,9 @@ class MapViewModel {
                     self.endLocation = nil
                     self.waypoints = []
                     self.routeResponse = nil
+                    let historyCoord = self.selectedHistoryRouteTicks.first.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
+                        ?? CLLocationCoordinate2D(latitude: route.startLat, longitude: route.startLon)
+                    self.syncAutomaticRegion(forceAuto: true, explicitCoordinate: historyCoord)
                 }
             }
         } catch {
@@ -2911,6 +3153,7 @@ class MapViewModel {
         self.selectedHistoryRoute = nil
         self.selectedHistoryRouteTicks = []
         self.selectedHistoryRouteDetails = nil
+        self.syncAutomaticRegion()
     }
 
     @MainActor
