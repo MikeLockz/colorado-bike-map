@@ -954,15 +954,14 @@ input[type="range"]::-webkit-slider-thumb:hover {
     color: #0b1220;
 }
 
-.map-theme-floating-btn {
-    bottom: 92px;
+/* Desktop top-right MapLibre controls aligned cleanly above Locate Me */
+.maplibregl-ctrl-top-right .maplibregl-ctrl {
+    margin: 16px 16px 0 0;
 }
 
-@media (max-width: 768px) {
-    .map-floating-btn.map-theme-floating-btn {
-        bottom: auto;
-        top: calc(env(safe-area-inset-top, 0px) + 136px);
-    }
+.maplibregl-ctrl-top-right .maplibregl-ctrl-group button {
+    width: 36px;
+    height: 36px;
 }
 
 .custom-marker-icon {
@@ -2389,16 +2388,16 @@ input[type="range"]::-webkit-slider-thumb:hover {
 /* --- Floating GPS Locate Button --- */
 .map-floating-btn {
     position: absolute;
-    top: 20px;
-    right: 20px;
+    top: 134px;
+    right: 16px;
     z-index: 999;
     background: var(--bg-sidebar);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
     border: 1px solid var(--border-color);
-    border-radius: 50%;
-    width: 48px;
-    height: 48px;
+    border-radius: 10px;
+    width: 36px;
+    height: 36px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2549,11 +2548,29 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
 /* Mobile responsive adjustments */
 @media (max-width: 767px) {
+    /* Hide MapLibre +/-/compass buttons on mobile (pinch-zoom & rotate are native) so top-right stays uncluttered */
+    .maplibregl-ctrl-top-right .maplibregl-ctrl-group {
+        display: none;
+    }
+
     .map-floating-btn {
-        top: calc(env(safe-area-inset-top, 0px) + 15px);
-        right: calc(env(safe-area-inset-right, 0px) + 15px);
-        width: 44px;
-        height: 44px;
+        top: calc(env(safe-area-inset-top, 0px) + 14px);
+        right: calc(env(safe-area-inset-right, 0px) + 14px);
+        width: 42px;
+        height: 42px;
+        border-radius: 50%;
+        background: rgba(18, 20, 26, 0.94);
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+    }
+
+    /* Reduce expensive live WebGL backdrop-blur compositing during mobile map zooms */
+    .control-panel,
+    .panel-toggle-btn,
+    .shared-viewer-explore-btn {
+        background: rgba(18, 20, 26, 0.95);
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
     }
 }
 
@@ -4767,11 +4784,6 @@ body.shared-route-viewer.nav-session-active .control-panel {
         right: calc(env(safe-area-inset-right, 0px) + 12px);
         width: 42px;
         height: 42px;
-    }
-
-    body.shared-route-viewer .map-floating-btn.map-theme-floating-btn {
-        top: calc(env(safe-area-inset-top, 0px) + 62px);
-        bottom: auto;
     }
 
     body.shared-route-viewer .control-panel {

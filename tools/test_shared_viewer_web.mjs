@@ -512,3 +512,47 @@ test('applySharedRoutePayload exits viewer on route failure and respects user Ex
     assert.equal(escaped.calls.enter.length, 1);
     assert.equal(escaped.calls.enter[0].loading, true);
 });
+
+test('floating light/dark button is removed from map canvas while Settings switcher stays available', () => {
+    assert.equal(indexHtml.includes('id="btn-toggle-map-theme"'), false, 'Floating theme toggle should be removed from map canvas');
+    assert.ok(indexHtml.includes('data-map-theme="daylight"'), 'Daylight switcher should remain in Settings → Map Layers');
+    assert.ok(indexHtml.includes('id="btn-locate-map"'), 'Locate Me button should remain on map');
+    assert.ok(
+        appSource.includes('preserveCamera: Boolean(initialUrlMapView || hasIncomingSharedRoute)'),
+        'Initial region switch must preserve camera for incoming shared routes to prevent zoom stutter'
+    );
+    assert.ok(
+        appSource.includes('skipFitBounds: true'),
+        'Shared route load should defer camera framing until route card height is settled'
+    );
+});
+
+test('getFitBoundsOptions provides pin-safe margins on mobile and desktop', () => {
+    const fnStart = appSource.indexOf('function getFitBoundsOptions()');
+    const fnEnd = appSource.indexOf('// ====================================', fnStart);
+    assert.ok(fnStart > 0 && fnEnd > fnStart);
+
+    const makeFitSandbox = ({ innerWidth, innerHeight, isShared, collapsed, offsetHeight = 190 }) => {
+        const panel = makeElement('control-panel', collapsed ? ['collapsed'] : []);
+        panel.offsetHeight = offsetHeight;
+        const sandbox = {
+            isSharedRouteViewerActive: isShared,
+            window: { innerWidth, innerHeight },
+            document: { getElementById: (id) => (id === 'control-panel' ? panel : null) }
+        };
+        vm.runInNewContext(appSource.slice(fnStart, fnEnd), sandbox);
+        return sandbox.getFitBoundsOptions();
+    };
+
+    const mobileShared = makeFitSandbox({ innerWidth: 390, innerHeight: 844, isShared: true, collapsed: false, offsetHeight: 195 });
+    assert.ok(mobileShared.padding.left >= 48 && mobileShared.padding.right >= 48, 'Mobile shared view needs horizontal pin margins');
+    assert.ok(mobileShared.padding.top >= 96, 'Mobile shared view needs top margin clear of pill + pin height');
+    assert.ok(mobileShared.padding.bottom >= 230, 'Mobile shared view needs bottom margin above peek card');
+
+    const mobileCollapsed = makeFitSandbox({ innerWidth: 390, innerHeight: 844, isShared: false, collapsed: true });
+    assert.ok(mobileCollapsed.padding.left >= 48 && mobileCollapsed.padding.right >= 48);
+    assert.ok(mobileCollapsed.padding.bottom >= 112, 'Collapsed mobile view must clear bottom header bar');
+
+    const desktopShared = makeFitSandbox({ innerWidth: 1280, innerHeight: 800, isShared: true, collapsed: false });
+    assert.ok(desktopShared.padding.left >= 400 && desktopShared.padding.right >= 72);
+});
