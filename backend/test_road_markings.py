@@ -459,6 +459,100 @@ class TestRoadMarkings(unittest.TestCase):
         for x10, x11 in zip(w10_xs[:3], w11_xs):
             self.assertAlmostEqual(x10, x11, delta=0.6)
 
+    def test_clip_crosswalk_to_pavement_curbs_trims_overhang_and_splits_median(self):
+        """Crosswalks extending past DRCOG road curbs are trimmed flush inside pavement and split around medians."""
+        from tile_pipeline.road_markings import (
+            _build_road_curb_index_for_markings,
+            _clip_crosswalk_to_pavement_curbs,
+        )
+
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        # Road corridor [-10..10] x [-20..20] with a center median island hole [-1.5..1.5] x [-15..15]
+        pave_feat = {
+            "type": "Feature",
+            "properties": {"pave_kind": "corridor"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [_ll(-10, -20), _ll(10, -20), _ll(10, 20), _ll(-10, 20), _ll(-10, -20)],
+                    [_ll(-1.5, -15), _ll(-1.5, 15), _ll(1.5, 15), _ll(1.5, -15), _ll(-1.5, -15)],
+                ],
+            },
+        }
+        bbox = (LON0 - 0.0003, LAT0 - 0.0003, LON0 + 0.0003, LAT0 + 0.0003)
+        curb_grid = _build_road_curb_index_for_markings([pave_feat], [bbox])
+
+        # Crosswalk extending 4 m onto both sidewalks and across the center median
+        cw = [_ll(-14, 0), _ll(14, 0)]
+        clipped = _clip_crosswalk_to_pavement_curbs(cw, curb_grid, curb_inset_m=0.18, min_span_m=2.0)
+        self.assertEqual(len(clipped), 2, f"Expected 2 median-split spans, got {clipped}")
+        left_xs = sorted((pt[0] - LON0) * M_PER_DEG_LON for pt in clipped[0])
+        right_xs = sorted((pt[0] - LON0) * M_PER_DEG_LON for pt in clipped[1])
+        self.assertAlmostEqual(left_xs[0], -9.82, delta=0.15)
+        self.assertAlmostEqual(left_xs[-1], -1.68, delta=0.15)
+        self.assertAlmostEqual(right_xs[0], 1.68, delta=0.15)
+        self.assertAlmostEqual(right_xs[-1], 9.82, delta=0.15)
+
+    def test_cached_aerial_markings_have_zero_intersecting_crosswalks(self):
+        """Committed backend/aerial_markings.json must have zero intersecting crosswalks or interior merge zones."""
+        import json
+        from collections import defaultdict
+
+        aerial_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aerial_markings.json")
+        if not os.path.isfile(aerial_path):
+            self.skipTest("backend/aerial_markings.json not present")
+        with open(aerial_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+
+        by_id = defaultdict(list)
+        for feat in data.get("features") or ():
+            iid = str((feat.get("properties") or {}).get("intersection_id") or "")
+            if iid:
+                by_id[iid].append(feat)
+
+        def _segs_intersect(a1, a2, b1, b2) -> bool:
+            ax, ay = a2[0] - a1[0], a2[1] - a1[1]
+            bx, by = b2[0] - b1[0], b2[1] - b1[1]
+            denom = ax * by - ay * bx
+            if abs(denom) < 1e-6:
+                return False
+            dx, dy = b1[0] - a1[0], b1[1] - a1[1]
+            t = (dx * by - dy * bx) / denom
+            u = (dx * ay - dy * ax) / denom
+            return 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0
+
+        crossing_intersections: list[str] = []
+        for inter in data.get("intersections") or ():
+            iid = inter["id"]
+            lon0, lat0 = float(inter["lon"]), float(inter["lat"])
+            mx = 111320.0 * math.cos(math.radians(lat0))
+            my = 110540.0
+            cws = []
+            for feat in by_id.get(iid, ()):
+                if (feat.get("properties") or {}).get("mark_kind") != "crosswalk":
+                    continue
+                coords = (feat.get("geometry") or {}).get("coordinates") or []
+                if len(coords) >= 2:
+                    p0 = ((coords[0][0] - lon0) * mx, (coords[0][1] - lat0) * my)
+                    p1 = ((coords[-1][0] - lon0) * mx, (coords[-1][1] - lat0) * my)
+                    cws.append((p0, p1))
+            for i in range(len(cws)):
+                for j in range(i + 1, len(cws)):
+                    if _segs_intersect(cws[i][0], cws[i][1], cws[j][0], cws[j][1]):
+                        crossing_intersections.append(iid)
+                        break
+                else:
+                    continue
+                break
+
+        self.assertEqual(
+            crossing_intersections,
+            [],
+            f"Found intersecting crosswalks in aerial_markings.json: {crossing_intersections[:10]}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

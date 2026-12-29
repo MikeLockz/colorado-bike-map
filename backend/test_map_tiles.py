@@ -290,6 +290,7 @@ class MapTilesEndpointTests(unittest.TestCase):
             "bike-routes-sidepaths": 10,
             "bike-routes-designated": 12,
             "bike-routes-sharrows-band": 12,
+            "bike-routes-sharrows-fill": 17,
             "bike-routes-sharrows": 15,
             "bike-routes-soft-trails": 12,
             "bike-routes-labels": 12,
@@ -391,7 +392,7 @@ class MapTilesEndpointTests(unittest.TestCase):
                 "bike-routes-protected-icons",
             }
             bike_line_indices = [
-                i for i in bike_indices if layers[i].get("type") == "line" or layers[i].get("id") in inline_icon_ids
+                i for i in bike_indices if layers[i].get("type") in ("line", "fill") or layers[i].get("id") in inline_icon_ids
             ]
             bike_label_indices = [
                 i for i in bike_indices if layers[i].get("type") == "symbol" and layers[i].get("id") not in inline_icon_ids
@@ -2065,6 +2066,7 @@ class RawGisNormalizationTests(unittest.TestCase):
             self.assertEqual(palette["loop"], loop_hex, f"{theme} loop")
             self.assertEqual(palette["protected"], layer_by_id(style_doc, "bike-routes-protected")["paint"]["line-color"], f"{theme} protected")
             self.assertEqual(palette["sharrow"], layer_by_id(style_doc, "bike-routes-sharrows-band")["paint"]["line-color"], f"{theme} sharrow")
+            self.assertEqual(palette["sharrow"], layer_by_id(style_doc, "bike-routes-sharrows-fill")["paint"]["fill-color"], f"{theme} sharrow fill")
             connectors_paint = layer_by_id(style_doc, "bike-routes-connectors")["paint"]["line-color"]
             connectors_hex = connectors_paint[-1] if isinstance(connectors_paint, list) else connectors_paint
             self.assertEqual(palette["connectors"], connectors_hex, f"{theme} connectors")

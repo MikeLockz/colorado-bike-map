@@ -400,11 +400,25 @@ def _measure_curb_half_widths(
     return smooth_r, smooth_l
 
 
+def _signed_ring_area2(ring: list) -> float:
+    """Twice the signed area of a closed 2D ring (>0 CCW, <0 CW)."""
+    area2 = 0.0
+    for i in range(len(ring) - 1):
+        x1, y1 = float(ring[i][0]), float(ring[i][1])
+        x2, y2 = float(ring[i + 1][0]), float(ring[i + 1][1])
+        area2 += x1 * y2 - x2 * y1
+    return area2
+
+
 def _build_road_curb_index_for_markings(
     pavement_features: list[dict],
     road_bboxes: list[tuple[float, float, float, float]],
 ) -> dict[tuple[int, int], list[tuple]]:
-    """Index DRCOG Corridor curb segments near arterial/collector roads, excluding internal seams."""
+    """Index DRCOG Corridor curb segments near roads/crosswalks, excluding internal seams.
+
+    Each segment ``(x1, y1, x2, y2, poly_idx)`` is oriented so road pavement lies strictly
+    on the LEFT of ``(x2 - x1, y2 - y1)`` (exterior rings CCW, median/island holes CW).
+    """
     if not pavement_features or not road_bboxes:
         return {}
     coarse_deg = 0.0010
@@ -417,23 +431,28 @@ def _build_road_curb_index_for_markings(
     key_polys: dict[tuple, set[int]] = defaultdict(set)
     for poly_idx, feat in enumerate(pavement_features):
         kind = (feat.get("properties") or {}).get("pave_kind")
-        if kind != "corridor":
+        if kind not in ("corridor", "corridor_unpaved"):
             continue
         geom = feat.get("geometry") or {}
         gtype = geom.get("type")
         coords = geom.get("coordinates") or []
-        rings = []
+        ring_specs: list[tuple[list, bool]] = []  # (ring, is_hole)
         if gtype == "Polygon":
-            rings = coords
+            for r_idx, r in enumerate(coords):
+                ring_specs.append((r, r_idx > 0))
         elif gtype == "MultiPolygon":
             for poly in coords:
-                rings.extend(poly)
-        for ring in rings:
+                for r_idx, r in enumerate(poly):
+                    ring_specs.append((r, r_idx > 0))
+        for ring, is_hole in ring_specs:
             if not isinstance(ring, list) or len(ring) < 3:
                 continue
-            for i in range(len(ring) - 1):
-                x1, y1 = float(ring[i][0]), float(ring[i][1])
-                x2, y2 = float(ring[i + 1][0]), float(ring[i + 1][1])
+            area2 = _signed_ring_area2(ring)
+            # Exterior must be CCW (area2 > 0), holes must be CW (area2 < 0) so pavement is on LEFT
+            oriented = list(reversed(ring)) if ((not is_hole and area2 < 0.0) or (is_hole and area2 > 0.0)) else ring
+            for i in range(len(oriented) - 1):
+                x1, y1 = float(oriented[i][0]), float(oriented[i][1])
+                x2, y2 = float(oriented[i + 1][0]), float(oriented[i + 1][1])
                 if x1 == x2 and y1 == y2:
                     continue
                 min_x = x1 if x1 < x2 else x2
@@ -472,6 +491,111 @@ def _build_road_curb_index_for_markings(
         for fcell in _grid_cells_for_bbox(min_x, min_y, max_x, max_y, _FINE_CELL_DEG):
             curb_grid[fcell].append(seg)
     return curb_grid
+
+
+def _clip_crosswalk_to_pavement_curbs(
+    coords: list[list[float]],
+    curb_grid: dict[tuple[int, int], list[tuple]],
+    *,
+    curb_inset_m: float = 0.18,
+    min_span_m: float = 2.0,
+) -> list[list[list[float]]]:
+    """Clip a crosswalk polyline cleanly inside DRCOG road pavement curbs.
+
+    Uses oriented pavement-left curb segments in ``curb_grid`` to detect exact
+    enter/exit curb crossings, trimming sidewalk overhangs and splitting cleanly
+    around raised center medians without touching crosswalks outside DRCOG coverage.
+    """
+    if not curb_grid or len(coords) < 2:
+        return [coords]
+
+    lon0, lat0 = float(coords[0][0]), float(coords[0][1])
+    mx, my = _meters_per_deg(lat0)
+    local_pts = [((float(p[0]) - lon0) * mx, (float(p[1]) - lat0) * my) for p in coords]
+    cum = [0.0]
+    for a, b in zip(local_pts, local_pts[1:]):
+        cum.append(cum[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+    total_len = cum[-1]
+    if total_len < min_span_m:
+        return [coords]
+
+    # Collect oriented curb crossings (dist_along_m, +1=enter pavement / -1=exit pavement)
+    raw_events: list[tuple[float, int]] = []
+    for k in range(len(local_pts) - 1):
+        px, py = local_pts[k]
+        qx, qy = local_pts[k + 1]
+        dx, dy = qx - px, qy - py
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-4:
+            continue
+        c_p0, c_p1 = coords[k], coords[k + 1]
+        seen: set[tuple] = set()
+        for cell in _grid_cells_for_bbox(
+            min(float(c_p0[0]), float(c_p1[0])),
+            min(float(c_p0[1]), float(c_p1[1])),
+            max(float(c_p0[0]), float(c_p1[0])),
+            max(float(c_p0[1]), float(c_p1[1])),
+            _FINE_CELL_DEG,
+        ):
+            for seg in curb_grid.get(cell, ()):
+                if seg in seen:
+                    continue
+                seen.add(seg)
+                x1, y1, x2, y2, _pidx = seg
+                ax, ay = (x1 - lon0) * mx, (y1 - lat0) * my
+                bx, by = (x2 - lon0) * mx, (y2 - lat0) * my
+                sx, sy = bx - ax, by - ay
+                denom = dx * sy - dy * sx
+                if abs(denom) < 1e-6:
+                    continue
+                rx, ry = ax - px, ay - py
+                t = (rx * sy - ry * sx) / denom
+                u = (rx * dy - ry * dx) / denom
+                if 0.0 <= t <= 1.0 and -1e-4 <= u <= 1.0 + 1e-4:
+                    # Pavement is strictly on the LEFT of (sx, sy).
+                    # cross((sx, sy), (dx, dy)) = sx*dy - sy*dx = -denom
+                    enter_sign = 1 if (sx * dy - sy * dx) > 0.0 else -1
+                    raw_events.append((cum[k] + t * seg_len, enter_sign))
+
+    if not raw_events:
+        return [coords]
+
+    raw_events.sort(key=lambda e: e[0])
+    # Deduplicate shared-vertex hits within 0.15 m keeping matching polarity
+    events: list[tuple[float, int]] = []
+    for d_hit, sign in raw_events:
+        if events and abs(d_hit - events[-1][0]) < 0.15:
+            if events[-1][1] == sign:
+                continue
+        events.append((d_hit, sign))
+
+    # Determine whether coords[0] starts inside pavement from the first curb crossing
+    in_pave = events[0][1] < 0
+    intervals: list[tuple[float, float, bool, bool]] = []
+    cur_start = 0.0
+    start_clipped = False
+    for d_hit, sign in events:
+        if sign > 0 and not in_pave:
+            cur_start = d_hit
+            start_clipped = True
+            in_pave = True
+        elif sign < 0 and in_pave:
+            intervals.append((cur_start, d_hit, start_clipped, True))
+            in_pave = False
+    if in_pave:
+        intervals.append((cur_start, total_len, start_clipped, False))
+
+    pieces: list[list[list[float]]] = []
+    for s0, s1, clip0, clip1 in intervals:
+        a = s0 + (curb_inset_m if clip0 else 0.0)
+        b = s1 - (curb_inset_m if clip1 else 0.0)
+        if b - a < min_span_m:
+            continue
+        sub_local = _slice_local_polyline(local_pts, cum, a, b)
+        if len(sub_local) >= 2:
+            pieces.append([[round(lon0 + x / mx, 6), round(lat0 + y / my, 6)] for x, y in sub_local])
+
+    return pieces if pieces else [coords]
 
 
 def _emit_marking(
@@ -787,6 +911,21 @@ def build_road_markings_features(
         )
         standalone_crossing_nodes.append((nid, pt, rt, is_bike_node))
         road_bboxes.append((pt[0] - 0.0003, pt[1] - 0.0003, pt[0] + 0.0003, pt[1] + 0.0003))
+
+    # Include crosswalk & aerial crosswalk bboxes so DRCOG curbs are indexed for curb-clipping
+    for cw_coords, _is_bike_cw in crosswalk_candidates:
+        if len(cw_coords) >= 2:
+            lons = [pt[0] for pt in cw_coords]
+            lats = [pt[1] for pt in cw_coords]
+            road_bboxes.append((min(lons) - 0.0002, min(lats) - 0.0002, max(lons) + 0.0002, max(lats) + 0.0002))
+    for raw_f in aerial_raw_features:
+        props = raw_f.get("properties") or {}
+        if props.get("mark_kind") == "crosswalk":
+            coords = (raw_f.get("geometry") or {}).get("coordinates") or []
+            if len(coords) >= 2 and isinstance(coords[0], list):
+                lons = [pt[0] for pt in coords]
+                lats = [pt[1] for pt in coords]
+                road_bboxes.append((min(lons) - 0.0002, min(lats) - 0.0002, max(lons) + 0.0002, max(lats) + 0.0002))
 
     curb_grid = _build_road_curb_index_for_markings(pavement_features or [], road_bboxes)
 
@@ -1441,7 +1580,7 @@ def build_road_markings_features(
                     counts["lane_dash_tapers"] += 1
 
     # Emit marked crosswalk centerlines (and green bike-crossing stripes when bike-designated),
-    # suppressing noisy/duplicate OSM crossings inside aerial-reconstructed intersections.
+    # clipping strictly inside DRCOG road pavement curbs and suppressing duplicates inside aerial zones.
     for cw_coords, is_bike_cw in crosswalk_candidates:
         if len(cw_coords) < 2:
             continue
@@ -1456,11 +1595,13 @@ def build_road_markings_features(
             for i in range(len(cw_coords) - 1)
         )
         if 2.5 <= clen <= 45.0:
-            features.append(_emit_marking(cw_coords, "crosswalk", layer_name, width_m=DEFAULT_CROSSWALK_WIDTH_M))
-            counts["crosswalk"] += 1
-            if is_bike_cw:
-                features.append(_emit_marking(cw_coords, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
-                counts["bike_crosswalk"] += 1
+            clipped_cws = _clip_crosswalk_to_pavement_curbs(cw_coords, curb_grid, curb_inset_m=0.18, min_span_m=2.0)
+            for piece in clipped_cws:
+                features.append(_emit_marking(piece, "crosswalk", layer_name, width_m=DEFAULT_CROSSWALK_WIDTH_M))
+                counts["crosswalk"] += 1
+                if is_bike_cw:
+                    features.append(_emit_marking(piece, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
+                    counts["bike_crosswalk"] += 1
 
     # Synthesize perpendicular curb-to-curb zebra crosswalks for standalone marked/zebra OSM nodes
     for _nid, (nlon, nlat), (tx, ty, hw), is_bike_node in standalone_crossing_nodes:
@@ -1477,23 +1618,44 @@ def build_road_markings_features(
         p_left = [round(nlon - nx * half_l / mx, 6), round(nlat - ny * half_l / my, 6)]
         p_right = [round(nlon + nx * half_r / mx, 6), round(nlat + ny * half_r / my, 6)]
         cw_coords = [p_left, p_right]
-        features.append(_emit_marking(cw_coords, "crosswalk", layer_name, width_m=DEFAULT_CROSSWALK_WIDTH_M))
-        counts["crosswalk"] += 1
-        counts["crosswalk_node_synthesized"] += 1
-        if is_bike_node:
-            features.append(_emit_marking(cw_coords, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
-            counts["bike_crosswalk"] += 1
+        clipped_cws = _clip_crosswalk_to_pavement_curbs(cw_coords, curb_grid, curb_inset_m=0.18, min_span_m=2.0)
+        for piece in clipped_cws:
+            features.append(_emit_marking(piece, "crosswalk", layer_name, width_m=DEFAULT_CROSSWALK_WIDTH_M))
+            counts["crosswalk"] += 1
+            counts["crosswalk_node_synthesized"] += 1
+            if is_bike_node:
+                features.append(_emit_marking(piece, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
+                counts["bike_crosswalk"] += 1
 
-    # Emit parametric aerial-reconstructed intersection markings
+    # Emit parametric aerial-reconstructed intersection markings (clipping crosswalks flush inside curbs)
     for raw_f in aerial_raw_features:
         props = dict(raw_f.get("properties") or {})
         mk = str(props.get("mark_kind") or "").strip()
         if not mk:
             continue
+        geom = raw_f["geometry"]
+        if mk == "crosswalk" and geom.get("type") == "LineString" and len(geom.get("coordinates") or []) >= 2:
+            clipped_cws = _clip_crosswalk_to_pavement_curbs(
+                geom["coordinates"], curb_grid, curb_inset_m=0.10, min_span_m=2.0
+            )
+            for piece in clipped_cws:
+                features.append({
+                    "type": "Feature",
+                    "properties": dict(props),
+                    "geometry": {"type": "LineString", "coordinates": piece},
+                    "tippecanoe": {
+                        "layer": layer_name,
+                        "minzoom": MARKINGS_MIN_ZOOM,
+                        "maxzoom": MARKINGS_MAX_ZOOM,
+                    },
+                })
+                counts[f"aerial_{mk}"] += 1
+                counts["crosswalk"] += 1
+            continue
         features.append({
             "type": "Feature",
             "properties": props,
-            "geometry": raw_f["geometry"],
+            "geometry": geom,
             "tippecanoe": {
                 "layer": layer_name,
                 "minzoom": MARKINGS_MIN_ZOOM,
@@ -1501,9 +1663,7 @@ def build_road_markings_features(
             },
         })
         counts[f"aerial_{mk}"] += 1
-        if mk == "crosswalk":
-            counts["crosswalk"] += 1
-        elif mk == "bike_crosswalk":
+        if mk == "bike_crosswalk":
             counts["bike_crosswalk"] += 1
 
     stats = {

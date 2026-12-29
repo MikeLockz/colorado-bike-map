@@ -1311,6 +1311,130 @@ class OsmConflationTests(unittest.TestCase):
                 xm = (pt[0] - LON0) * M_PER_DEG_LON
                 self.assertGreaterEqual(abs(xm), 8.5)
 
+    def test_sharrow_polygons_honor_markings_taper_scurve_and_turn_arrow_pruning(self):
+        """Sharrow polygons honor center_yellow/lane_dash, funnel into bike lanes, S-curve crossrides, and prune overlapping car arrows."""
+        from tile_pipeline.pavement import (
+            align_aerial_bike_crosswalks,
+            prepare_curb_snapped_bike_features,
+            prune_turn_arrows_on_bike_lanes,
+        )
+
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        # 1. Two-way sharrow north of y=30m meeting a 1.55m bike lane south of y=30m,
+        #    with center_yellow shifted west at x=-1.4m (off-center OSM road)
+        pave_poly = {
+            "type": "Feature",
+            "properties": {"pave_kind": "corridor"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[_ll(-9, -10), _ll(7, -10), _ll(7, 80), _ll(-9, 80), _ll(-9, -10)]],
+            },
+        }
+        markings = [
+            {
+                "type": "Feature",
+                "properties": {"mark_kind": "center_yellow"},
+                "geometry": {"type": "LineString", "coordinates": [_ll(-1.4, 80), _ll(-1.4, 10)]},
+            },
+            {
+                "type": "Feature",
+                "properties": {"mark_kind": "crosswalk", "intersection_id": "test_scurve", "aerial_source": "boulder_2024_3in", "width_m": 3.0},
+                "geometry": {"type": "LineString", "coordinates": [_ll(-8, 8), _ll(8, 8)]},
+            },
+            {
+                "type": "Feature",
+                "properties": {"mark_kind": "crosswalk", "intersection_id": "test_scurve", "aerial_source": "boulder_2024_3in", "width_m": 3.0},
+                "geometry": {"type": "LineString", "coordinates": [_ll(-8, -8), _ll(8, -8)]},
+            },
+            {
+                "type": "Feature",
+                "properties": {"mark_kind": "bike_crosswalk", "intersection_id": "test_scurve", "aerial_source": "boulder_2024_3in", "width_m": 1.6},
+                "geometry": {"type": "LineString", "coordinates": [_ll(-3.0, 6.0), _ll(-5.5, -6.0)]},
+            },
+            {
+                "type": "Feature",
+                "properties": {"mark_kind": "turn_arrow", "arrow_icon": "turn_through"},
+                "geometry": {"type": "Point", "coordinates": _ll(-2.2, 18)},
+            },
+            {
+                "type": "Feature",
+                "properties": {"mark_kind": "turn_arrow", "arrow_icon": "turn_right"},
+                "geometry": {"type": "Point", "coordinates": _ll(-6.0, 18)},
+            },
+        ]
+        bike_feats = [
+            {
+                "type": "Feature",
+                "properties": {
+                    "route_category": "designated",
+                    "onroad_subtype": "sharrow",
+                    "lane_side": "left",
+                    "bike_tier": 4,
+                    "is_oneway": False,
+                },
+                "geometry": {"type": "LineString", "coordinates": [_ll(0, 30), _ll(0, 75)]},
+                "tippecanoe": {"minzoom": 12},
+            },
+            {
+                "type": "Feature",
+                "properties": {
+                    "route_category": "lanes",
+                    "onroad_subtype": "lane",
+                    "lane_side": "left",
+                    "interior_lane_offset_m": 2.2,
+                    "width_m": 1.55,
+                    "bike_tier": 2,
+                    "is_oneway": False,
+                },
+                "geometry": {"type": "LineString", "coordinates": [_ll(0, 10), _ll(0, 30)]},
+                "tippecanoe": {"minzoom": 10},
+            },
+            {
+                "type": "Feature",
+                "properties": {
+                    "route_category": "protected",
+                    "onroad_subtype": "protected",
+                    "separate_cycleway": True,
+                    "width_m": 1.85,
+                    "bike_tier": 2,
+                    "is_oneway": True,
+                },
+                "geometry": {"type": "LineString", "coordinates": [_ll(-5.5, -10.5), _ll(-5.5, -40)]},
+                "tippecanoe": {"minzoom": 10},
+            },
+        ]
+
+        out_feats, pstats = prepare_curb_snapped_bike_features(bike_feats, [pave_poly], marking_features=markings)
+        self.assertGreaterEqual(pstats.get("sharrow_polygon_features", 0), 1)
+        self.assertGreaterEqual(pstats.get("sharrow_lane_tapers", 0), 1)
+        sh_polys = [f for f in out_feats if f["geometry"]["type"] == "Polygon" and f["properties"].get("sharrow_polygon")]
+        self.assertEqual(len(sh_polys), 1)
+        # Sharrow polygon must stay strictly west of center_yellow (x=-1.4m) in the mid-block section (y >= 40m)
+        mid_xs = [
+            (pt[0] - LON0) * M_PER_DEG_LON
+            for pt in sh_polys[0]["geometry"]["coordinates"][0]
+            if (pt[1] - LAT0) * M_PER_DEG_LAT >= 40.0
+        ]
+        self.assertTrue(mid_xs and max(mid_xs) <= -1.45, f"Sharrow crossed center_yellow at x=-1.4: {mid_xs}")
+
+        # 2. Hermite S-curve upgrade on offset parallel bike_crosswalk (leaving clear of crosswalks at y=±8)
+        aligned = align_aerial_bike_crosswalks(markings, out_feats)
+        self.assertEqual(aligned, 1)
+        bc = next(m for m in markings if m["properties"]["mark_kind"] == "bike_crosswalk")
+        bc_coords = bc["geometry"]["coordinates"]
+        self.assertGreater(len(bc_coords), 2, "Offset parallel bike_crosswalk should upgrade to multi-point S-curve")
+        bc_ys = [(pt[1] - LAT0) * M_PER_DEG_LAT for pt in bc_coords]
+        self.assertLessEqual(max(bc_ys), 6.25, f"S-curve bled into north crosswalk: {bc_ys}")
+        self.assertGreaterEqual(min(bc_ys), -6.25, f"S-curve bled into south crosswalk: {bc_ys}")
+
+        # 3. Car turn_through arrow sitting directly on the z15+ bike lane is pruned; turn_right in car lane survives
+        pruned = prune_turn_arrows_on_bike_lanes(markings, out_feats)
+        self.assertEqual(pruned, 1)
+        remaining_arrows = [m["properties"]["arrow_icon"] for m in markings if m["properties"]["mark_kind"] == "turn_arrow"]
+        self.assertEqual(remaining_arrows, ["turn_right"])
+
 
 if __name__ == "__main__":
     unittest.main()

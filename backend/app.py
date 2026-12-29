@@ -2503,6 +2503,36 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                     orientation = "NS"
                 way_orientations[way_id] = orientation
 
+    # Inherit signalized crossing safety for four_lane_nodes sitting inside a signalized
+    # intersection box (<= 25 m from an OSM highway=traffic_signals node, e.g. divided boulevards
+    # where OSM puts traffic_signals on approach stop bars rather than on the carriageway crossing
+    # nodes like 13th St & Canyon Blvd). Does NOT emit synthetic /api/crossings pins.
+    signal_grid = {}
+    _sig_cell = 0.0005
+    for _snid, _sdata in nodes.items():
+        if (_sdata.get("tags") or {}).get("highway") == "traffic_signals":
+            _slat, _slon = _sdata["lat"], _sdata["lon"]
+            signal_grid.setdefault((int(math.floor(_slat / _sig_cell)), int(math.floor(_slon / _sig_cell))), []).append((_slat, _slon))
+    if signal_grid:
+        for _fnid in four_lane_nodes:
+            if _fnid in safe_crossing_nodes or _fnid not in nodes:
+                continue
+            _flat, _flon = nodes[_fnid]["lat"], nodes[_fnid]["lon"]
+            _ci, _cj = int(math.floor(_flat / _sig_cell)), int(math.floor(_flon / _sig_cell))
+            _mx = 111320.0 * math.cos(math.radians(_flat))
+            _found_sig = False
+            for _di in (-1, 0, 1):
+                for _dj in (-1, 0, 1):
+                    for _slat, _slon in signal_grid.get((_ci + _di, _cj + _dj), ()):
+                        if math.hypot((_flon - _slon) * _mx, (_flat - _slat) * 110540.0) <= 25.0:
+                            safe_crossing_nodes.add(_fnid)
+                            _found_sig = True
+                            break
+                    if _found_sig:
+                        break
+                if _found_sig:
+                    break
+
     # Phase 2: Parse ways and create edges
     for element in data.get("elements", []):
         if element.get("type") == "way":
@@ -5197,6 +5227,11 @@ def build_bike_routes_geojson(
 
                 name = _clean_bike_route_name(props.get("NAME"), props.get("STREETNAME"), fallback="Unnamed Path")
                 label_name = _format_bike_route_label(name)
+                if category == "paths" and path_subtype == "paved" and "sidewalk" in name.lower():
+                    # City GIS occasionally classifies wide park/corridor sidewalks as Multi-Use Path
+                    # (e.g. "Central Park 13th St Sidewalk"). Render them as sidepaths so street-level
+                    # cycleways remain visually primary.
+                    path_subtype = "sidepath"
                 featured = match_featured_bike_route(name) if category == "paths" else None
                 width_ft = _parse_bike_width_ft(props.get("WIDTH_FT"))
 
@@ -6860,9 +6895,24 @@ def get_crossings():
                 lon = ndata["lon"]
                 
                 # Classify type (mirrors Rust builder.rs)
-                # Only classify as bike_signal when OSM explicitly tags a bicycle-specific signal.
+                # Only classify as bike_signal when OSM explicitly tags a bicycle-specific signal
+                # OR when a signalized crossing matches an explicitly ground-verified bike signal.
+                verified_bike_signal_intersections = (
+                    (40.019194, -105.279034, 25.0),  # 13th St & Spruce St (Boulder)
+                    (40.016138, -105.277974, 25.0),  # 13th St & Canyon Blvd (Boulder)
+                )
                 crossing_val = tags.get("crossing", "")
                 ts_val = tags.get("traffic_signals", "")
+                has_signal = (
+                    highway == "traffic_signals"
+                    or crossing_val in ["traffic_signals", "toucan", "pelican", "pegasus", "controlled"]
+                    or tags.get("crossing:signals") == "yes"
+                    or tags.get("crossing:signals:pedestrian") == "yes"
+                )
+                is_verified_bike_signal = has_signal and any(
+                    math.hypot((lon - vlon) * 111320.0 * math.cos(math.radians(vlat)), (lat - vlat) * 110540.0) <= vrad
+                    for vlat, vlon, vrad in verified_bike_signal_intersections
+                )
                 has_explicit_bike_signal = (
                     crossing_val == "toucan"
                     or ts_val in ["cyclist_crossing", "bicycle_crossing"]
@@ -6870,14 +6920,9 @@ def get_crossings():
                     or tags.get("traffic_signals:bicycle") == "yes"
                     or tags.get("bicycle:signal") == "yes"
                     or tags.get("signal:bicycle") == "yes"
+                    or is_verified_bike_signal
                 )
                 has_flash = tags.get("flashing_lights") in ["yes", "button"]
-                has_signal = (
-                    highway == "traffic_signals"
-                    or crossing_val in ["traffic_signals", "toucan", "pelican", "pegasus", "controlled"]
-                    or tags.get("crossing:signals") == "yes"
-                    or tags.get("crossing:signals:pedestrian") == "yes"
-                )
                 enhanced = ndata.get("crossing_enhanced_type")
 
                 if nid in safe_crossing_nodes:

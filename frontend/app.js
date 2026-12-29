@@ -76,6 +76,7 @@ const VALID_MAP_THEMES = new Set(["dark", "daylight"]);
 const OFFICIAL_BIKE_ROUTE_LAYER_IDS = [
     "bike-routes-designated",
     "bike-routes-sharrows-band",
+    "bike-routes-sharrows-fill",
     "bike-routes-sharrows",
     "bike-routes-lanes-casing",
     "bike-routes-lanes",

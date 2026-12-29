@@ -17,6 +17,7 @@ DEFAULT_BASEMAP_TILEJSON_URL = "https://tiles.openfreemap.org/planet"
 BIKE_ROUTES_LAYER_IDS = (
     "bike-routes-designated",
     "bike-routes-sharrows-band",
+    "bike-routes-sharrows-fill",
     "bike-routes-sharrows",
     "bike-routes-lanes-casing",
     "bike-routes-lanes",

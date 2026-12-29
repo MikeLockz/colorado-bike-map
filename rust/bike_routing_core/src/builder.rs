@@ -471,6 +471,54 @@ pub fn build_graph_from_files(
         }
     }
 
+    // Inherit signalized crossing safety for four_lane_nodes inside a signalized intersection box
+    // (<= 25 m from an OSM highway=traffic_signals node, e.g. divided boulevards where OSM tags
+    // traffic_signals on approach stop bars rather than on the carriageway crossing nodes).
+    let sig_cell = 0.0005_f64;
+    let mut signal_grid: FxHashMap<(i32, i32), Vec<(f64, f64)>> = FxHashMap::default();
+    for node in osm_nodes.values() {
+        if node.tags.get("highway").map(|s| s.as_str()) == Some("traffic_signals") {
+            let ci = (node.lat / sig_cell).floor() as i32;
+            let cj = (node.lon / sig_cell).floor() as i32;
+            signal_grid.entry((ci, cj)).or_default().push((node.lat, node.lon));
+        }
+    }
+    if !signal_grid.is_empty() {
+        let mut inherited: Vec<i64> = Vec::new();
+        for &fnid in &four_lane_nodes {
+            if safe_crossing_nodes.contains(&fnid) {
+                continue;
+            }
+            let Some(fnode) = osm_nodes.get(&fnid) else {
+                continue;
+            };
+            let ci = (fnode.lat / sig_cell).floor() as i32;
+            let cj = (fnode.lon / sig_cell).floor() as i32;
+            let mx = 111_320.0 * fnode.lat.to_radians().cos();
+            let mut found = false;
+            'sig_search: for di in -1..=1 {
+                for dj in -1..=1 {
+                    if let Some(pts) = signal_grid.get(&(ci + di, cj + dj)) {
+                        for &(slat, slon) in pts {
+                            let dx = (fnode.lon - slon) * mx;
+                            let dy = (fnode.lat - slat) * 110_540.0;
+                            if (dx * dx + dy * dy).sqrt() <= 25.0 {
+                                found = true;
+                                break 'sig_search;
+                            }
+                        }
+                    }
+                }
+            }
+            if found {
+                inherited.push(fnid);
+            }
+        }
+        for fnid in inherited {
+            safe_crossing_nodes.insert(fnid);
+        }
+    }
+
     // Phase 2: Parallel way processing (spatial matching & edge generation in OSM way order).
     let per_way_edges: Vec<Vec<PendingEdge>> = osm_ways
         .par_iter()
@@ -990,19 +1038,12 @@ pub fn build_graph_from_files(
                     .get("traffic_signals")
                     .map(|s| s.as_str())
                     .unwrap_or("");
-                // Only classify as bike_signal when OSM explicitly tags a bicycle-specific signal.
-                let has_explicit_bike_signal = crossing_val == "toucan"
-                    || matches!(ts_val, "cyclist_crossing" | "bicycle_crossing")
-                    || node.tags.get("crossing:signals:bicycle").map(|s| s.as_str()) == Some("yes")
-                    || node.tags.get("traffic_signals:bicycle").map(|s| s.as_str()) == Some("yes")
-                    || node.tags.get("bicycle:signal").map(|s| s.as_str()) == Some("yes")
-                    || node.tags.get("signal:bicycle").map(|s| s.as_str()) == Some("yes");
-                let flash = node
-                    .tags
-                    .get("flashing_lights")
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                let has_flash = matches!(flash, "yes" | "button");
+                // Only classify as bike_signal when OSM explicitly tags a bicycle-specific signal
+                // OR when a signalized crossing matches an explicitly ground-verified bike signal.
+                const VERIFIED_BIKE_SIGNAL_INTERSECTIONS: &[(f64, f64, f64)] = &[
+                    (40.019194, -105.279034, 25.0), // 13th St & Spruce St (Boulder)
+                    (40.016138, -105.277974, 25.0), // 13th St & Canyon Blvd (Boulder)
+                ];
                 let has_signal = highway == "traffic_signals"
                     || matches!(
                         crossing_val,
@@ -1010,6 +1051,25 @@ pub fn build_graph_from_files(
                     )
                     || node.tags.get("crossing:signals").map(|s| s.as_str()) == Some("yes")
                     || node.tags.get("crossing:signals:pedestrian").map(|s| s.as_str()) == Some("yes");
+                let is_verified_bike_signal = has_signal
+                    && VERIFIED_BIKE_SIGNAL_INTERSECTIONS.iter().any(|&(vlat, vlon, vrad)| {
+                        let dx = (node.lon - vlon) * 111_320.0 * vlat.to_radians().cos();
+                        let dy = (node.lat - vlat) * 110_540.0;
+                        (dx * dx + dy * dy).sqrt() <= vrad
+                    });
+                let has_explicit_bike_signal = crossing_val == "toucan"
+                    || matches!(ts_val, "cyclist_crossing" | "bicycle_crossing")
+                    || node.tags.get("crossing:signals:bicycle").map(|s| s.as_str()) == Some("yes")
+                    || node.tags.get("traffic_signals:bicycle").map(|s| s.as_str()) == Some("yes")
+                    || node.tags.get("bicycle:signal").map(|s| s.as_str()) == Some("yes")
+                    || node.tags.get("signal:bicycle").map(|s| s.as_str()) == Some("yes")
+                    || is_verified_bike_signal;
+                let flash = node
+                    .tags
+                    .get("flashing_lights")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let has_flash = matches!(flash, "yes" | "button");
                 let enhanced = stress_idx
                     .as_ref()
                     .and_then(|s| s.match_enhanced_crossing_near(node.lat, node.lon, 18.0));
