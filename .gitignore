@@ -45,6 +45,7 @@ pb_data/
 # Graph cache
 backend/.graph_cache/
 .docker-data/
+.cache/
 *.graph-cache.pkl
 *.graph-cache.bin
 *.tmp

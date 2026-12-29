@@ -37,9 +37,11 @@ from .pavement import (
 )
 
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_AERIAL_MARKINGS_PATH = os.path.join(BACKEND_DIR, "aerial_markings.json")
 MARKINGS_LAYER_NAME = "road_markings"
 MARKINGS_MIN_ZOOM = 15
 MARKINGS_MAX_ZOOM = 15
+_UNSET = object()
 
 # Road classes that receive painted lane markings (skip residential/service to keep map clean)
 _MARKED_HIGHWAYS = frozenset({
@@ -524,17 +526,67 @@ def _build_hermite_taper(
     return pts
 
 
+def _load_aerial_markings(
+    aerial_markings_path: str | None = None,
+    aerial_markings_data: dict | None = None,
+) -> tuple[list[tuple[float, float, float]], list[dict]]:
+    """Load cached parametric aerial intersection markings (pure stdlib JSON)."""
+    payload = aerial_markings_data
+    if payload is None and aerial_markings_path and os.path.isfile(aerial_markings_path):
+        with open(aerial_markings_path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    if not isinstance(payload, dict):
+        return [], []
+
+    zones: list[tuple[float, float, float]] = []
+    for inter in payload.get("intersections") or ():
+        if not isinstance(inter, dict):
+            continue
+        try:
+            lat = float(inter["lat"])
+            lon = float(inter["lon"])
+            rad = float(inter.get("radius_m") or 28.0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if rad > 0.0:
+            zones.append((lon, lat, rad))
+
+    raw_feats = [f for f in (payload.get("features") or ()) if isinstance(f, dict) and isinstance(f.get("geometry"), dict)]
+    return zones, raw_feats
+
+
 def build_road_markings_features(
     pavement_features: list[dict] | None = None,
     *,
     osm_paths: list[str] | None = None,
     osm_data: dict | None = None,
+    aerial_markings_path: object = _UNSET,
+    aerial_markings_data: dict | None = None,
     layer_name: str = MARKINGS_LAYER_NAME,
 ) -> tuple[list[dict], dict]:
     """Build Apple-Maps-style lane dividers, tapered centerlines, crisp turn arrows, and crosswalks."""
     nodes, node_tags, ways = _load_osm_elements(osm_paths=osm_paths, osm_data=osm_data)
     if not nodes or not ways:
         return [], {"marking_features": 0}
+
+    # Resolve aerial markings overlay: skip real disk cache for inline synthetic unit tests unless requested
+    if aerial_markings_path is _UNSET:
+        resolved_aerial_path = None if osm_data is not None else DEFAULT_AERIAL_MARKINGS_PATH
+    else:
+        resolved_aerial_path = aerial_markings_path if isinstance(aerial_markings_path, str) else None
+    aerial_zones, aerial_raw_features = _load_aerial_markings(
+        aerial_markings_path=resolved_aerial_path,
+        aerial_markings_data=aerial_markings_data,
+    )
+
+    def _inside_aerial_zone(lon: float, lat: float) -> bool:
+        if not aerial_zones:
+            return False
+        mx_z, my_z = _meters_per_deg(lat)
+        for z_lon, z_lat, z_rad in aerial_zones:
+            if math.hypot((lon - z_lon) * mx_z, (lat - z_lat) * my_z) <= z_rad:
+                return True
+        return False
 
     intersections = _find_intersection_nodes(nodes, ways)
 
@@ -1107,9 +1159,15 @@ def build_road_markings_features(
                     features.append(_emit_marking(_build_hermite_taper(pa, db[best_j], t_a_in), "lane_dash", layer_name))
                     counts["lane_dash_tapers"] += 1
 
-    # Emit marked crosswalk centerlines (and green bike-crossing stripes when bike-designated)
+    # Emit marked crosswalk centerlines (and green bike-crossing stripes when bike-designated),
+    # suppressing noisy/duplicate OSM crossings inside aerial-reconstructed intersections.
     for cw_coords, is_bike_cw in crosswalk_candidates:
         if len(cw_coords) < 2:
+            continue
+        mid_lon = 0.5 * (cw_coords[0][0] + cw_coords[-1][0])
+        mid_lat = 0.5 * (cw_coords[0][1] + cw_coords[-1][1])
+        if _inside_aerial_zone(mid_lon, mid_lat):
+            counts["osm_crosswalk_suppressed_by_aerial"] += 1
             continue
         mx, my = _meters_per_deg(cw_coords[0][1])
         clen = sum(
@@ -1125,6 +1183,9 @@ def build_road_markings_features(
 
     # Synthesize perpendicular curb-to-curb zebra crosswalks for standalone marked/zebra OSM nodes
     for _nid, (nlon, nlat), (tx, ty, hw), is_bike_node in standalone_crossing_nodes:
+        if _inside_aerial_zone(nlon, nlat):
+            counts["osm_crosswalk_suppressed_by_aerial"] += 1
+            continue
         mx, my = _meters_per_deg(nlat)
         fallback_half = 5.5 if hw in ("primary", "secondary") else (4.5 if hw == "tertiary" else 3.8)
         hit_r = _raycast_curb_distance(0.0, 0.0, tx, ty, ty, -tx, nlon, nlat, mx, my, curb_grid)
@@ -1142,6 +1203,28 @@ def build_road_markings_features(
             features.append(_emit_marking(cw_coords, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
             counts["bike_crosswalk"] += 1
 
+    # Emit parametric aerial-reconstructed intersection markings
+    for raw_f in aerial_raw_features:
+        props = dict(raw_f.get("properties") or {})
+        mk = str(props.get("mark_kind") or "").strip()
+        if not mk:
+            continue
+        features.append({
+            "type": "Feature",
+            "properties": props,
+            "geometry": raw_f["geometry"],
+            "tippecanoe": {
+                "layer": layer_name,
+                "minzoom": MARKINGS_MIN_ZOOM,
+                "maxzoom": MARKINGS_MAX_ZOOM,
+            },
+        })
+        counts[f"aerial_{mk}"] += 1
+        if mk == "crosswalk":
+            counts["crosswalk"] += 1
+        elif mk == "bike_crosswalk":
+            counts["bike_crosswalk"] += 1
+
     stats = {
         "marking_features": len(features),
         "center_yellow": counts["center_yellow"],
@@ -1153,5 +1236,12 @@ def build_road_markings_features(
         "crosswalk": counts["crosswalk"],
         "bike_crosswalk": counts["bike_crosswalk"],
         "crosswalk_node_synthesized": counts["crosswalk_node_synthesized"],
+        "aerial_intersections": len(aerial_zones),
+        "aerial_features": len(aerial_raw_features),
+        "aerial_stop_bar": counts["aerial_stop_bar"],
+        "aerial_bike_box": counts["aerial_bike_box"],
+        "aerial_bike_merge_zone": counts["aerial_bike_merge_zone"],
+        "aerial_protected_corner_bikeway": counts["aerial_protected_corner_bikeway"],
+        "osm_crosswalk_suppressed_by_aerial": counts["osm_crosswalk_suppressed_by_aerial"],
     }
     return features, stats
