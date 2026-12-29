@@ -68,13 +68,14 @@ jobs:
       - name: Check web syntax, Cloudflare edge worker, and household identity boundaries
         run: |
           node --check frontend/mock-permissions.js
+          node --check frontend/crossingClustering.js
           node --check frontend/app.js
           node --check frontend/navigation.js
           node --check frontend/sw.js
           node --check cloudflare/src/pmtiles.js
           node --check cloudflare/src/index.js
           python3 cloudflare/build_styles.py --check
-          node --test cloudflare/test_worker.mjs tools/test_household_oidc.mjs tools/test_household_web.mjs tools/test_geolocation_web.mjs tools/test_waypoints_web.mjs
+          node --test cloudflare/test_worker.mjs tools/test_household_oidc.mjs tools/test_household_web.mjs tools/test_geolocation_web.mjs tools/test_waypoints_web.mjs tools/test_crossing_clustering_web.mjs
   image-build:
     runs-on: ubuntu-24.04
     needs: [changes]

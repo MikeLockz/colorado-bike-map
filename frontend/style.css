@@ -1248,6 +1248,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
 /* Crossing Markers styling */
 .crossing-icon-wrapper {
+    position: relative;
     width: 26px;
     height: 26px;
     border-radius: 50%;
@@ -1267,6 +1268,29 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .crossing-fa-icon {
     color: #ffffff;
     font-size: 11px;
+}
+
+.crossing-cluster-badge {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 3.5px;
+    border-radius: 999px;
+    background: #0f172a;
+    color: #ffffff;
+    border: 1.5px solid #ffffff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+    font-family: 'Outfit', sans-serif;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
 }
 
 /* MapLibre control dark/glassmorphic overrides */
@@ -1325,6 +1349,102 @@ input[type="range"]::-webkit-slider-thumb:hover {
     padding: 2px 6px;
     border-radius: 4px;
     font-size: 10px;
+}
+
+.crossing-cluster-popup {
+    min-width: 195px;
+    max-width: 250px;
+}
+
+.crossing-cluster-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 8px;
+}
+
+.crossing-cluster-summary-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-primary);
+}
+
+.crossing-cluster-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.crossing-cluster-zoom-btn {
+    width: 100%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    margin-bottom: 8px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    border: 1px solid rgba(100, 255, 218, 0.35);
+    background: rgba(100, 255, 218, 0.12);
+    color: var(--accent-color);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.crossing-cluster-zoom-btn:hover {
+    background: rgba(100, 255, 218, 0.22);
+    border-color: var(--accent-color);
+}
+
+.crossing-cluster-note {
+    margin: 0 0 6px 0 !important;
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+.crossing-cluster-member-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 110px;
+    overflow-y: auto;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.crossing-cluster-member-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+.crossing-cluster-member-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-primary);
+}
+
+.crossing-cluster-member-id {
+    font-size: 10px;
+    color: var(--text-secondary);
+    opacity: 0.75;
+    font-variant-numeric: tabular-nums;
 }
 
 /* ====================================
