@@ -8314,7 +8314,9 @@
           17,
           13.0
         ],
-        "text-max-angle": 40
+        "text-max-angle": 18,
+        "symbol-spacing": 750,
+        "text-padding": 14
       },
       "paint": {
         "text-color": "#1f2937",
@@ -8395,7 +8397,9 @@
           17,
           13.0
         ],
-        "text-max-angle": 40
+        "text-max-angle": 18,
+        "symbol-spacing": 750,
+        "text-padding": 14
       },
       "paint": {
         "text-color": "#1f2937",
