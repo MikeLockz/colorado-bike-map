@@ -217,6 +217,69 @@ class TestRoadMarkings(unittest.TestCase):
         for bcw in bike_cws:
             self.assertEqual(bcw["properties"].get("width_m"), 1.6)
 
+    def test_aerial_markings_overlay_suppresses_osm_crossings_and_emits_parametric_features(self):
+        osm = {
+            "elements": [
+                _node(1, 0, 0),
+                _node(2, 100, 0),
+                _node(3, 50, -6),
+                _node(4, 50, 6),
+                _way(10, [1, 2], {"highway": "secondary", "lanes": "2"}),
+                _way(20, [3, 4], {"highway": "footway", "footway": "crossing", "crossing": "marked"}),
+            ]
+        }
+        mid_lon = round(LON0 + 50.0 / M_PER_DEG_LON, 6)
+        mid_lat = round(LAT0, 6)
+        aerial = {
+            "intersections": [
+                {"id": "test_inter", "lat": mid_lat, "lon": mid_lon, "radius_m": 28.0},
+            ],
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"mark_kind": "crosswalk", "width_m": 2.7},
+                    "geometry": {"type": "LineString", "coordinates": [[mid_lon, mid_lat - 0.00005], [mid_lon, mid_lat + 0.00005]]},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"mark_kind": "stop_bar", "width_m": 0.45},
+                    "geometry": {"type": "LineString", "coordinates": [[mid_lon - 0.00004, mid_lat - 0.00005], [mid_lon - 0.00004, mid_lat]]},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"mark_kind": "bike_box"},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[
+                            [mid_lon - 0.00003, mid_lat - 0.00004],
+                            [mid_lon - 0.00001, mid_lat - 0.00004],
+                            [mid_lon - 0.00001, mid_lat - 0.00001],
+                            [mid_lon - 0.00003, mid_lat - 0.00001],
+                            [mid_lon - 0.00003, mid_lat - 0.00004],
+                        ]],
+                    },
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"mark_kind": "bike_merge_zone", "width_m": 1.6},
+                    "geometry": {"type": "LineString", "coordinates": [[mid_lon - 0.0002, mid_lat - 0.00003], [mid_lon - 0.00005, mid_lat - 0.00003]]},
+                },
+            ],
+        }
+        feats, stats = road_markings.build_road_markings_features(
+            [],
+            osm_data=osm,
+            aerial_markings_data=aerial,
+        )
+        self.assertEqual(stats["osm_crosswalk_suppressed_by_aerial"], 1)
+        self.assertEqual(stats["crosswalk"], 1)
+        self.assertEqual(stats["aerial_stop_bar"], 1)
+        self.assertEqual(stats["aerial_bike_box"], 1)
+        self.assertEqual(stats["aerial_bike_merge_zone"], 1)
+        cws = [f for f in feats if f["properties"]["mark_kind"] == "crosswalk"]
+        self.assertEqual(len(cws), 1)
+        self.assertEqual(cws[0]["properties"]["width_m"], 2.7)
+
 
 if __name__ == "__main__":
     unittest.main()

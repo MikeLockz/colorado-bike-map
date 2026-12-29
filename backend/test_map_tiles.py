@@ -2164,6 +2164,20 @@ class RawGisNormalizationTests(unittest.TestCase):
                         f"{theme} {lid} z{z} must use ground-scale width_m",
                     )
 
+            for aerial_lid in (
+                "road-markings-protected-corner",
+                "road-markings-protected-island-curb",
+                "road-markings-protected-island",
+                "road-markings-bike-merge-zone",
+                "road-markings-bike-merge-dash",
+                "road-markings-bike-box",
+                "road-markings-bike-box-border",
+                "road-markings-stop-bar",
+                "road-markings-bike-box-icon",
+            ):
+                self.assertIn(aerial_lid, by_id, f"{theme} missing aerial layer {aerial_lid}")
+                self.assertEqual(by_id[aerial_lid].get("source-layer"), "road_markings")
+
 
 if __name__ == "__main__":
     unittest.main()
