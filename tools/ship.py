@@ -241,6 +241,8 @@ def expected_style_document(theme: str, expected_ver: str, origin: str = PROD_OR
     if "bike-routes" in sources:
         sources["bike-routes"]["url"] = f"{origin}/tiles/{expected_ver}/bike-routes/tilejson.json?fmt=mvt"
     style["sources"] = sources
+    if style.get("sprite") == "{{SPRITE_URL}}":
+        style["sprite"] = f"{origin}/map-sprites/cbm"
     return style
 
 
