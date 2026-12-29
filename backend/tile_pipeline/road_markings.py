@@ -930,7 +930,10 @@ def build_road_markings_features(
                         right_tok == "right" and "right" not in left_tok
                     ):
                         is_pocket = True
-                dash_offs.append((y_pos, "lane_solid" if (is_pocket and total_len <= 70.0) else "lane_dash"))
+                dash_offs.append((
+                    y_pos,
+                    "lane_solid" if (is_pocket and nds[-1] in intersections and total_len <= 55.0) else "lane_dash",
+                ))
 
         spec_idx = len(road_specs)
         road_specs.append({

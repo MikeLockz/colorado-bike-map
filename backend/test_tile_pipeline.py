@@ -1187,8 +1187,8 @@ class OsmConflationTests(unittest.TestCase):
         self.assertEqual(resolve_bike_route_width_m({"route_category": "lanes"}), 1.55)
         self.assertEqual(resolve_bike_route_width_m({"route_category": "protected"}), 1.85)
         self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "paved"}), 3.0)
-        self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "sidepath"}), 1.25)
-        self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "soft"}), 1.35)
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "sidepath"}), 0.85)
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "soft"}), 1.0)
         self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "width_ft": 8.0}), 2.44)
         self.assertEqual(resolve_bike_route_width_m({"route_category": "lanes", "width_m": 2.1, "width_ft": 5.0}), 2.1)
         # Anomalous 40 ft width tagged on a bike lane must clamp cleanly to 2.6 m max

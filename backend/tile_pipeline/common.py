@@ -14,8 +14,8 @@ DEFAULT_MAX_ZOOM = 15
 DEFAULT_BIKE_LANE_WIDTH_M = 1.55
 DEFAULT_PROTECTED_LANE_WIDTH_M = 1.85
 DEFAULT_PAVED_PATH_WIDTH_M = 3.00
-DEFAULT_SIDEPATH_WIDTH_M = 1.25
-DEFAULT_SOFT_TRAIL_WIDTH_M = 1.35
+DEFAULT_SIDEPATH_WIDTH_M = 0.85
+DEFAULT_SOFT_TRAIL_WIDTH_M = 1.00
 DEFAULT_CONNECTOR_WIDTH_M = 1.80
 DEFAULT_CROSSWALK_WIDTH_M = 2.50
 DEFAULT_BIKE_CROSSWALK_WIDTH_M = 1.60
@@ -536,9 +536,9 @@ def resolve_bike_route_width_m(props: dict, *, osm_width_m: float | None = None)
     elif cat == "lanes" or onroad_sub == "lane":
         default_m, lo_m, hi_m = DEFAULT_BIKE_LANE_WIDTH_M, 1.00, 2.60
     elif cat == "paths" and path_sub == "soft":
-        default_m, lo_m, hi_m = DEFAULT_SOFT_TRAIL_WIDTH_M, 0.90, 2.40
+        default_m, lo_m, hi_m = DEFAULT_SOFT_TRAIL_WIDTH_M, 0.75, 1.40
     elif cat == "paths" and path_sub == "sidepath":
-        default_m, lo_m, hi_m = DEFAULT_SIDEPATH_WIDTH_M, 1.00, 2.00
+        default_m, lo_m, hi_m = DEFAULT_SIDEPATH_WIDTH_M, 0.65, 1.00
     elif cat == "paths":
         default_m, lo_m, hi_m = DEFAULT_PAVED_PATH_WIDTH_M, 1.80, 5.00
     elif cat == "connectors":
