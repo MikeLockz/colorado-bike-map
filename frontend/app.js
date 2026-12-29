@@ -360,6 +360,7 @@ let activeSharedWeightsOverride = null;
 let activeSharedOffsetsOverride = null;
 let currentSharePayload = null;
 let initialUrlMapView = null;
+let isProgrammaticFitActive = false;
 
 function parseInitialMapViewFromUrl() {
     try {
@@ -515,15 +516,28 @@ function fitMapToLatLngs(targetMap, points, options = {}) {
     if (!bounds) return;
     const sw = bounds.getSouthWest();
     const ne = bounds.getNorthEast();
+    const animated = options.animate !== false && (options.duration ?? 500) > 0;
+    if (animated && targetMap === map) {
+        isProgrammaticFitActive = true;
+        targetMap.once("moveend", () => {
+            isProgrammaticFitActive = false;
+            renderActiveCrossingsForCurrentZoom();
+        });
+    }
     if (Math.abs(ne.lat - sw.lat) < 1e-6 && Math.abs(ne.lng - sw.lng) < 1e-6) {
         targetMap.easeTo({
             center: [sw.lng, sw.lat],
             zoom: options.maxZoom || 15,
-            duration: options.animate === false ? 0 : (options.duration ?? 500)
+            duration: animated ? (options.duration ?? 500) : 0,
+            animate: animated
         });
         return;
     }
-    targetMap.fitBounds(bounds, options);
+    targetMap.fitBounds(bounds, {
+        ...options,
+        duration: animated ? (options.duration ?? 500) : 0,
+        animate: animated
+    });
 }
 
 // Load dynamic presets and weight metadata from backend configuration API
@@ -580,7 +594,7 @@ async function loadBackendConfig() {
         const initialRegion = (deepLinkRegion && regionsConfig[deepLinkRegion])
             ? deepLinkRegion
             : ((savedRegion && regionsConfig[savedRegion]) ? savedRegion : defaultRegionId);
-        switchRegion(initialRegion, { manual: false, preserveCamera: Boolean(initialUrlMapView) });
+        switchRegion(initialRegion, { manual: false, preserveCamera: Boolean(initialUrlMapView || hasIncomingSharedRoute) });
         if (initialUrlMapView && map) {
             map.jumpTo({ center: [initialUrlMapView.lon, initialUrlMapView.lat], zoom: initialUrlMapView.zoom });
         }
@@ -1233,7 +1247,7 @@ function initMap() {
         longPressOrigin = { x: touch.clientX, y: touch.clientY };
         clearTimeout(longPressTimer);
         longPressTimer = setTimeout(() => {
-            if (!longPressOrigin || document.getElementById("nav-overlay")?.classList.contains("visible")) return;
+            if (!longPressOrigin || isSharedRouteViewerActive || document.getElementById("nav-overlay")?.classList.contains("visible")) return;
             const rect = mapCanvas.getBoundingClientRect();
             const pt = [longPressOrigin.x - rect.left, longPressOrigin.y - rect.top];
             const lngLat = map.unproject(pt);
@@ -4534,7 +4548,8 @@ async function applySharedRoutePayload(route) {
         route.name || "Shared Bike Route",
         {
             startLabel: route.start_point_name || "",
-            endLabel: route.end_point_name || ""
+            endLabel: route.end_point_name || "",
+            skipFitBounds: true
         }
     );
 
@@ -4556,11 +4571,22 @@ async function applySharedRoutePayload(route) {
     enterSharedRouteViewerMode({ loading: false });
     renderSharedRouteStopsCard();
     renderSharedRouteQuickStats(lastRouteLengthMeters, lastRouteElevationGainMeters);
-    setTimeout(() => {
+    // Single instant camera frame after #route-info layout settles (avoids cold-load zoom stutter)
+    const frameSharedRoute = () => {
         if (isSharedRouteViewerActive && activeRouteBoundsPoints.length > 0) {
-            fitMapToLatLngs(map, activeRouteBoundsPoints, getFitBoundsOptions());
+            fitMapToLatLngs(map, activeRouteBoundsPoints, {
+                ...getFitBoundsOptions(),
+                duration: 0,
+                animate: false
+            });
+            renderActiveCrossingsForCurrentZoom({ force: true });
         }
-    }, 80);
+    };
+    if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => requestAnimationFrame(frameSharedRoute));
+    } else {
+        setTimeout(frameSharedRoute, 16);
+    }
 }
 
 async function loadIncomingSharedRouteFromUrl() {
@@ -5264,6 +5290,15 @@ function drawRoute(segments, options = {}) {
         features: crossingFeatures
     });
 
+    // Always include actual pin positions (start, destination, waypoints) so off-network pins are never clipped
+    const startPinLL = getMarkerLatLng(startMarker);
+    if (startPinLL) boundsPoints.push([startPinLL.lat, startPinLL.lng]);
+    const endPinLL = getMarkerLatLng(endMarker);
+    if (endPinLL) boundsPoints.push([endPinLL.lat, endPinLL.lng]);
+    getActiveWaypointObjects().forEach(wp => {
+        boundsPoints.push([wp.lat, wp.lon]);
+    });
+
     activeRouteBoundsPoints = boundsPoints;
     if (boundsPoints.length > 0 && !options.skipFitBounds) {
         fitMapToLatLngs(map, boundsPoints, getFitBoundsOptions());
@@ -5402,7 +5437,7 @@ async function loadPresetRoute(startCoords, endCoords, waypoints = [], routeType
     updateSaveRouteButtonState();
 
     // Trigger path calculation
-    return calculateRoute();
+    return calculateRoute({ skipFitBounds: Boolean(labels.skipFitBounds) });
 }
 
 function drawOfficialGeoJSON(data, routeType) {
@@ -6869,6 +6904,9 @@ function buildClusterCrossingPopup(cluster) {
 }
 
 function renderActiveCrossingsForCurrentZoom(options = {}) {
+    if (isProgrammaticFitActive && !options.force) {
+        return;
+    }
     if (!map || activeRouteCrossings.length === 0) {
         if (activeCrossingMarkers.length > 0) {
             clearActiveCrossings({ preserveRoute: true });
@@ -7321,15 +7359,17 @@ function getFitBoundsOptions() {
     };
     
     const controlPanel = document.getElementById("control-panel");
+    const viewportHeight = window.innerHeight || 800;
     const isMobile = window.innerWidth < 768;
     const isPanelOpen = controlPanel && !controlPanel.classList.contains("collapsed");
 
     if (isSharedRouteViewerActive) {
         if (isMobile) {
             const panelHeight = controlPanel?.offsetHeight || 190;
-            options.padding = { top: 68, right: 24, bottom: panelHeight + 24, left: 24 };
+            const bottomPad = Math.min(Math.floor(viewportHeight * 0.56), panelHeight + 40);
+            options.padding = { top: 96, right: 48, bottom: bottomPad, left: 48 };
         } else {
-            options.padding = { top: 40, right: 40, bottom: 40, left: 400 };
+            options.padding = { top: 72, right: 72, bottom: 56, left: 416 };
         }
         return options;
     }
@@ -7337,12 +7377,15 @@ function getFitBoundsOptions() {
     if (isPanelOpen) {
         if (isMobile) {
             const panelHeight = controlPanel.offsetHeight || 0;
-            options.padding = { top: 20, right: 20, bottom: panelHeight + 20, left: 20 };
+            const bottomPad = Math.min(Math.floor(viewportHeight * 0.62), panelHeight + 36);
+            options.padding = { top: 84, right: 48, bottom: bottomPad, left: 48 };
         } else {
-            options.padding = { top: 30, right: 30, bottom: 30, left: 430 };
+            options.padding = { top: 64, right: 72, bottom: 56, left: 436 };
         }
+    } else if (isMobile) {
+        options.padding = { top: 84, right: 48, bottom: 112, left: 48 };
     } else {
-        options.padding = { top: 40, right: 40, bottom: 40, left: 40 };
+        options.padding = { top: 64, right: 72, bottom: 56, left: 88 };
     }
     
     return options;
@@ -7916,14 +7959,14 @@ function updateLocateButtonVisuals() {
     
     if (isGranted) {
         locateBtn.classList.add("granted");
-        locateBtn.innerHTML = '<i class="fa-solid fa-location-crosshairs"></i>';
+        locateBtn.innerHTML = '<i class="fa-solid fa-location-crosshairs"></i> <span>Center on My Location</span>';
         locateBtn.title = "Location Access Allowed";
     } else if (isDenied) {
         locateBtn.classList.add("denied");
-        locateBtn.innerHTML = '<i class="fa-solid fa-location-pin-lock"></i>';
+        locateBtn.innerHTML = '<i class="fa-solid fa-location-pin-lock"></i> <span>Location Access Blocked</span>';
         locateBtn.title = "Location Access Blocked - Click to resolve";
     } else {
-        locateBtn.innerHTML = '<i class="fa-solid fa-location-crosshairs"></i>';
+        locateBtn.innerHTML = '<i class="fa-solid fa-location-crosshairs"></i> <span>Center on My Location</span>';
         locateBtn.title = "Find my location";
     }
 }
