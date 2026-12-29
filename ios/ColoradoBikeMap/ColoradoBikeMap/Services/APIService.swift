@@ -277,6 +277,37 @@ class APIService {
         return RouteResponse(region: "boulder", segments: segments, totalLengthMeters: totalLength, totalWeight: totalLength, error: nil)
     }
 
+    /// Fetch controlled intersections and crossing signals for the active region.
+    func fetchCrossings(region: String) async throws -> [CrossingSignal] {
+        guard let baseURL = URL(string: baseURLLabel),
+              let crossingsURL = URL(string: "/api/crossings?region=\(region)", relativeTo: baseURL) else {
+            throw APIError.invalidURL
+        }
+
+        var urlRequest = URLRequest(url: crossingsURL)
+        urlRequest.httpMethod = "GET"
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: urlRequest)
+        } catch {
+            throw APIError.requestFailed(error)
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw APIError.serverError("Invalid response type")
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw APIError.serverError("Invalid HTTP status code: \(httpResponse.statusCode)")
+        }
+        do {
+            return try JSONDecoder().decode([CrossingSignal].self, from: data)
+        } catch {
+            throw APIError.decodingError(error)
+        }
+    }
+
     /// Fetch the list of playgrounds with location data
     func fetchPlaygrounds(region: String) async throws -> [Playground] {
         guard let baseURL = URL(string: baseURLLabel),

@@ -21,19 +21,39 @@ TILE_SERVERS = (
     "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
 )
 
+QUALITY_RGB = {
+    "great": (0, 230, 118),
+    "good": (132, 204, 22),
+    "fair": (250, 204, 21),
+    "caution": (255, 122, 0),
+    "poor": (255, 23, 68),
+}
 INFRA_RGB = {
     "separated_path": (0, 230, 118),
-    "residential": (129, 199, 132),
-    "sharrow_minor": (255, 179, 0),
-    "sidewalk": (0, 229, 255),
-    "busy_with_lane": (255, 87, 34),
+    "residential": (132, 204, 22),
+    "sharrow_minor": (250, 204, 21),
+    "sidewalk": (250, 204, 21),
+    "busy_with_lane": (255, 122, 0),
     "busy_with_sharrow": (255, 23, 68),
-    "busy_undesignated": (156, 39, 176),
-    "sidewalk_forced": (233, 30, 99),
-    "crossing_safe": (0, 191, 165),
-    "crossing_unsafe": (255, 145, 0),
+    "busy_undesignated": (255, 23, 68),
+    "sidewalk_forced": (255, 122, 0),
+    "crossing_safe": (132, 204, 22),
+    "crossing_unsafe": (255, 23, 68),
 }
 DEFAULT_ROUTE_RGB = (0, 230, 118)
+
+
+def _segment_rgb(seg):
+    quality = str(seg.get("quality") or "").strip().lower()
+    if quality in QUALITY_RGB:
+        return QUALITY_RGB[quality]
+    hex_color = str(seg.get("quality_color") or "").strip()
+    if len(hex_color) == 7 and hex_color.startswith("#"):
+        try:
+            return (int(hex_color[1:3], 16), int(hex_color[3:5], 16), int(hex_color[5:7], 16))
+        except ValueError:
+            pass
+    return INFRA_RGB.get(seg.get("type"), DEFAULT_ROUTE_RGB)
 
 
 # --- Pure-Python PNG Decoder & Encoder ---
@@ -743,7 +763,7 @@ def render_route_preview_png(
         if len(coords) < 2:
             continue
         pts = [project(pt[0], pt[1]) for pt in coords]
-        seg_rgb = INFRA_RGB.get(seg.get("type"), DEFAULT_ROUTE_RGB)
+        seg_rgb = _segment_rgb(seg)
         projected_segments.append((pts, seg_rgb))
 
     if not projected_segments:

@@ -1,7 +1,8 @@
 use crate::geo::{haversine_distance, point_to_segment_distance};
 use crate::weights::{
-    compute_edge_cost, BikeRouteCode, FacilityCode, InfraType, OffstreetCode, RouteWeights,
-    StressCode, FLAG_BICYCLES_PROHIBITED, FLAG_EBIKE_PROHIBITED,
+    compute_edge_cost, compute_edge_quality, BikeRouteCode, FacilityCode, InfraType, OffstreetCode,
+    RouteWeights, StressCode, FLAG_ARTERIAL_ADJACENT, FLAG_BICYCLES_PROHIBITED,
+    FLAG_CROSSING_MAJOR, FLAG_CROSSING_MAJOR_INTERSECTION, FLAG_EBIKE_PROHIBITED,
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ pub struct Edge {
     pub facility_type_id: u16,
     pub offstreet_type_id: u16,
     pub flags: u8,
+    pub speed_mph: u8,
     pub grade_pct: f32,
     pub elevation_gain_m: f32,
     pub bike_route_code: BikeRouteCode,
@@ -36,6 +38,11 @@ pub struct CrossingRecord {
     pub crossing_type: String,
     pub description: String,
     pub tags_id: u32,
+    pub severity: String,
+    pub quality_color: String,
+    pub major_road_count: u8,
+    pub max_speed_mph: u8,
+    pub road_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +202,11 @@ pub struct InspectedEdge {
     pub end_elevation_m: Option<f32>,
     pub bike_route_network: String,
     pub bike_route_name: String,
+    pub quality: String,
+    pub quality_color: String,
+    pub speed_mph: u8,
+    pub arterial_adjacent: bool,
+    pub crossing_major_roads: u8,
 }
 
 impl RoutingGraph {
@@ -281,8 +293,24 @@ impl RoutingGraph {
             e.length,
             e.grade_pct as f64,
             e.bike_route_code,
+            e.speed_mph,
             default_weights,
         );
+        let quality_tier = compute_edge_quality(
+            e.infra_type,
+            e.facility_code,
+            e.stress_code,
+            e.offstreet_code,
+            e.flags,
+            e.speed_mph,
+        );
+        let crossing_major_roads = if (e.flags & FLAG_CROSSING_MAJOR_INTERSECTION) != 0 {
+            2
+        } else if (e.flags & FLAG_CROSSING_MAJOR) != 0 {
+            1
+        } else {
+            0
+        };
 
         let raw_start_e = self
             .node_elevation_m
@@ -354,6 +382,11 @@ impl RoutingGraph {
             end_elevation_m,
             bike_route_network: e.bike_route_code.as_str().to_string(),
             bike_route_name,
+            quality: quality_tier.as_str().to_string(),
+            quality_color: quality_tier.color_hex().to_string(),
+            speed_mph: e.speed_mph,
+            arterial_adjacent: (e.flags & FLAG_ARTERIAL_ADJACENT) != 0,
+            crossing_major_roads,
         })
     }
 }

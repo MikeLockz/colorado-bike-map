@@ -1121,6 +1121,80 @@ class MultiRegionContractTests(unittest.TestCase):
             mismatch = self.client.get("/api/bike-routes", headers={"If-None-Match": '"different-tag"'})
             self.assertEqual(mismatch.status_code, 200)
 
+    def test_speed_limit_midway_vs_sheridan_and_major_intersection_penalties(self):
+        # Midway 30 mph dedicated bike lane (2-3 lanes) beats Sheridan 45 mph 4-lane bike lane
+        midway_lane = {
+            "length": 100.0,
+            "type": "busy_with_lane",
+            "bikestress": "High",
+            "facility_type": "None",
+            "offstreet_type": "None",
+            "is_major": True,
+            "four_lane": False,
+            "speed_mph": 30,
+            "arterial_adjacent": False,
+        }
+        sheridan_lane = {
+            "length": 100.0,
+            "type": "busy_with_lane",
+            "bikestress": "High",
+            "facility_type": "None",
+            "offstreet_type": "None",
+            "is_major": True,
+            "four_lane": True,
+            "speed_mph": 45,
+            "arterial_adjacent": False,
+        }
+        sheridan_sidewalk = {
+            "length": 100.0,
+            "type": "sidewalk",
+            "bikestress": "None",
+            "facility_type": "None",
+            "offstreet_type": "None",
+            "is_major": False,
+            "four_lane": False,
+            "speed_mph": 45,
+            "arterial_adjacent": True,
+        }
+        hw120_sidewalk = dict(sheridan_sidewalk, speed_mph=50)
+        midway_sidewalk = dict(sheridan_sidewalk, speed_mph=30, arterial_adjacent=False)
+
+        m_midway, _ = router.edge_cost_components(midway_lane, router.DEFAULT_WEIGHTS)
+        m_sheridan, _ = router.edge_cost_components(sheridan_lane, router.DEFAULT_WEIGHTS)
+        m_sh_sw, _ = router.edge_cost_components(sheridan_sidewalk, router.DEFAULT_WEIGHTS)
+        m_120_sw, _ = router.edge_cost_components(hw120_sidewalk, router.DEFAULT_WEIGHTS)
+        m_mid_sw, _ = router.edge_cost_components(midway_sidewalk, router.DEFAULT_WEIGHTS)
+
+        self.assertLess(m_midway, m_sheridan * 0.25)
+        self.assertLess(m_mid_sw, m_sh_sw * 0.5)
+        self.assertLess(m_sh_sw, m_sheridan)
+        self.assertGreater(m_120_sw, m_sh_sw)
+
+        self.assertEqual(router.compute_edge_quality(midway_lane)[0], "fair")
+        self.assertEqual(router.compute_edge_quality(sheridan_lane)[0], "poor")
+        self.assertEqual(router.compute_edge_quality(sheridan_sidewalk)[0], "caution")
+        self.assertEqual(router.compute_edge_quality(midway_sidewalk)[0], "fair")
+
+        # Crossings: 2x major intersection > 1x major road > minor street even when signalized
+        _, minor_cost = router.edge_cost_components(
+            {"length": 15.0, "type": "crossing_safe", "way_id": 10, "crossing_major_roads": 0, "speed_mph": 25},
+            router.DEFAULT_WEIGHTS,
+        )
+        _, major1_cost = router.edge_cost_components(
+            {"length": 15.0, "type": "crossing_safe", "way_id": 11, "crossing_major_roads": 1, "speed_mph": 45},
+            router.DEFAULT_WEIGHTS,
+        )
+        _, major2_cost = router.edge_cost_components(
+            {"length": 15.0, "type": "crossing_safe", "way_id": 12, "crossing_major_roads": 2, "speed_mph": 50},
+            router.DEFAULT_WEIGHTS,
+        )
+        self.assertGreater(major1_cost, minor_cost * 10.0)
+        self.assertGreater(major2_cost, major1_cost * 1.5)
+        self.assertEqual(router.compute_crossing_quality("stop_light", 0, 25)[0], "good")
+        self.assertEqual(router.compute_crossing_quality("stop_light", 1, 45)[0], "caution")
+        self.assertEqual(router.compute_crossing_quality("stop_light", 2, 50)[0], "poor")
+        self.assertEqual(router.compute_crossing_quality("bike_signal", 0, 25)[0], "great")
+
 
 if __name__ == "__main__":
     unittest.main()

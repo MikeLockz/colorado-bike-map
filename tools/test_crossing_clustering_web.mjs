@@ -192,7 +192,20 @@ test('quantizeZoom floors zoom steps so fractional zooms never under-cluster', (
     assert.equal(CC.quantizeZoom(18.0), 18.0);
 });
 
-test('index.html and app.js wire CrossingClustering and live zoom updates cleanly', () => {
+test('cluster severity picks worst intersection severity and aggregates road names & speed', () => {
+    const members = [
+        { ...makeControl(501, 0, 0, 'stop_light'), severity: 'fair', major_road_count: 1, max_speed_mph: 35, road_names: ['East Midway Boulevard'] },
+        { ...makeControl(502, 8, 4, 'stop_light'), severity: 'poor', major_road_count: 2, max_speed_mph: 50, road_names: ['Sheridan Boulevard', 'West 120th Avenue'] }
+    ];
+    const cluster = CC.clusterCrossings(members, 15)[0];
+    assert.equal(cluster.severity, 'poor');
+    assert.equal(cluster.quality_color, '#ff1744');
+    assert.equal(cluster.major_road_count, 2);
+    assert.equal(cluster.max_speed_mph, 50);
+    assert.deepEqual([...cluster.road_names], ['East Midway Boulevard', 'Sheridan Boulevard', 'West 120th Avenue']);
+});
+
+test('index.html and app.js wire CrossingClustering cleanly without signal count badges', () => {
     const clusterScriptPos = htmlSource.indexOf('crossingClustering.js');
     const appScriptPos = htmlSource.indexOf('app.js');
     assert.ok(clusterScriptPos > 0, 'index.html should include crossingClustering.js');
@@ -200,5 +213,7 @@ test('index.html and app.js wire CrossingClustering and live zoom updates cleanl
     assert.ok(appSource.includes('map.on("zoom", () => renderActiveCrossingsForCurrentZoom())'));
     assert.ok(appSource.includes('map.on("zoomend", () => renderActiveCrossingsForCurrentZoom())'));
     assert.ok(appSource.includes('activeCrossingMarkers.forEach(marker =>'));
-    assert.ok(appSource.includes('crossing-cluster-badge'));
+    assert.ok(!appSource.includes('crossing-cluster-badge'), 'intersection icons should not render numeric count badges');
+    assert.ok(appSource.includes('resolveCrossingSeverityMeta'));
+    assert.ok(appSource.includes('resolveSegmentQuality'));
 });

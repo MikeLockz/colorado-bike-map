@@ -123,6 +123,119 @@ pub fn parse_lanes_strict(tags: &HashMap<String, String>) -> (i32, bool) {
     (lanes, has_explicit)
 }
 
+pub fn parse_maxspeed_mph(tags: &HashMap<String, String>) -> u8 {
+    let raw = tag(tags, "maxspeed").trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return 0;
+    }
+    let is_kph = raw.contains("km/h") || raw.contains("kph") || raw.contains("kmh");
+    let mut num_str = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() || (ch == '.' && !num_str.is_empty() && !num_str.contains('.')) {
+            num_str.push(ch);
+        } else if !num_str.is_empty() {
+            break;
+        }
+    }
+    let Ok(val) = num_str.parse::<f64>() else {
+        return 0;
+    };
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let mph = if is_kph {
+        (val * 0.621_371).round()
+    } else {
+        val.round()
+    };
+    if !(5.0..=80.0).contains(&mph) {
+        return 0;
+    }
+    mph as u8
+}
+
+pub fn effective_roadway_speed_mph(tags: &HashMap<String, String>) -> u8 {
+    let explicit = parse_maxspeed_mph(tags);
+    if explicit > 0 {
+        return explicit;
+    }
+    let highway = tag(tags, "highway").trim().to_ascii_lowercase();
+    match highway.as_str() {
+        "primary" | "primary_link" => 40,
+        "secondary" | "secondary_link" => 35,
+        "tertiary" | "tertiary_link" => 30,
+        "unclassified" | "residential" | "living_street" | "service" => 25,
+        _ => 0,
+    }
+}
+
+/// Normalize a road name to its corridor root so "East 120th Avenue" and "West 120th Avenue"
+/// or "Sheridan Boulevard" and "Sheridan Parkway" collapse to one corridor, while
+/// "Sheridan Boulevard" + "West 120th Avenue" stay distinct.
+pub fn normalize_road_corridor_name(name: &str) -> String {
+    let tokens: Vec<String> = name
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let is_dir = |t: &str| {
+        matches!(
+            t,
+            "n" | "s" | "e" | "w" | "north" | "south" | "east" | "west"
+        )
+    };
+    let is_suffix = |t: &str| {
+        matches!(
+            t,
+            "st" | "street"
+                | "ave"
+                | "avenue"
+                | "blvd"
+                | "boulevard"
+                | "rd"
+                | "road"
+                | "pkwy"
+                | "parkway"
+                | "dr"
+                | "drive"
+                | "ln"
+                | "lane"
+                | "way"
+                | "ct"
+                | "court"
+                | "cir"
+                | "circle"
+                | "pl"
+                | "place"
+                | "trl"
+                | "trail"
+                | "hwy"
+                | "highway"
+                | "n"
+                | "s"
+                | "e"
+                | "w"
+                | "north"
+                | "south"
+                | "east"
+                | "west"
+        )
+    };
+    let mut start = 0usize;
+    while start + 1 < tokens.len() && is_dir(&tokens[start]) {
+        start += 1;
+    }
+    let mut end = tokens.len();
+    while end > start + 1 && is_suffix(&tokens[end - 1]) {
+        end -= 1;
+    }
+    tokens[start..end].join(" ")
+}
+
 /// Exact port of Python's `compute_is_major_from_tags`.
 pub fn compute_is_major_from_tags(tags: &HashMap<String, String>) -> bool {
     if tags.is_empty() {

@@ -304,6 +304,8 @@ struct MapLibreMapView: UIViewRepresentable {
     let pendingHomeCoordinate: CLLocationCoordinate2D?
     let userCoordinate: CLLocationCoordinate2D?
     let routeCoordinatePaths: [[CLLocationCoordinate2D]]
+    var styledRoutePolylines: [StyledRoutePolyline] = []
+    var routeIntersectionMarkers: [RouteIntersectionMarker] = []
     let waypoints: [RouteWaypoint]
     let showOfficialRoutes: Bool
     let isSelectingHomeLocation: Bool
@@ -408,6 +410,7 @@ struct MapLibreMapView: UIViewRepresentable {
         private var lastPinSignature: String?
         private var pinAnnotations: [MapLibrePinAnnotation] = []
         private var lastRouteOverlaySignature: String?
+        private var lastCrossingSignature: String?
         private var lastWaypointSignature: String?
         private var lastUserCoordSignature: String?
 
@@ -415,6 +418,8 @@ struct MapLibreMapView: UIViewRepresentable {
         private static let routeCasingLayerID = "cbm-active-route-casing-layer"
         private static let routeSourceID = "cbm-active-route-source"
         private static let routeLayerID = "cbm-active-route-layer"
+        private static let crossingSourceID = "cbm-route-crossings-source"
+        private static let crossingLayerID = "cbm-route-crossings-layer"
         private static let historySourceID = "cbm-history-route-source"
         private static let historyLayerID = "cbm-history-route-layer"
         private static let historyDotSourceID = "cbm-history-dot-source"
@@ -717,11 +722,32 @@ struct MapLibreMapView: UIViewRepresentable {
             let routeSrc = ensureSource(Self.routeSourceID)
             if style.layer(withIdentifier: Self.routeLayerID) == nil {
                 let layer = MLNLineStyleLayer(identifier: Self.routeLayerID, source: routeSrc)
-                layer.lineColor = NSExpression(forConstantValue: UIColor(Color.primaryMint))
+                let colorStops: [NSExpression: NSExpression] = [
+                    NSExpression(forConstantValue: RouteQualityTier.great.rawValue): NSExpression(forConstantValue: RouteQualityTier.great.uiColor),
+                    NSExpression(forConstantValue: RouteQualityTier.good.rawValue): NSExpression(forConstantValue: RouteQualityTier.good.uiColor),
+                    NSExpression(forConstantValue: RouteQualityTier.fair.rawValue): NSExpression(forConstantValue: RouteQualityTier.fair.uiColor),
+                    NSExpression(forConstantValue: RouteQualityTier.caution.rawValue): NSExpression(forConstantValue: RouteQualityTier.caution.uiColor),
+                    NSExpression(forConstantValue: RouteQualityTier.poor.rawValue): NSExpression(forConstantValue: RouteQualityTier.poor.uiColor),
+                ]
+                layer.lineColor = NSExpression(
+                    forMLNMatchingKey: NSExpression(forKeyPath: "quality"),
+                    in: colorStops,
+                    default: NSExpression(forConstantValue: UIColor(Color.primaryMint))
+                )
                 layer.lineWidth = NSExpression(forConstantValue: 6.5)
                 layer.lineOpacity = NSExpression(forConstantValue: 0.96)
                 layer.lineCap = NSExpression(forConstantValue: "round")
                 layer.lineJoin = NSExpression(forConstantValue: "round")
+                style.addLayer(layer)
+            }
+
+            let crossingSrc = ensureSource(Self.crossingSourceID)
+            if style.layer(withIdentifier: Self.crossingLayerID) == nil {
+                registerCrossingBadgeImages(in: style)
+                let layer = MLNSymbolStyleLayer(identifier: Self.crossingLayerID, source: crossingSrc)
+                layer.iconImageName = NSExpression(forKeyPath: "icon")
+                layer.iconAllowsOverlap = NSExpression(forConstantValue: true)
+                layer.iconIgnoresPlacement = NSExpression(forConstantValue: true)
                 style.addLayer(layer)
             }
 
@@ -781,15 +807,26 @@ struct MapLibreMapView: UIViewRepresentable {
             if routeSig != lastRouteOverlaySignature {
                 lastRouteOverlaySignature = routeSig
 
-                var routeShapes: [MLNPolylineFeature] = []
+                var casingShapes: [MLNPolylineFeature] = []
                 for path in parent.routeCoordinatePaths where path.count >= 2 {
                     var mutable = path
-                    routeShapes.append(MLNPolylineFeature(coordinates: &mutable, count: UInt(mutable.count)))
+                    casingShapes.append(MLNPolylineFeature(coordinates: &mutable, count: UInt(mutable.count)))
                 }
 
-                let routeCollection = MLNShapeCollectionFeature(shapes: routeShapes)
-                (style.source(withIdentifier: Self.routeCasingSourceID) as? MLNShapeSource)?.shape = routeCollection
-                (style.source(withIdentifier: Self.routeSourceID) as? MLNShapeSource)?.shape = routeCollection
+                var coloredRouteShapes: [MLNPolylineFeature] = []
+                if !parent.styledRoutePolylines.isEmpty {
+                    for styled in parent.styledRoutePolylines where styled.coordinates.count >= 2 {
+                        var mutable = styled.coordinates
+                        let feature = MLNPolylineFeature(coordinates: &mutable, count: UInt(mutable.count))
+                        feature.attributes = ["quality": styled.quality.rawValue]
+                        coloredRouteShapes.append(feature)
+                    }
+                } else {
+                    coloredRouteShapes = casingShapes
+                }
+
+                (style.source(withIdentifier: Self.routeCasingSourceID) as? MLNShapeSource)?.shape = MLNShapeCollectionFeature(shapes: casingShapes)
+                (style.source(withIdentifier: Self.routeSourceID) as? MLNShapeSource)?.shape = MLNShapeCollectionFeature(shapes: coloredRouteShapes)
 
                 var historyLineShapes: [MLNPolylineFeature] = []
                 var historyDotShapes: [MLNPointFeature] = []
@@ -806,6 +843,22 @@ struct MapLibreMapView: UIViewRepresentable {
                 }
                 (style.source(withIdentifier: Self.historySourceID) as? MLNShapeSource)?.shape = MLNShapeCollectionFeature(shapes: historyLineShapes)
                 (style.source(withIdentifier: Self.historyDotSourceID) as? MLNShapeSource)?.shape = MLNShapeCollectionFeature(shapes: historyDotShapes)
+            }
+
+            // Update single colored controlled-intersection icons along the active route
+            let crossingSig = parent.routeIntersectionMarkers
+                .map { "\($0.id):\($0.crossingType):\($0.quality.rawValue)" }
+                .joined(separator: "|")
+            if crossingSig != lastCrossingSignature {
+                lastCrossingSignature = crossingSig
+                var crossingShapes: [MLNPointFeature] = []
+                for marker in parent.routeIntersectionMarkers {
+                    let pt = MLNPointFeature()
+                    pt.coordinate = marker.coordinate
+                    pt.attributes = ["icon": Self.crossingBadgeImageName(type: marker.crossingType, quality: marker.quality)]
+                    crossingShapes.append(pt)
+                }
+                (style.source(withIdentifier: Self.crossingSourceID) as? MLNShapeSource)?.shape = MLNShapeCollectionFeature(shapes: crossingShapes)
             }
 
             // Waypoints are rendered as interactive draggable MLNPointAnnotations; keep the circle layer empty.
@@ -889,7 +942,61 @@ struct MapLibreMapView: UIViewRepresentable {
             return list
         }
 
+        private static func crossingBadgeImageName(type: String, quality: RouteQualityTier) -> String {
+            let normalizedType = (type == "bike_signal" || type == "crosswalk") ? type : "stop_light"
+            return "cbm-crossing-\(normalizedType)-\(quality.rawValue)"
+        }
+
+        private func registerCrossingBadgeImages(in style: MLNStyle) {
+            let types: [(String, String)] = [
+                ("stop_light", "lightbulb.fill"),
+                ("bike_signal", "bicycle"),
+                ("crosswalk", "figure.walk")
+            ]
+            let size = CGSize(width: 24, height: 24)
+            let renderer = UIGraphicsImageRenderer(size: size)
+
+            for (typeKey, fallbackSymbol) in types {
+                let symbolName = typeKey == "stop_light"
+                    ? (UIImage(systemName: "trafficlight.fill") != nil ? "trafficlight.fill" : fallbackSymbol)
+                    : fallbackSymbol
+                for tier in RouteQualityTier.allCases {
+                    let imgName = Self.crossingBadgeImageName(type: typeKey, quality: tier)
+                    if style.image(forName: imgName) != nil { continue }
+                    let badge = renderer.image { ctx in
+                        let rect = CGRect(origin: .zero, size: size).insetBy(dx: 1.5, dy: 1.5)
+                        let path = UIBezierPath(ovalIn: rect)
+                        tier.uiColor.setFill()
+                        path.fill()
+                        UIColor.white.setStroke()
+                        path.lineWidth = 2.0
+                        path.stroke()
+
+                        let glyphTint: UIColor = tier.isLightColor
+                            ? UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
+                            : .white
+                        let cfg = UIImage.SymbolConfiguration(pointSize: 10.5, weight: .bold)
+                        if let glyph = UIImage(systemName: symbolName, withConfiguration: cfg)?
+                            .withTintColor(glyphTint, renderingMode: .alwaysOriginal) {
+                            let gSize = glyph.size
+                            let drawRect = CGRect(
+                                x: (size.width - gSize.width) * 0.5,
+                                y: (size.height - gSize.height) * 0.5,
+                                width: gSize.width,
+                                height: gSize.height
+                            )
+                            glyph.draw(in: drawRect)
+                        }
+                    }
+                    style.setImage(badge, forName: imgName)
+                }
+            }
+        }
+
         private func routeOverlaySignature() -> String {
+            let styledSig = parent.styledRoutePolylines.map { poly in
+                "\(poly.quality.rawValue):\(poly.coordinates.count)"
+            }.joined(separator: ",")
             let routes = parent.routeCoordinatePaths.map { path in
                 let first = path.first.map { "\(rounded($0.latitude)),\(rounded($0.longitude))" } ?? ""
                 let mid = path.isEmpty ? "" : "\(rounded(path[path.count / 2].latitude)),\(rounded(path[path.count / 2].longitude))"
@@ -906,7 +1013,7 @@ struct MapLibreMapView: UIViewRepresentable {
                 let last = "\(rounded(history[history.count - 1].latitude)),\(rounded(history[history.count - 1].longitude))"
                 historySig = "\(history.count):\(first):\(mid):\(last)"
             }
-            return "\(routes)|\(historySig)"
+            return "\(routes)|\(styledSig)|\(historySig)"
         }
 
         private func rounded(_ value: CLLocationDegrees) -> String {

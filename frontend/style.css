@@ -834,6 +834,11 @@ input[type="range"]::-webkit-slider-thumb:hover {
     display: inline-block;
 }
 
+.legend-color.quality-great { background-color: #00e676; }
+.legend-color.quality-good { background-color: #84cc16; }
+.legend-color.quality-fair { background-color: #facc15; }
+.legend-color.quality-caution { background-color: #ff7a00; }
+.legend-color.quality-poor { background-color: #ff1744; }
 .legend-color.separated { background-color: var(--color-separated); }
 .legend-color.residential { background-color: var(--color-residential); }
 .legend-color.sharrow { background-color: var(--color-sharrow); }
