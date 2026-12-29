@@ -349,6 +349,8 @@ class _OsmEdge:
         "cycleway_both",
         "bicycle",
         "osm_width_m",
+        "has_right_turn_fwd",
+        "has_right_turn_bwd",
         "u",
         "v",
         "node_ids",
@@ -377,6 +379,8 @@ class _OsmEdge:
         cycleway_both: str = "",
         bicycle: str = "",
         osm_width_m: float | None = None,
+        has_right_turn_fwd: bool = False,
+        has_right_turn_bwd: bool = False,
     ):
         self.edge_id = edge_id
         self.way_id = way_id
@@ -397,6 +401,8 @@ class _OsmEdge:
         self.cycleway_both = cycleway_both
         self.bicycle = bicycle
         self.osm_width_m = osm_width_m
+        self.has_right_turn_fwd = has_right_turn_fwd
+        self.has_right_turn_bwd = has_right_turn_bwd
         self.u = node_ids[0]
         self.v = node_ids[-1]
         self.node_ids = node_ids
@@ -485,10 +491,15 @@ class _OsmWayGraph:
                     )
                 else:
                     osm_w_m = parse_osm_width_m(tags.get("width"))
+                tl_fwd = str(tags.get("turn:lanes:forward") or (tags.get("turn:lanes") if oneway else "") or "").lower()
+                tl_bwd = str(tags.get("turn:lanes:backward") or "").lower()
+                has_rt_fwd = "right" in tl_fwd.split("|")[-1] if tl_fwd else False
+                has_rt_bwd = "right" in tl_bwd.split("|")[-1] if tl_bwd else False
                 if ow_raw == "-1":
                     # Normalize reverse oneway so u -> v always matches traffic direction
                     raw_nds = list(reversed(raw_nds))
                     cw_l, cw_r = cw_r, cw_l
+                    has_rt_fwd, has_rt_bwd = has_rt_bwd, has_rt_fwd
                 layer = _parse_osm_layer(tags)
                 kept_ways.append((
                     wid if wid is not None else len(kept_ways),
@@ -503,6 +514,8 @@ class _OsmWayGraph:
                     cw_b,
                     bike_tag,
                     osm_w_m,
+                    has_rt_fwd,
+                    has_rt_bwd,
                     raw_nds,
                 ))
                 self.raw_ways_kept += 1
@@ -512,11 +525,11 @@ class _OsmWayGraph:
             return
 
         node_ref_count: Counter = Counter()
-        for _wid, _wclass, _hw, _fw, _ow, _layer, _cw, _cwl, _cwr, _cwb, _bike, _owm, nds in kept_ways:
+        for _wid, _wclass, _hw, _fw, _ow, _layer, _cw, _cwl, _cwr, _cwb, _bike, _owm, _rtf, _rtb, nds in kept_ways:
             for nid in nds:
                 node_ref_count[nid] += 1
 
-        for wid, wclass, hw, fw, oneway, layer, cw, cw_l, cw_r, cw_b, bike_tag, osm_w_m, nds in kept_ways:
+        for wid, wclass, hw, fw, oneway, layer, cw, cw_l, cw_r, cw_b, bike_tag, osm_w_m, has_rt_fwd, has_rt_bwd, nds in kept_ways:
             n_len = len(nds)
             split_indices = [0]
             for idx in range(1, n_len - 1):
@@ -548,6 +561,8 @@ class _OsmWayGraph:
                     cycleway_both=cw_b,
                     bicycle=bike_tag,
                     osm_width_m=osm_w_m,
+                    has_right_turn_fwd=has_rt_fwd,
+                    has_right_turn_bwd=has_rt_bwd,
                 )
                 self.edges.append(edge)
                 self.node_edges[edge.u].append(eid)
@@ -1140,7 +1155,7 @@ def _fallback_layer(props: dict) -> int:
 def _compute_claim_side_hint(
     edge: _OsmEdge,
     run_samples: list[tuple[float, float, float, float, float]],
-    min_offset_m: float = 1.8,
+    min_offset_m: float = 0.85,
 ) -> str:
     """Return 'right', 'left', or '' based on where a GIS run sits laterally relative to ``edge``."""
     if edge.way_class != "road" or not run_samples:
@@ -1171,10 +1186,13 @@ def _compute_claim_side_hint(
         signed_offsets.append(ox * ety + oy * (-etx))
     if not signed_offsets:
         return ""
-    mean_off = sum(signed_offsets) / len(signed_offsets)
-    if mean_off >= min_offset_m:
+    n_off = len(signed_offsets)
+    mean_off = sum(signed_offsets) / n_off
+    pos_frac = sum(1 for v in signed_offsets if v > 0.15) / n_off
+    neg_frac = sum(1 for v in signed_offsets if v < -0.15) / n_off
+    if mean_off >= min_offset_m and pos_frac >= 0.75:
         return "right"
-    if mean_off <= -min_offset_m:
+    if mean_off <= -min_offset_m and neg_frac >= 0.75:
         return "left"
     return ""
 
@@ -1229,10 +1247,17 @@ def _enrich_onroad_display_props(
             else:
                 lane_side = "right"
         else:
+            is_surveyed_city_gis = str(props.get("source_region") or "").strip().lower() == "boulder"
             if has_l and not has_r and not has_b and not has_any:
-                lane_side = "left"
+                if is_surveyed_city_gis and gis_side_hints == {"right"}:
+                    lane_side = "right"
+                else:
+                    lane_side = "left"
             elif has_r and not has_l and not has_b and not has_any:
-                lane_side = "right"
+                if is_surveyed_city_gis and gis_side_hints == {"left"}:
+                    lane_side = "left"
+                else:
+                    lane_side = "right"
             elif not (has_l or has_r or has_b or has_any) and gis_side_hints == {"left"}:
                 lane_side = "left"
             elif not (has_l or has_r or has_b or has_any) and gis_side_hints == {"right"}:
@@ -1244,6 +1269,17 @@ def _enrich_onroad_display_props(
     props["lane_side"] = lane_side
     props["road_class"] = edge.road_class
     props["is_oneway"] = bool(edge.oneway)
+    # Interior bike lane next to a right-turn car lane (e.g. 13th St SB approaching Spruce):
+    # keep it interior to the right-turn pocket instead of snapping to the outer curb.
+    if (
+        subtype == "lane"
+        and str(props.get("source_region") or "").strip().lower() == "boulder"
+        and (
+            (lane_side == "left" and edge.has_right_turn_bwd)
+            or (lane_side == "right" and edge.has_right_turn_fwd)
+        )
+    ):
+        props["interior_lane_offset_m"] = 2.0
     return props
 
 
@@ -1889,6 +1925,13 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                     (ls == "right" and edge.cycleway_left in _SHARROW_CYCLEWAY_VALUES)
                     or (ls == "left" and edge.cycleway_right in _SHARROW_CYCLEWAY_VALUES)
                     or (edge.cycleway in _SHARROW_CYCLEWAY_VALUES)
+                    or (
+                        str(p.get("source_region") or "").strip().lower() == "boulder"
+                        and (
+                            edge.cycleway_left in _SHARROW_CYCLEWAY_VALUES
+                            or edge.cycleway_right in _SHARROW_CYCLEWAY_VALUES
+                        )
+                    )
                 )
                 if not opp_has_sharrow:
                     continue
@@ -3252,8 +3295,58 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
     used_full: list[bool] = [False] * len(full_spans)
     conflated_features: list[dict] = []
 
-    def _emit_osm_feature(coords: list[list[float]], props: dict, minzoom: int) -> None:
+    def _node_touches_car_road(nid: int | None) -> bool:
+        if nid is None:
+            return False
+        return any(osm.edges[oe].way_class == "road" for oe in osm.node_edges.get(nid, ()))
+
+    def _trim_separate_cycleway_dogleg(
+        pts: list[list[float]],
+        start_nid: int | None,
+        end_nid: int | None,
+    ) -> list[list[float]]:
+        """Drop short routing-connector doglegs (20-85 deg, <=15 m) where an OSM separate
+        cycleway bends diagonally to snap to a car street centerline node (e.g. 13th & Spruce)."""
+        out = list(pts)
+        # Trim start routing hook if start node sits on a car street
+        if len(out) >= 3 and _node_touches_car_road(start_nid):
+            p0, p1, p2 = out[0], out[1], out[2]
+            sx = scale_x(0.5 * (p0[1] + p1[1]))
+            dx_t, dy_t = (p0[0] - p1[0]) * sx, (p0[1] - p1[1]) * 110540.0
+            dx_p, dy_p = (p1[0] - p2[0]) * sx, (p1[1] - p2[1]) * 110540.0
+            lt, lp = math.hypot(dx_t, dy_t), math.hypot(dx_p, dy_p)
+            if 1.0 <= lt <= 15.0 and lp >= 4.0:
+                cos_a = max(-1.0, min(1.0, (dx_t * dx_p + dy_t * dy_p) / (lt * lp)))
+                bend = math.degrees(math.acos(cos_a))
+                if 20.0 <= bend <= 85.0:
+                    out = out[1:]
+                    stats["separate_cycleway_doglegs_trimmed"] += 1
+        # Trim end routing hook if end node sits on a car street
+        if len(out) >= 3 and _node_touches_car_road(end_nid):
+            p0, p1, p2 = out[-1], out[-2], out[-3]
+            sx = scale_x(0.5 * (p0[1] + p1[1]))
+            dx_t, dy_t = (p0[0] - p1[0]) * sx, (p0[1] - p1[1]) * 110540.0
+            dx_p, dy_p = (p1[0] - p2[0]) * sx, (p1[1] - p2[1]) * 110540.0
+            lt, lp = math.hypot(dx_t, dy_t), math.hypot(dx_p, dy_p)
+            if 1.0 <= lt <= 15.0 and lp >= 4.0:
+                cos_a = max(-1.0, min(1.0, (dx_t * dx_p + dy_t * dy_p) / (lt * lp)))
+                bend = math.degrees(math.acos(cos_a))
+                if 20.0 <= bend <= 85.0:
+                    out = out[:-1]
+                    stats["separate_cycleway_doglegs_trimmed"] += 1
+        return out
+
+    def _emit_osm_feature(
+        coords: list[list[float]],
+        props: dict,
+        minzoom: int,
+        *,
+        start_nid: int | None = None,
+        end_nid: int | None = None,
+    ) -> None:
         cleaned, _n_hp = gis_hygiene.unfold_hairpins_and_dedupe_vertices(coords)
+        if props.get("separate_cycleway") and len(cleaned) >= 3:
+            cleaned = _trim_separate_cycleway_dogleg(cleaned, start_nid, end_nid)
         if len(cleaned) < 2 or polyline_length_m(cleaned) < 0.5:
             return
         conflated_features.append({
@@ -3281,6 +3374,8 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                     continue
                 used_full[start_idx] = True
                 chain_coords = list(e0.coords)
+                chain_start_nid = e0.u
+                chain_end_nid = e0.v
                 visited_nodes = {e0.u, e0.v}
                 chain_len = e0.length_m
                 cur_idx = start_idx
@@ -3294,10 +3389,17 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                     used_full[nxt_idx] = True
                     chain_coords.extend(en.coords[1:])
                     visited_nodes.add(en.v)
+                    chain_end_nid = en.v
                     chain_len += en.length_m
                     cur_idx = nxt_idx
                     stats["coalesced_osm_edges"] += 1
-                _emit_osm_feature(chain_coords, sp0["props"], sp0["minzoom"])
+                _emit_osm_feature(
+                    chain_coords,
+                    sp0["props"],
+                    sp0["minzoom"],
+                    start_nid=chain_start_nid,
+                    end_nid=chain_end_nid,
+                )
                 continue
 
             u_m = e0.u in mergeable_node
@@ -3308,10 +3410,12 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             used_full[start_idx] = True
             if u_m and not v_m:
                 chain_coords = list(reversed(e0.coords))
+                chain_start_nid = e0.v
                 cur_node = e0.u
                 visited_nodes = {e0.v, e0.u}
             else:
                 chain_coords = list(e0.coords)
+                chain_start_nid = e0.u
                 cur_node = e0.v
                 visited_nodes = {e0.u, e0.v}
             chain_len = e0.length_m
@@ -3337,7 +3441,13 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 cur_idx = nxt_idx
                 stats["coalesced_osm_edges"] += 1
 
-            _emit_osm_feature(chain_coords, sp0["props"], sp0["minzoom"])
+            _emit_osm_feature(
+                chain_coords,
+                sp0["props"],
+                sp0["minzoom"],
+                start_nid=chain_start_nid,
+                end_nid=cur_node,
+            )
 
     for sp in partial_spans:
         edge = osm.edges[sp["edge_id"]]

@@ -137,10 +137,6 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         raise RuntimeError("No visible bike route features available to compile into PMTiles.")
 
     pavement_features = load_pavement_features(pavement_path) if pavement_path else []
-    curb_stats: dict = {}
-    if pavement_features:
-        valid_features, curb_stats = prepare_curb_snapped_bike_features(valid_features, pavement_features)
-
     marking_features: list[dict] = []
     marking_stats: dict = {}
     if enable_markings and pavement_features:
@@ -148,6 +144,14 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             pavement_features,
             osm_paths=cfg.get("osm_paths"),
             osm_data=cfg.get("osm_data"),
+        )
+
+    curb_stats: dict = {}
+    if pavement_features:
+        valid_features, curb_stats = prepare_curb_snapped_bike_features(
+            valid_features,
+            pavement_features,
+            marking_features=marking_features,
         )
 
     compile_fc = {"type": "FeatureCollection", "features": valid_features}

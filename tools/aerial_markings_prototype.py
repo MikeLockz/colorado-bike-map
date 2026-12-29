@@ -390,7 +390,7 @@ def extract_green_bike_features(
     green_clean = binary_open(green_raw, 1)
     green_clean = binary_close(green_clean, 1)
 
-    comps = connected_components(green_clean, min_pixels=20)
+    comps = connected_components(green_clean, min_pixels=14)
 
     dash_candidates: list[dict] = []
     large_patches: list[dict] = []
@@ -400,8 +400,9 @@ def extract_green_bike_features(
         len_m = c["length_px"] * m_per_px
         wid_m = c["width_px"] * m_per_px
 
-        # Compact green dash block (typical bike zebra crossing dash: ~0.6m x 1.2-2.2m)
-        if 0.28 <= area_m2 <= 3.6 and 0.55 <= len_m <= 3.4 and 0.30 <= wid_m <= 2.1:
+        # Compact green dash block (typical bike zebra crossing dash: ~0.5-0.8m x 1.0-2.2m;
+        # slightly relaxed lower bound preserves shadowed dashes while >=3 collinear dash RANSAC prevents noise)
+        if 0.14 <= area_m2 <= 3.6 and 0.45 <= len_m <= 3.4 and 0.25 <= wid_m <= 2.1:
             dash_candidates.append(c)
         elif area_m2 > 3.6:
             large_patches.append(c)
@@ -410,8 +411,8 @@ def extract_green_bike_features(
     used_dash = [False] * len(dash_candidates)
     bike_crossings: list[dict] = []
 
-    # Graph adjacency: two green dashes belong to the same crossing if center-to-center distance
-    # is 1.0-4.2 m and they align along a common crossing line.
+    # Graph adjacency: two green dashes belong to the same crossing (or adjacent parallel crossing
+    # to be peeled by RANSAC below) if center-to-center distance is 0.9-4.8 m.
     n_d = len(dash_candidates)
     adj: list[list[int]] = [[] for _ in range(n_d)]
     for i in range(n_d):
@@ -419,7 +420,7 @@ def extract_green_bike_features(
         for j in range(i + 1, n_d):
             cj = dash_candidates[j]
             dist_m = math.hypot(ci["cx"] - cj["cx"], ci["cy"] - cj["cy"]) * m_per_px
-            if 0.9 <= dist_m <= 4.4:
+            if 0.9 <= dist_m <= 4.8:
                 adj[i].append(j)
                 adj[j].append(i)
 
@@ -441,23 +442,8 @@ def extract_green_bike_features(
         if len(cluster_idx) < 3:
             continue
 
-        # Fit a principal axis through cluster centroids; verify linearity (high aspect & low lateral scatter)
-        cxs = np.array([dash_candidates[k]["cx"] for k in cluster_idx], dtype=np.float32)
-        cys = np.array([dash_candidates[k]["cy"] for k in cluster_idx], dtype=np.float32)
-        mx, my = float(cxs.mean()), float(cys.mean())
-        dx, dy = cxs - mx, cys - my
-        ang = 0.5 * math.atan2(2.0 * float((dx * dy).mean()), float((dx * dx).mean()) - float((dy * dy).mean()))
-        ca, sa = math.cos(ang), math.sin(ang)
-        proj_u = dx * ca + dy * sa
-        proj_v = -dx * sa + dy * ca
-        span_m = float(proj_u.max() - proj_u.min()) * m_per_px
-        lat_std_m = float(proj_v.std()) * m_per_px
-        if span_m < 4.0 or lat_std_m > 1.35:
-            # Might be a cluster of corners/boxes; keep dashes in large check if needed
-            continue
-
-        # Split if an L-shaped cluster wrapped two perpendicular legs of a protected intersection!
-        # Check if lateral max deviation exceeds 1.8 m -> split via RANSAC-like line peeling
+        # Peel collinear lines via RANSAC so both L-shaped protected intersections AND
+        # parallel dual green crossrides (e.g. contraflow + northbound 13th & Spruce) split cleanly.
         remaining = list(cluster_idx)
         while len(remaining) >= 3:
             # Pick best line defined by pairs in remaining
@@ -488,11 +474,13 @@ def extract_green_bike_features(
             in_pts = [(dash_candidates[k]["cx"], dash_candidates[k]["cy"]) for k in best_inliers]
             mx2 = sum(p[0] for p in in_pts) / len(in_pts)
             my2 = sum(p[1] for p in in_pts) / len(in_pts)
+            lat_devs_m = [abs((p[0] - mx2) * (-uy) + (p[1] - my2) * ux) * m_per_px for p in in_pts]
             ts = sorted(((p[0] - mx2) * ux + (p[1] - my2) * uy, k) for p, k in zip(in_pts, best_inliers))
-            # Check gap continuity along the line
+            # Check gap continuity & lateral tightness along the peeled line
             t_vals = [t for t, _ in ts]
             span_line_m = (t_vals[-1] - t_vals[0]) * m_per_px
-            if span_line_m >= 4.0:
+            max_gap_m = max((t_vals[k + 1] - t_vals[k]) * m_per_px for k in range(len(t_vals) - 1))
+            if span_line_m >= 4.0 and max_gap_m <= 5.5 and (sum(lat_devs_m) / len(lat_devs_m)) <= 0.85:
                 p0 = (mx2 + (t_vals[0] - 6.0) * ux, my2 + (t_vals[0] - 6.0) * uy)
                 p1 = (mx2 + (t_vals[-1] + 6.0) * ux, my2 + (t_vals[-1] + 6.0) * uy)
                 avg_w_m = float(np.median([

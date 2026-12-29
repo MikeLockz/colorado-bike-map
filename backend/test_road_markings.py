@@ -280,6 +280,45 @@ class TestRoadMarkings(unittest.TestCase):
         self.assertEqual(len(cws), 1)
         self.assertEqual(cws[0]["properties"]["width_m"], 2.7)
 
+    def test_turn_arrows_shift_upstream_of_aerial_stop_bar(self):
+        # Eastbound road ending at a 4-way intersection at x=60; aerial stop bar placed right where
+        # the default OSM turn arrow would sit (~x=45.5) -> arrow must shift ~5.5m upstream!
+        osm = {
+            "elements": [
+                _node(1, 0, 0),
+                _node(2, 60, 0),
+                _node(3, 120, 0),
+                _node(4, 60, -40),
+                _node(5, 60, 40),
+                _way(10, [1, 2], {"highway": "secondary", "lanes": "2", "oneway": "yes", "turn:lanes": "left|through"}),
+                _way(11, [2, 3], {"highway": "secondary", "lanes": "2", "oneway": "yes"}),
+                _way(12, [4, 2, 5], {"highway": "secondary", "lanes": "2"}),
+            ]
+        }
+        # Baseline without aerial stop bar
+        base_feats, _ = road_markings.build_road_markings_features([], osm_data=osm, aerial_markings_path=None)
+        base_arrows = [f for f in base_feats if f["properties"]["mark_kind"] == "turn_arrow"]
+        self.assertEqual(len(base_arrows), 2)
+        base_x = (base_arrows[0]["geometry"]["coordinates"][0] - LON0) * M_PER_DEG_LON
+
+        # Place aerial stop bar right on top of base_x
+        sb_lon = round(LON0 + base_x / M_PER_DEG_LON, 6)
+        aerial = {
+            "intersections": [{"id": "inter_sb", "lat": LAT0, "lon": round(LON0 + 60.0 / M_PER_DEG_LON, 6), "radius_m": 25.0}],
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"mark_kind": "stop_bar", "width_m": 0.45},
+                    "geometry": {"type": "LineString", "coordinates": [[sb_lon, LAT0 - 0.00008], [sb_lon, LAT0 + 0.00008]]},
+                }
+            ],
+        }
+        adj_feats, _ = road_markings.build_road_markings_features([], osm_data=osm, aerial_markings_data=aerial)
+        adj_arrows = [f for f in adj_feats if f["properties"]["mark_kind"] == "turn_arrow"]
+        self.assertEqual(len(adj_arrows), 2)
+        adj_x = (adj_arrows[0]["geometry"]["coordinates"][0] - LON0) * M_PER_DEG_LON
+        self.assertLess(adj_x, base_x - 4.0, f"Expected arrow shifted upstream of stop bar: base={base_x}, adj={adj_x}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1214,6 +1214,103 @@ class OsmConflationTests(unittest.TestCase):
         self.assertAlmostEqual(by_cat["lanes"]["width_m"], 1.9, places=2)
         self.assertAlmostEqual(by_cat["paths"]["width_m"], 3.66, places=2)
 
+    def test_complex_intersection_option_a_rules(self):
+        """Surveyed Boulder GIS side override, interior pocket offset, cycleway dogleg trim, and aerial throat clipping."""
+        from tile_pipeline.pavement import prepare_curb_snapped_bike_features
+
+        # 1. Mistagged OSM northbound way (cycleway:right=lane, cycleway:left=shared_lane, turn:lanes:backward=through|right)
+        #    while surveyed Boulder GIS bike lane sits on the LEFT (x = -1.5 m) -> flips to lane_side=left + interior_lane_offset_m
+        #    AND emits companion northbound sharrow on the RIGHT.
+        # 2. Separate contraflow cycleway with a 6m 45-deg routing-connector dogleg into the car road node at (0, 0) -> dogleg trimmed!
+        osm = _make_osm(
+            {
+                1: (0, 0),
+                2: (0, 40),
+                3: (0, -60),
+                4: (-5, -5),
+                5: (-5, -60),
+                6: (-40, 0),
+                7: (40, 0),
+            },
+            [
+                (
+                    10,
+                    [1, 2],
+                    {
+                        "highway": "tertiary",
+                        "name": "13th Street",
+                        "lanes": "3",
+                        "lanes:forward": "1",
+                        "lanes:backward": "2",
+                        "turn:lanes:backward": "through|right",
+                        "cycleway:right": "lane",
+                        "cycleway:left": "shared_lane",
+                    },
+                ),
+                (11, [3, 1], {"highway": "residential", "oneway": "yes", "cycleway": "shared_lane"}),
+                (12, [1, 4, 5], {"highway": "cycleway", "oneway": "yes"}),
+                (13, [7, 1, 6], {"highway": "tertiary", "oneway": "yes", "cycleway": "shared_lane"}),
+            ],
+        )
+        f_lane = _make_feature([(-1.5, 40), (-1.5, 2)], route_category="lanes", facility_type="On-Street Bike Lane", label_name="13th St")
+        f_lane["properties"]["source_region"] = "boulder"
+        f_contra = _make_feature([(-5.0, -5.0), (-5.0, -60.0)], route_category="protected", facility_type="Contra Flow Bike Lane", label_name="13th St")
+        f_contra["properties"]["source_region"] = "boulder"
+        f_spruce = _make_feature([(40, 0), (-40, 0)], route_category="designated", facility_type="Designated Bike Route", label_name="Spruce St")
+        f_spruce["properties"]["source_region"] = "boulder"
+
+        out, stats = osm_conflation.run(
+            {"type": "FeatureCollection", "features": [f_lane, f_contra, f_spruce]},
+            {"osm_data": osm},
+        )
+        self.assertGreaterEqual(stats.get("separate_cycleway_doglegs_trimmed", 0), 1)
+        lanes = [f for f in out["features"] if f["properties"].get("route_category") == "lanes"]
+        self.assertEqual(len(lanes), 1)
+        self.assertEqual(lanes[0]["properties"].get("lane_side"), "left")
+        self.assertAlmostEqual(lanes[0]["properties"].get("interior_lane_offset_m"), 2.0)
+
+        prot = [f for f in out["features"] if f["properties"].get("route_category") == "protected"]
+        self.assertEqual(len(prot), 1)
+        # First vertex (0, 0) routing hook must be trimmed, leaving x ≈ -5 m straight line
+        prot_xs = [(pt[0] - LON0) * M_PER_DEG_LON for pt in prot[0]["geometry"]["coordinates"]]
+        self.assertTrue(all(abs(x - (-5.0)) < 0.5 for x in prot_xs), f"Dogleg not trimmed: {prot_xs}")
+
+        # 3. Aerial intersection throat clips z15+ sharrows & bike lanes cleanly outside crosswalk hull
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        aerial_markings = [
+            {
+                "type": "Feature",
+                "properties": {"mark_kind": "crosswalk", "intersection_id": "test_13_spruce", "aerial_source": "boulder_2024_3in"},
+                "geometry": {"type": "LineString", "coordinates": [_ll(-8, 8), _ll(8, 8)]},
+            },
+            {
+                "type": "Feature",
+                "properties": {"mark_kind": "crosswalk", "intersection_id": "test_13_spruce", "aerial_source": "boulder_2024_3in"},
+                "geometry": {"type": "LineString", "coordinates": [_ll(-8, -8), _ll(8, -8)]},
+            },
+            {
+                "type": "Feature",
+                "properties": {"mark_kind": "bike_crosswalk", "intersection_id": "test_13_spruce", "aerial_source": "boulder_2024_3in"},
+                "geometry": {"type": "LineString", "coordinates": [_ll(-3, 6), _ll(-3, -6)]},
+            },
+        ]
+        snapped, pstats = prepare_curb_snapped_bike_features(out["features"], [], marking_features=aerial_markings)
+        self.assertEqual(pstats.get("aerial_throats_indexed"), 1)
+        self.assertGreaterEqual(pstats.get("aerial_throat_sharrow_clips", 0), 1)
+        # No z15+ Spruce St sharrow vertex should lie inside (-6..6, -6..6) throat interior
+        z15_spruce = [
+            f for f in snapped
+            if f["properties"].get("label_name") == "Spruce St"
+            and (f.get("tippecanoe") or {}).get("minzoom", 12) >= 15
+        ]
+        self.assertEqual(len(z15_spruce), 2)
+        for seg in z15_spruce:
+            for pt in seg["geometry"]["coordinates"]:
+                xm = (pt[0] - LON0) * M_PER_DEG_LON
+                self.assertGreaterEqual(abs(xm), 8.5)
+
 
 if __name__ == "__main__":
     unittest.main()
