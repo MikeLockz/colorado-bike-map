@@ -466,9 +466,10 @@ def extract_green_bike_features(
         # parallel dual green crossrides (e.g. contraflow + northbound 13th & Spruce) split cleanly.
         remaining = list(cluster_idx)
         while len(remaining) >= 3:
-            # Pick best line defined by pairs in remaining
+            # Pick best contiguous collinear run defined by pairs in remaining
             best_inliers: list[int] = []
             best_dir = (1.0, 0.0)
+            best_err = float("inf")
             for a_i in range(len(remaining)):
                 ca_d = dash_candidates[remaining[a_i]]
                 for b_i in range(a_i + 1, len(remaining)):
@@ -479,28 +480,53 @@ def extract_green_bike_features(
                     if L < 20.0:
                         continue
                     ux, uy = vx / L, vy / L
-                    inliers = []
+                    cand_pts: list[tuple[float, float, int]] = []
                     for r_idx in remaining:
                         cr = dash_candidates[r_idx]
                         perp_m = abs((cr["cx"] - ca_d["cx"]) * (-uy) + (cr["cy"] - ca_d["cy"]) * ux) * m_per_px
-                        if perp_m <= 1.15:
-                            inliers.append(r_idx)
-                    if len(inliers) > len(best_inliers):
-                        best_inliers = inliers
+                        if perp_m <= 0.72:
+                            t_r = (cr["cx"] - ca_d["cx"]) * ux + (cr["cy"] - ca_d["cy"]) * uy
+                            cand_pts.append((t_r, perp_m, r_idx))
+                    if len(cand_pts) < 3:
+                        continue
+                    cand_pts.sort(key=lambda item: item[0])
+                    # Extract longest contiguous sub-run with gap <= 5.0 m
+                    runs: list[list[tuple[float, float, int]]] = [[cand_pts[0]]]
+                    for item in cand_pts[1:]:
+                        if (item[0] - runs[-1][-1][0]) * m_per_px <= 5.0:
+                            runs[-1].append(item)
+                        else:
+                            runs.append([item])
+                    sub = max(runs, key=len)
+                    if len(sub) < 3:
+                        continue
+                    mean_err = sum(x[1] for x in sub) / len(sub)
+                    if (len(sub) > len(best_inliers)) or (
+                        len(sub) == len(best_inliers) and mean_err < best_err
+                    ):
+                        best_inliers = [x[2] for x in sub]
                         best_dir = (ux, uy)
+                        best_err = mean_err
             if len(best_inliers) < 3:
                 break
-            ux, uy = best_dir
+            # Refit exact 2D PCA line over peeled inlier centroids
             in_pts = [(dash_candidates[k]["cx"], dash_candidates[k]["cy"]) for k in best_inliers]
             mx2 = sum(p[0] for p in in_pts) / len(in_pts)
             my2 = sum(p[1] for p in in_pts) / len(in_pts)
+            sxx = sum((p[0] - mx2) ** 2 for p in in_pts)
+            sxy = sum((p[0] - mx2) * (p[1] - my2) for p in in_pts)
+            syy = sum((p[1] - my2) ** 2 for p in in_pts)
+            pca_ang = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
+            ux, uy = math.cos(pca_ang), math.sin(pca_ang)
+            if ux * best_dir[0] + uy * best_dir[1] < 0:
+                ux, uy = -ux, -uy
             lat_devs_m = [abs((p[0] - mx2) * (-uy) + (p[1] - my2) * ux) * m_per_px for p in in_pts]
             ts = sorted(((p[0] - mx2) * ux + (p[1] - my2) * uy, k) for p, k in zip(in_pts, best_inliers))
             # Check gap continuity & lateral tightness along the peeled line
             t_vals = [t for t, _ in ts]
             span_line_m = (t_vals[-1] - t_vals[0]) * m_per_px
             max_gap_m = max((t_vals[k + 1] - t_vals[k]) * m_per_px for k in range(len(t_vals) - 1))
-            if span_line_m >= 4.0 and max_gap_m <= 5.5 and (sum(lat_devs_m) / len(lat_devs_m)) <= 0.85:
+            if span_line_m >= 4.0 and max_gap_m <= 5.0 and (sum(lat_devs_m) / len(lat_devs_m)) <= 0.48:
                 p0 = (mx2 + (t_vals[0] - 6.0) * ux, my2 + (t_vals[0] - 6.0) * uy)
                 p1 = (mx2 + (t_vals[-1] + 6.0) * ux, my2 + (t_vals[-1] + 6.0) * uy)
                 avg_w_m = float(np.median([
@@ -702,9 +728,12 @@ def extract_white_markings(
 
     # --- Group crosswalk bars into continental crosswalk lines ---
     # Two bars belong to the same crosswalk if:
-    #   - their major axes are nearly parallel (<= 16°)
-    #   - the vector between their centroids is nearly PERPENDICULAR to their bar axis (within 22°)
-    #   - their spacing is 0.8-2.6 m (or 2x spacing if 1 bar is occluded by a car!)
+    #   - their major axes are nearly parallel (<= 17°)
+    #   - their bar lengths are comparable (ratio >= 0.55)
+    #   - the vector between their centroids steps across the bars (allowing up to ~38° skew for
+    #     skewed intersections where bars are painted parallel to traffic lanes rather than
+    #     perpendicular to the crosswalk centerline!)
+    #   - their spacing is 0.8-3.4 m (covering 2x spacing if 1 bar is occluded by a car!)
     n_b = len(bar_candidates)
     adj: list[list[int]] = [[] for _ in range(n_b)]
     for i in range(n_b):
@@ -713,23 +742,28 @@ def extract_white_markings(
             bj = bar_candidates[j]
             if angle_diff_rad(bi["angle"], bj["angle"]) > math.radians(17.0):
                 continue
+            l_lo = min(bi["length_px"], bj["length_px"])
+            l_hi = max(bi["length_px"], bj["length_px"])
+            if l_hi > 0.0 and (l_lo / l_hi) < 0.55:
+                continue
             dx = bj["cx"] - bi["cx"]
             dy = bj["cy"] - bi["cy"]
             dist_m = math.hypot(dx, dy) * m_per_px
             if not (0.8 <= dist_m <= 3.4):
                 continue
-            # Vector between centroids should be ~perpendicular to bar direction
+            # Vector between centroids steps across bars, allowing up to ~38° skew (tan 38° ≈ 0.78)
             avg_ang = bi["angle"]
             ca, sa = math.cos(avg_ang), math.sin(avg_ang)
             along_bar_m = abs(dx * ca + dy * sa) * m_per_px
             across_bar_m = abs(-dx * sa + dy * ca) * m_per_px
-            if across_bar_m >= 0.8 and along_bar_m <= max(0.95, 0.35 * across_bar_m):
+            if across_bar_m >= 0.75 and along_bar_m <= max(1.10, 0.78 * across_bar_m):
                 adj[i].append(j)
                 adj[j].append(i)
 
     visited = [False] * n_b
     crosswalks: list[dict] = []
     used_as_cw_bar = set()
+    h_cw, w_cw = white_clean.shape
 
     for i in range(n_b):
         if visited[i]:
@@ -748,57 +782,122 @@ def extract_white_markings(
         if len(group) < 3:
             continue
 
-        # Compute mean bar angle & perpendicular crossing axis
-        s2 = sum(math.sin(2.0 * bar_candidates[k]["angle"]) for k in group)
-        c2 = sum(math.cos(2.0 * bar_candidates[k]["angle"]) for k in group)
-        bar_ang = (0.5 * math.atan2(s2, c2)) % math.pi
-        cross_ang = (bar_ang + math.pi * 0.5) % math.pi
-        ux, uy = math.cos(cross_ang), math.sin(cross_ang)
+        # Peel collinear crosswalk runs via bar-centroid RANSAC + exact 2D PCA.
+        # This recovers the TRUE crosswalk centerline angle on skewed intersections (e.g. Pearl St,
+        # Walnut St, 9th & Canyon, Broadway) where zebra bars are parallel to travel lanes rather
+        # than perpendicular to the crosswalk, AND splits bent crosswalks cleanly at the bend.
+        remaining = list(group)
+        while len(remaining) >= 3:
+            best_sub: list[int] = []
+            best_err = float("inf")
+            for a_i in range(len(remaining)):
+                ba = bar_candidates[remaining[a_i]]
+                for b_i in range(a_i + 1, len(remaining)):
+                    bb = bar_candidates[remaining[b_i]]
+                    vx = bb["cx"] - ba["cx"]
+                    vy = bb["cy"] - ba["cy"]
+                    L = math.hypot(vx, vy)
+                    if L < 14.0:
+                        continue
+                    ux_c, uy_c = vx / L, vy / L
+                    cand_ang = math.atan2(uy_c, ux_c) % math.pi
+                    s2_p = math.sin(2.0 * ba["angle"]) + math.sin(2.0 * bb["angle"])
+                    c2_p = math.cos(2.0 * ba["angle"]) + math.cos(2.0 * bb["angle"])
+                    pair_bar_ang = (0.5 * math.atan2(s2_p, c2_p)) % math.pi
+                    if angle_diff_rad(cand_ang, (pair_bar_ang + math.pi * 0.5) % math.pi) > math.radians(38.0):
+                        continue
+                    cand_pts: list[tuple[float, float, int]] = []
+                    for r_idx in remaining:
+                        br = bar_candidates[r_idx]
+                        perp_m = abs((br["cx"] - ba["cx"]) * (-uy_c) + (br["cy"] - ba["cy"]) * ux_c) * m_per_px
+                        if perp_m <= 0.65:
+                            t_r = (br["cx"] - ba["cx"]) * ux_c + (br["cy"] - ba["cy"]) * uy_c
+                            cand_pts.append((t_r, perp_m, r_idx))
+                    if len(cand_pts) < 3:
+                        continue
+                    cand_pts.sort(key=lambda item: item[0])
+                    runs: list[list[tuple[float, float, int]]] = [[cand_pts[0]]]
+                    for item in cand_pts[1:]:
+                        if (item[0] - runs[-1][-1][0]) * m_per_px <= 4.8:
+                            runs[-1].append(item)
+                        else:
+                            runs.append([item])
+                    sub = max(runs, key=len)
+                    if len(sub) < 3:
+                        continue
+                    mean_err = sum(x[1] for x in sub) / len(sub)
+                    if (len(sub) > len(best_sub)) or (len(sub) == len(best_sub) and mean_err < best_err):
+                        best_sub = [x[2] for x in sub]
+                        best_err = mean_err
 
-        cxs = [bar_candidates[k]["cx"] for k in group]
-        cys = [bar_candidates[k]["cy"] for k in group]
-        mx = sum(cxs) / len(cxs)
-        my = sum(cys) / len(cys)
+            if len(best_sub) < 3:
+                break
 
-        # Keep inliers within 1.1 m of the crossing centerline
-        inliers = [
-            k for k in group
-            if abs((bar_candidates[k]["cx"] - mx) * (-uy) + (bar_candidates[k]["cy"] - my) * ux) * m_per_px <= 1.2
-        ]
-        if len(inliers) < 3:
-            continue
-        ts = sorted(((bar_candidates[k]["cx"] - mx) * ux + (bar_candidates[k]["cy"] - my) * uy, k) for k in inliers)
-        bar_depth_m = float(np.median([bar_candidates[k]["length_px"] * m_per_px for _, k in ts]))
-        bar_width_m = float(np.median([bar_candidates[k]["width_px"] * m_per_px for _, k in ts]))
-        # Reject concrete-seam false positives at image edges (require >= 4 bars or crisp >= 2.0m zebra bars)
-        if len(inliers) == 3 and bar_depth_m < 2.0:
-            continue
-        # Reject edge-of-crop artifacts (e.g. asphalt/concrete seam at x=755)
-        h_cw, w_cw = white_clean.shape
-        if mx < 40 or mx > w_cw - 40 or my < 40 or my > h_cw - 40:
-            continue
-        used_as_cw_bar.update(inliers)
+            inlier_set = set(best_sub)
+            remaining = [k for k in remaining if k not in inlier_set]
 
-        t_min, t_max = ts[0][0], ts[-1][0]
-        span_m = (t_max - t_min) * m_per_px
+            # Exact 2D PCA over bar centroids -> true crosswalk centerline direction
+            cxs = [bar_candidates[k]["cx"] for k in best_sub]
+            cys = [bar_candidates[k]["cy"] for k in best_sub]
+            mx = sum(cxs) / len(cxs)
+            my = sum(cys) / len(cys)
+            sxx = sum((x - mx) ** 2 for x in cxs)
+            sxy = sum((x - mx) * (y - my) for x, y in zip(cxs, cys))
+            syy = sum((y - my) ** 2 for y in cys)
+            cross_ang = (0.5 * math.atan2(2.0 * sxy, sxx - syy)) % math.pi
+            ux, uy = math.cos(cross_ang), math.sin(cross_ang)
 
-        pad_px = (bar_width_m * 0.6) / m_per_px
-        p0 = (mx + (t_min - pad_px) * ux, my + (t_min - pad_px) * uy)
-        p1 = (mx + (t_max + pad_px) * ux, my + (t_max + pad_px) * uy)
+            # Circular mean bar orientation for skew sanity guard
+            s2 = sum(math.sin(2.0 * bar_candidates[k]["angle"]) for k in best_sub)
+            c2 = sum(math.cos(2.0 * bar_candidates[k]["angle"]) for k in best_sub)
+            bar_ang = (0.5 * math.atan2(s2, c2)) % math.pi
+            if angle_diff_rad(cross_ang, (bar_ang + math.pi * 0.5) % math.pi) > math.radians(38.0):
+                continue
 
-        crosswalks.append({
-            "kind": "crosswalk",
-            "p0_px": [round(p0[0], 1), round(p0[1], 1)],
-            "p1_px": [round(p1[0], 1), round(p1[1], 1)],
-            "length_m": round(span_m + bar_width_m * 1.2, 1),
-            "bar_depth_m": round(bar_depth_m, 2),
-            "bar_count": len(inliers),
-            "bars_px": [
-                [[round(x, 1), round(y, 1)] for x, y in bar_candidates[k]["corners_px"]]
-                for _, k in ts
-            ],
-            "cross_angle": cross_ang,
-        })
+            perp_errs_m = [
+                abs((bar_candidates[k]["cx"] - mx) * (-uy) + (bar_candidates[k]["cy"] - my) * ux) * m_per_px
+                for k in best_sub
+            ]
+            rms_perp_m = math.sqrt(sum(e * e for e in perp_errs_m) / len(perp_errs_m))
+            if rms_perp_m > 0.48 or (len(best_sub) == 3 and max(perp_errs_m) > 0.38):
+                continue
+
+            ts = sorted(((bar_candidates[k]["cx"] - mx) * ux + (bar_candidates[k]["cy"] - my) * uy, k) for k in best_sub)
+            bar_depth_m = float(np.median([bar_candidates[k]["length_px"] * m_per_px for _, k in ts]))
+            bar_width_m = float(np.median([bar_candidates[k]["width_px"] * m_per_px for _, k in ts]))
+            # Reject concrete-seam false positives at image edges (require >= 4 bars or crisp >= 2.0m zebra bars)
+            if len(best_sub) == 3 and bar_depth_m < 2.0:
+                continue
+            # Reject edge-of-crop artifacts (e.g. asphalt/concrete seam at x=755)
+            if mx < 40 or mx > w_cw - 40 or my < 40 or my > h_cw - 40:
+                continue
+            used_as_cw_bar.update(best_sub)
+
+            t_min, t_max = ts[0][0], ts[-1][0]
+            span_m = (t_max - t_min) * m_per_px
+
+            pad_px = (bar_width_m * 0.6) / m_per_px
+            p0 = (mx + (t_min - pad_px) * ux, my + (t_min - pad_px) * uy)
+            p1 = (mx + (t_max + pad_px) * ux, my + (t_max + pad_px) * uy)
+
+            crosswalks.append({
+                "kind": "crosswalk",
+                "p0_px": [round(p0[0], 1), round(p0[1], 1)],
+                "p1_px": [round(p1[0], 1), round(p1[1], 1)],
+                "length_m": round(span_m + bar_width_m * 1.2, 1),
+                "bar_depth_m": round(bar_depth_m, 2),
+                "bar_count": len(best_sub),
+                "bars_px": [
+                    [[round(x, 1), round(y, 1)] for x, y in bar_candidates[k]["corners_px"]]
+                    for _, k in ts
+                ],
+                "bar_centroids_px": [
+                    [round(bar_candidates[k]["cx"], 1), round(bar_candidates[k]["cy"], 1)]
+                    for _, k in ts
+                ],
+                "cross_angle": cross_ang,
+                "bar_angle": bar_ang,
+            })
 
     # --- 1D Oriented Projection Stop-Bar Detector (upstream of each crosswalk) ---
     # Immune to stop bars T-joining longitudinal lane lines or partially occluded by stopped cars!
@@ -954,6 +1053,15 @@ def extract_white_markings(
         "stop_bars": stop_bars,
         "solid_lane_lines": solid_lane_lines,
         "turn_arrows": turn_arrows,
+        "bar_candidates_px": [
+            {
+                "cx": round(c["cx"], 1),
+                "cy": round(c["cy"], 1),
+                "angle": c["angle"],
+                "length_m": round(c["length_px"] * m_per_px, 2),
+            }
+            for c in bar_candidates
+        ],
     }
 
 

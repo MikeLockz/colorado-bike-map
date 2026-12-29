@@ -934,6 +934,475 @@ def _clip_ray_px(
     )
 
 
+def _extract_linestrings_geom(geom) -> list[LineString]:
+    if geom is None or geom.is_empty:
+        return []
+    if geom.geom_type == "LineString":
+        return [geom] if len(geom.coords) >= 2 else []
+    if geom.geom_type in ("MultiLineString", "GeometryCollection"):
+        return [g for g in geom.geoms if g.geom_type == "LineString" and len(g.coords) >= 2]
+    return []
+
+
+def _split_line_by_median(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    median_u,
+    min_seg_px: float = 18.0,
+) -> list[list[list[float]]]:
+    cw_line = LineString([(x0, y0), (x1, y1)])
+    if median_u is not None and cw_line.intersects(median_u):
+        diff = cw_line.difference(median_u.buffer(4.0))
+        parts = _extract_linestrings_geom(diff)
+        segs = [
+            [[round(s.coords[0][0], 1), round(s.coords[0][1], 1)],
+             [round(s.coords[-1][0], 1), round(s.coords[-1][1], 1)]]
+            for s in parts if s.length >= min_seg_px
+        ]
+        if segs:
+            return segs
+    return [[[round(x0, 1), round(y0, 1)], [round(x1, 1), round(y1, 1)]]]
+
+
+def _clip_crosswalk_ray_bounded(
+    mx: float,
+    my: float,
+    ux: float,
+    uy: float,
+    t_det_min: float,
+    t_det_max: float,
+    corridor_u,
+    median_u,
+    osm_cws_px: list[list[list[float]]],
+    bar_candidates_px: list[dict],
+    mean_bar_ang: float | None,
+    m_per_px: float,
+    inset_px: float = 8.0,
+) -> tuple[tuple[float, float], tuple[float, float], list[list[list[float]]]] | None:
+    """Clip a detected crosswalk ray to DRCOG curbs with bounded extension & median bridging.
+
+    Unlike an unbounded ±25 m ray shoot, this:
+      1) Only starts from pavement intervals that actually overlap the observed zebra bars,
+      2) Bridges across a narrow raised center median (<= 6.5 m) ONLY when white bar
+         candidates or a collinear OSM crosswalk confirm the far carriageway (preserving
+         divided-boulevard crossings while never shooting across slip-lane corner islands),
+      3) Clamps runaway empty tails (> 10.5 m past the outermost observed bar without OSM
+         confirmation) so skewed/curved crosswalks never slash through an open intersection.
+    """
+    if corridor_u is None:
+        return None
+    ang = math.atan2(uy, ux) % math.pi
+
+    # Find matching collinear OSM crosswalk span (if any) to validate long car-occluded spans
+    osm_t_lo: float | None = None
+    osm_t_hi: float | None = None
+    for opts in osm_cws_px:
+        if len(opts) < 2:
+            continue
+        o_ang = math.atan2(opts[-1][1] - opts[0][1], opts[-1][0] - opts[0][0]) % math.pi
+        if angle_diff_rad(ang, o_ang) > math.radians(22.0):
+            continue
+        omx = 0.5 * (opts[0][0] + opts[-1][0])
+        omy = 0.5 * (opts[0][1] + opts[-1][1])
+        perp_m = abs((omx - mx) * (-uy) + (omy - my) * ux) * m_per_px
+        if perp_m > 3.5:
+            continue
+        ots = [(p[0] - mx) * ux + (p[1] - my) * uy for p in opts]
+        o_lo, o_hi = min(ots), max(ots)
+        # Must overlap or sit near the detected bar span (within 10 m)
+        if o_hi < t_det_min - 100.0 or o_lo > t_det_max + 100.0:
+            continue
+        osm_t_lo = o_lo if osm_t_lo is None else min(osm_t_lo, o_lo)
+        osm_t_hi = o_hi if osm_t_hi is None else max(osm_t_hi, o_hi)
+
+    ray_lo = min(t_det_min - 135.0, (osm_t_lo - 25.0) if osm_t_lo is not None else (t_det_min - 135.0))
+    ray_hi = max(t_det_max + 135.0, (osm_t_hi + 25.0) if osm_t_hi is not None else (t_det_max + 135.0))
+    ray = LineString([
+        (mx + ray_lo * ux, my + ray_lo * uy),
+        (mx + ray_hi * ux, my + ray_hi * uy),
+    ])
+    inter = ray.intersection(corridor_u.buffer(1.5))
+    segs = _extract_linestrings_geom(inter)
+    if not segs:
+        return None
+
+    intervals: list[tuple[float, float]] = []
+    for s in segs:
+        c0, c1 = s.coords[0], s.coords[-1]
+        a = (c0[0] - mx) * ux + (c0[1] - my) * uy
+        b = (c1[0] - mx) * ux + (c1[1] - my) * uy
+        if a > b:
+            a, b = b, a
+        if b - a >= 18.0:
+            intervals.append((a, b))
+    if not intervals:
+        return None
+    intervals.sort()
+
+    # Keep intervals overlapping the observed bar span
+    kept_idx: set[int] = set()
+    for idx_iv, (a, b) in enumerate(intervals):
+        if b >= t_det_min - 12.0 and a <= t_det_max + 12.0:
+            kept_idx.add(idx_iv)
+    if not kept_idx:
+        # Fallback: nearest interval within 3.0 m of detected bar span
+        best_i = min(
+            range(len(intervals)),
+            key=lambda k: max(0.0, intervals[k][0] - t_det_max, t_det_min - intervals[k][1]),
+        )
+        gap_near = max(0.0, intervals[best_i][0] - t_det_max, t_det_min - intervals[best_i][1])
+        if gap_near > 30.0:
+            return None
+        kept_idx.add(best_i)
+
+    def _has_far_evidence(iv_a: float, iv_b: float) -> bool:
+        if osm_t_lo is not None and osm_t_hi is not None:
+            overlap = min(iv_b, osm_t_hi) - max(iv_a, osm_t_lo)
+            if overlap >= 20.0:
+                return True
+        if bar_candidates_px and mean_bar_ang is not None:
+            for bc in bar_candidates_px:
+                if angle_diff_rad(bc["angle"], mean_bar_ang) > math.radians(18.0):
+                    continue
+                perp_m = abs((bc["cx"] - mx) * (-uy) + (bc["cy"] - my) * ux) * m_per_px
+                if perp_m > 2.4:
+                    continue
+                tb = (bc["cx"] - mx) * ux + (bc["cy"] - my) * uy
+                if iv_a - 10.0 <= tb <= iv_b + 10.0:
+                    return True
+        return False
+
+    # Bridge across narrow raised center medians (<= 6.5 m) when far carriageway has evidence
+    changed = True
+    while changed:
+        changed = False
+        cur_lo = min(intervals[k][0] for k in kept_idx)
+        cur_hi = max(intervals[k][1] for k in kept_idx)
+        for idx_iv, (a, b) in enumerate(intervals):
+            if idx_iv in kept_idx:
+                continue
+            if b <= cur_lo:
+                gap_px = cur_lo - b
+                gap_line = LineString([(mx + b * ux, my + b * uy), (mx + cur_lo * ux, my + cur_lo * uy)])
+            elif a >= cur_hi:
+                gap_px = a - cur_hi
+                gap_line = LineString([(mx + cur_hi * ux, my + cur_hi * uy), (mx + a * ux, my + a * uy)])
+            else:
+                kept_idx.add(idx_iv)
+                changed = True
+                continue
+            gap_m = gap_px * m_per_px
+            if gap_m <= 6.5 and (max(cur_hi, b) - min(cur_lo, a)) * m_per_px <= 38.0:
+                is_median_gap = (median_u is not None and gap_line.intersects(median_u.buffer(3.0))) or gap_m <= 2.5
+                if is_median_gap and _has_far_evidence(a, b):
+                    kept_idx.add(idx_iv)
+                    changed = True
+
+    selected = [intervals[k] for k in sorted(kept_idx)]
+    cur_lo = selected[0][0]
+    cur_hi = selected[-1][1]
+
+    # Guard against runaway empty tails shooting past a curb corner into open intersection / cross-street.
+    # Allow up to 10.5 m unverified curb completion (covers 2-3 stopped cars/trucks), or further when
+    # corroborated by a collinear OSM crosswalk or across-median bar evidence.
+    eff_det_lo = t_det_min
+    eff_det_hi = t_det_max
+    if bar_candidates_px and mean_bar_ang is not None:
+        for bc in bar_candidates_px:
+            if angle_diff_rad(bc["angle"], mean_bar_ang) <= math.radians(18.0):
+                if abs((bc["cx"] - mx) * (-uy) + (bc["cy"] - my) * ux) * m_per_px <= 2.4:
+                    tb = (bc["cx"] - mx) * ux + (bc["cy"] - my) * uy
+                    if cur_lo - 10.0 <= tb <= cur_hi + 10.0:
+                        eff_det_lo = min(eff_det_lo, tb - 6.0)
+                        eff_det_hi = max(eff_det_hi, tb + 6.0)
+
+    max_ext_lo_m = 10.5
+    max_ext_hi_m = 10.5
+    if osm_t_lo is not None:
+        max_ext_lo_m = max(max_ext_lo_m, (eff_det_lo - osm_t_lo) * m_per_px + 2.0)
+    if osm_t_hi is not None:
+        max_ext_hi_m = max(max_ext_hi_m, (osm_t_hi - eff_det_hi) * m_per_px + 2.0)
+
+    clamp_lo = cur_lo
+    clamp_hi = cur_hi
+    clipped_lo_at_curb = True
+    clipped_hi_at_curb = True
+    if (eff_det_lo - cur_lo) * m_per_px > max_ext_lo_m:
+        # Ray missed curb corner and shot into open intersection: stop cleanly just past real bars!
+        clamp_lo = eff_det_lo - 12.0
+        clipped_lo_at_curb = False
+    if (cur_hi - eff_det_hi) * m_per_px > max_ext_hi_m:
+        clamp_hi = eff_det_hi + 12.0
+        clipped_hi_at_curb = False
+
+    if clamp_hi - clamp_lo < 22.0:
+        return None
+
+    # Build final clipped segments across the kept pavement intervals, applying curb inset at curbs only
+    final_segs: list[list[list[float]]] = []
+    for iv_idx, (a, b) in enumerate(selected):
+        sa = max(a, clamp_lo)
+        sb = min(b, clamp_hi)
+        if sb - sa < 18.0:
+            continue
+        in_a = inset_px if (iv_idx > 0 or (clipped_lo_at_curb and abs(sa - a) < 1.0)) else 0.0
+        in_b = inset_px if (iv_idx < len(selected) - 1 or (clipped_hi_at_curb and abs(sb - b) < 1.0)) else 0.0
+        if sb - sa > in_a + in_b + 15.0:
+            sa += in_a
+            sb -= in_b
+        xa, ya = mx + sa * ux, my + sa * uy
+        xb, yb = mx + sb * ux, my + sb * uy
+        final_segs.extend(_split_line_by_median(xa, ya, xb, yb, median_u, min_seg_px=18.0))
+
+    if not final_segs:
+        return None
+    p0 = (final_segs[0][0][0], final_segs[0][0][1])
+    p1 = (final_segs[-1][-1][0], final_segs[-1][-1][1])
+    if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) * m_per_px < 2.2:
+        return None
+    return p0, p1, final_segs
+
+
+def _clip_osm_crosswalk_bounded(
+    pts: list[list[float]],
+    corridor_u,
+    median_u,
+    m_per_px: float,
+    pad_px: float = 25.0,
+    inset_px: float = 7.0,
+) -> tuple[tuple[float, float], tuple[float, float], list[list[list[float]]]] | None:
+    """Clip an OSM fallback crosswalk to DRCOG curbs without shooting past its real endpoints."""
+    if corridor_u is None or len(pts) < 2:
+        return None
+    dx = pts[-1][0] - pts[0][0]
+    dy = pts[-1][1] - pts[0][1]
+    L = math.hypot(dx, dy)
+    if L < 22.0:
+        return None
+    ux, uy = dx / L, dy / L
+    mx, my = 0.5 * (pts[0][0] + pts[-1][0]), 0.5 * (pts[0][1] + pts[-1][1])
+    half = 0.5 * L
+    ray = LineString([
+        (mx - (half + pad_px) * ux, my - (half + pad_px) * uy),
+        (mx + (half + pad_px) * ux, my + (half + pad_px) * uy),
+    ])
+    segs = _extract_linestrings_geom(ray.intersection(corridor_u.buffer(1.5)))
+    if not segs:
+        return None
+    intervals: list[tuple[float, float]] = []
+    for s in segs:
+        c0, c1 = s.coords[0], s.coords[-1]
+        a = (c0[0] - mx) * ux + (c0[1] - my) * uy
+        b = (c1[0] - mx) * ux + (c1[1] - my) * uy
+        if a > b:
+            a, b = b, a
+        # Only keep pavement segments that actually overlap the OSM crosswalk span!
+        if b >= -half + 5.0 and a <= half - 5.0 and (b - a) >= 18.0:
+            intervals.append((max(a, -half - pad_px), min(b, half + pad_px)))
+    if not intervals:
+        return None
+    intervals.sort()
+    final_segs: list[list[list[float]]] = []
+    for a, b in intervals:
+        sa, sb = a, b
+        if sb - sa > 2.0 * inset_px + 15.0:
+            sa += inset_px
+            sb -= inset_px
+        xa, ya = mx + sa * ux, my + sa * uy
+        xb, yb = mx + sb * ux, my + sb * uy
+        final_segs.extend(_split_line_by_median(xa, ya, xb, yb, median_u, min_seg_px=18.0))
+    if not final_segs:
+        return None
+    p0 = (final_segs[0][0][0], final_segs[0][0][1])
+    p1 = (final_segs[-1][-1][0], final_segs[-1][-1][1])
+    if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) * m_per_px > 42.0:
+        return None
+    return p0, p1, final_segs
+
+
+def _trim_cw_segs_to_interval(cw: dict, new_lo: float, new_hi: float, m_per_px: float) -> bool:
+    """Trim a crosswalk dict's endpoints & median-split segments to [new_lo, new_hi] along (ux, uy)."""
+    if new_hi - new_lo < 22.0:
+        return False
+    ux, uy = cw["ux"], cw["uy"]
+    ox, oy = cw["origin_px"]
+    clipped_segs: list[list[list[float]]] = []
+    for seg in cw["segs_px"]:
+        a = (seg[0][0] - ox) * ux + (seg[0][1] - oy) * uy
+        b = (seg[-1][0] - ox) * ux + (seg[-1][1] - oy) * uy
+        if a > b:
+            a, b = b, a
+        sa = max(a, new_lo)
+        sb = min(b, new_hi)
+        if sb - sa >= 18.0:
+            clipped_segs.append([
+                [round(ox + sa * ux, 1), round(oy + sa * uy, 1)],
+                [round(ox + sb * ux, 1), round(oy + sb * uy, 1)],
+            ])
+    if not clipped_segs:
+        return False
+    p0 = clipped_segs[0][0]
+    p1 = clipped_segs[-1][-1]
+    cw["p0_px"] = list(p0)
+    cw["p1_px"] = list(p1)
+    cw["mid_px"] = [round(0.5 * (p0[0] + p1[0]), 1), round(0.5 * (p0[1] + p1[1]), 1)]
+    cw["length_m"] = round(math.hypot(p1[0] - p0[0], p1[1] - p0[1]) * m_per_px, 1)
+    cw["segs_px"] = clipped_segs
+    cw["span_lo"] = (p0[0] - ox) * ux + (p0[1] - oy) * uy
+    cw["span_hi"] = (p1[0] - ox) * ux + (p1[1] - oy) * uy
+    if cw["span_lo"] > cw["span_hi"]:
+        cw["span_lo"], cw["span_hi"] = cw["span_hi"], cw["span_lo"]
+    return cw["length_m"] >= 2.2
+
+
+def _sanitize_intersection_crosswalks(
+    merged_cws: list[dict],
+    img_c: float,
+    m_per_px: float,
+) -> list[dict]:
+    """Deduplicate parallel overlaps, drop through-center phantoms, and de-cross transverse crosswalks."""
+    if not merged_cws:
+        return []
+
+    # 1. Deduplicate nearly-parallel overlapping crosswalks, keeping strongest CV evidence first
+    ordered = sorted(
+        merged_cws,
+        key=lambda cw: (
+            1 if cw.get("source") == "aerial_completed" else 0,
+            cw.get("bars", 0),
+            cw.get("det_len_m", 0.0),
+            cw.get("length_m", 0.0),
+        ),
+        reverse=True,
+    )
+    kept: list[dict] = []
+    for cw in ordered:
+        dup = False
+        ux, uy = cw["ux"], cw["uy"]
+        ox, oy = cw["origin_px"]
+        lo_a, hi_a = cw["span_lo"], cw["span_hi"]
+        for prev in kept:
+            if angle_diff_rad(cw["angle"], prev["angle"]) > math.radians(22.0):
+                continue
+            perp_m = abs((prev["mid_px"][0] - cw["mid_px"][0]) * (-uy) + (prev["mid_px"][1] - cw["mid_px"][1]) * ux) * m_per_px
+            if perp_m >= 4.5:
+                continue
+            pb0 = (prev["p0_px"][0] - ox) * ux + (prev["p0_px"][1] - oy) * uy
+            pb1 = (prev["p1_px"][0] - ox) * ux + (prev["p1_px"][1] - oy) * uy
+            lo_b, hi_b = min(pb0, pb1), max(pb0, pb1)
+            if min(hi_a, hi_b) - max(lo_a, lo_b) > -20.0:
+                dup = True
+                break
+        if not dup:
+            kept.append(cw)
+
+    # 2. Drop phantom diagonals slashing straight through the intersection center across >= 2 other crosswalks
+    if len(kept) >= 3:
+        center_pt = Point(img_c, img_c)
+        filtered: list[dict] = []
+        for idx_a, ca in enumerate(kept):
+            la = LineString([ca["p0_px"], ca["p1_px"]])
+            d_center_m = la.distance(center_pt) * m_per_px
+            if d_center_m < 4.0 and ca["length_m"] > 14.0:
+                deep_hits = 0
+                for idx_b, cb in enumerate(kept):
+                    if idx_b == idx_a:
+                        continue
+                    lb = LineString([cb["p0_px"], cb["p1_px"]])
+                    inter = la.intersection(lb)
+                    if inter.geom_type == "Point":
+                        da = min(inter.distance(Point(ca["p0_px"])), inter.distance(Point(ca["p1_px"]))) * m_per_px
+                        db = min(inter.distance(Point(cb["p0_px"])), inter.distance(Point(cb["p1_px"]))) * m_per_px
+                        if max(da, db) > 2.5:
+                            deep_hits += 1
+                if deep_hits >= 2:
+                    continue
+            filtered.append(ca)
+        kept = filtered
+
+    # 3. De-cross transverse crosswalks & trim corner tip overlaps cleanly
+    alive = [True] * len(kept)
+    for _pass in range(2):
+        for i in range(len(kept)):
+            if not alive[i]:
+                continue
+            for j in range(i + 1, len(kept)):
+                if not alive[j]:
+                    continue
+                ca, cb = kept[i], kept[j]
+                if angle_diff_rad(ca["angle"], cb["angle"]) < math.radians(20.0):
+                    continue
+                # Solve line-line intersection in pixel coordinates
+                a_ox, a_oy = ca["origin_px"]
+                b_ox, b_oy = cb["origin_px"]
+                aux, auy = ca["ux"], ca["uy"]
+                bux, buy = cb["ux"], cb["uy"]
+                denom = aux * buy - auy * bux
+                if abs(denom) < 1e-4:
+                    continue
+                rx, ry = b_ox - a_ox, b_oy - a_oy
+                ta = (rx * buy - ry * bux) / denom
+                tb = (rx * auy - ry * aux) / denom
+                # Check if intersection falls inside (or within bar half-width of) BOTH crosswalk spans
+                pad_a = 0.5 * cb["bar_depth_m"] / m_per_px + 2.0
+                pad_b = 0.5 * ca["bar_depth_m"] / m_per_px + 2.0
+                in_a = (ca["span_lo"] - pad_a) <= ta <= (ca["span_hi"] + pad_a)
+                in_b = (cb["span_lo"] - pad_b) <= tb <= (cb["span_hi"] + pad_b)
+                if not (in_a and in_b):
+                    continue
+
+                # Determine whether intersection sits in an extrapolated tail vs observed bar core
+                a_in_tail = ta < ca["det_lo"] - 5.0 or ta > ca["det_hi"] + 5.0
+                b_in_tail = tb < cb["det_lo"] - 5.0 or tb > cb["det_hi"] + 5.0
+                a_end_dist = min(abs(ta - ca["span_lo"]), abs(ca["span_hi"] - ta)) * m_per_px
+                b_end_dist = min(abs(tb - cb["span_lo"]), abs(cb["span_hi"] - tb)) * m_per_px
+
+                # Pick which crosswalk to trim: prefer trimming an extrapolated tail, else shorter corner tip
+                trim_a = False
+                trim_b = False
+                if a_in_tail and not b_in_tail:
+                    trim_a = True
+                elif b_in_tail and not a_in_tail:
+                    trim_b = True
+                elif a_end_dist <= b_end_dist and a_end_dist <= 6.5:
+                    trim_a = True
+                elif b_end_dist <= 6.5:
+                    trim_b = True
+                elif a_in_tail and b_in_tail:
+                    if ca["bars"] <= cb["bars"]:
+                        trim_a = True
+                    else:
+                        trim_b = True
+                else:
+                    # Deep conflict between two detections: trim lower-evidence one on the side farther from its bars
+                    if ca["bars"] < cb["bars"]:
+                        trim_a = True
+                    else:
+                        trim_b = True
+
+                def _apply_trim(cw_t: dict, t_hit: float, other_cw: dict) -> bool:
+                    # Keep the side of t_hit that holds the detected bars (or longer span)
+                    det_mid = 0.5 * (cw_t["det_lo"] + cw_t["det_hi"])
+                    # Account for acute crossing angle so zebra bar corners don't clip into each other
+                    sin_th = max(0.35, abs(aux * buy - auy * bux))
+                    margin_px = (0.5 * other_cw["bar_depth_m"] / m_per_px + 6.0) / sin_th
+                    margin_px = min(margin_px, 42.0)
+                    if t_hit <= det_mid:
+                        return _trim_cw_segs_to_interval(cw_t, max(cw_t["span_lo"], t_hit + margin_px), cw_t["span_hi"], m_per_px)
+                    return _trim_cw_segs_to_interval(cw_t, cw_t["span_lo"], min(cw_t["span_hi"], t_hit - margin_px), m_per_px)
+
+                if trim_a:
+                    if not _apply_trim(ca, ta, cb):
+                        alive[i] = False
+                elif trim_b:
+                    if not _apply_trim(cb, tb, ca):
+                        alive[j] = False
+
+    return [cw for cw, ok in zip(kept, alive) if ok]
+
+
 def _line_px_to_lonlat(pts_px: list[list[float]], proj: CropProjection) -> list[list[float]]:
     out = []
     for x, y in pts_px:
@@ -1023,6 +1492,7 @@ def extract_intersection_geojson(
 
     # --- 1. Curb-to-curb crosswalk completion ---
     raw_cws = list(white_res["crosswalks"])
+    bar_cands_px = list(white_res.get("bar_candidates_px") or ())
     used_cw = [False] * len(raw_cws)
     merged_cws: list[dict] = []
 
@@ -1034,72 +1504,139 @@ def extract_intersection_geojson(
         ang = ci["cross_angle"]
         ux, uy = math.cos(ang), math.sin(ang)
         pts = [ci["p0_px"], ci["p1_px"]]
+        centroids: list[list[float]] = list(ci.get("bar_centroids_px") or [ci["p0_px"], ci["p1_px"]])
+        bar_angs: list[float] = [ci["bar_angle"]] if "bar_angle" in ci else []
         depths = [ci["bar_depth_m"]]
         bars = ci["bar_count"]
+        mi_x, mi_y = 0.5 * (ci["p0_px"][0] + ci["p1_px"][0]), 0.5 * (ci["p0_px"][1] + ci["p1_px"][1])
+        ti_vals = [(p[0] - mi_x) * ux + (p[1] - mi_y) * uy for p in (ci["p0_px"], ci["p1_px"])]
+        ti_lo, ti_hi = min(ti_vals), max(ti_vals)
+
         for j in range(i + 1, len(raw_cws)):
             if used_cw[j]:
                 continue
             cj = raw_cws[j]
             if angle_diff_rad(ang, cj["cross_angle"]) > math.radians(18.0):
                 continue
-            mi_x, mi_y = 0.5 * (ci["p0_px"][0] + ci["p1_px"][0]), 0.5 * (ci["p0_px"][1] + ci["p1_px"][1])
             mj_x, mj_y = 0.5 * (cj["p0_px"][0] + cj["p1_px"][0]), 0.5 * (cj["p0_px"][1] + cj["p1_px"][1])
             perp_m = abs((mj_x - mi_x) * (-uy) + (mj_y - mi_y) * ux) * m_per_px
-            if perp_m <= 3.5:
-                used_cw[j] = True
-                pts.extend([cj["p0_px"], cj["p1_px"]])
-                depths.append(cj["bar_depth_m"])
-                bars += cj["bar_count"]
+            if perp_m > 2.6:
+                continue
+            # Both endpoints of cj must lie near ci's line so angled fragments don't get merged
+            ep_perp_max = max(
+                abs((p[0] - mi_x) * (-uy) + (p[1] - mi_y) * ux) * m_per_px
+                for p in (cj["p0_px"], cj["p1_px"])
+            )
+            if ep_perp_max > 3.5:
+                continue
+            tj_vals = [(p[0] - mi_x) * ux + (p[1] - mi_y) * uy for p in (cj["p0_px"], cj["p1_px"])]
+            tj_lo, tj_hi = min(tj_vals), max(tj_vals)
+            # Longitudinal gap guard: bridge a center median / 2-3 occluded lanes (<= 16 m),
+            # NEVER merge opposite-corner slip-lane crosswalks 35-50 m apart!
+            gap_m = max(0.0, tj_lo - ti_hi, ti_lo - tj_hi) * m_per_px
+            comb_span_m = (max(ti_hi, tj_hi) - min(ti_lo, tj_lo)) * m_per_px
+            if gap_m > 16.0 or comb_span_m > 38.0:
+                continue
+            if gap_m > 7.5:
+                gap_t = 0.5 * (ti_hi + tj_lo) if tj_lo > ti_hi else 0.5 * (tj_hi + ti_lo)
+                gx, gy = mi_x + gap_t * ux, mi_y + gap_t * uy
+                if math.hypot(gx - img_c, gy - img_c) * m_per_px < 5.0:
+                    continue
+            used_cw[j] = True
+            pts.extend([cj["p0_px"], cj["p1_px"]])
+            centroids.extend(cj.get("bar_centroids_px") or [cj["p0_px"], cj["p1_px"]])
+            if "bar_angle" in cj:
+                bar_angs.append(cj["bar_angle"])
+            depths.append(cj["bar_depth_m"])
+            bars += cj["bar_count"]
+            ti_lo = min(ti_lo, tj_lo)
+            ti_hi = max(ti_hi, tj_hi)
 
-        mx = sum(p[0] for p in pts) / len(pts)
-        my = sum(p[1] for p in pts) / len(pts)
+        mean_bar_ang: float | None = None
+        if bar_angs:
+            s2_b = sum(math.sin(2.0 * a) for a in bar_angs)
+            c2_b = sum(math.cos(2.0 * a) for a in bar_angs)
+            mean_bar_ang = (0.5 * math.atan2(s2_b, c2_b)) % math.pi
+
+        # Pick up 1-2 orphan white crosswalk bars across a center median (e.g. Folsom & Walnut
+        # east carriageway where 2 bars survived pavement masking) so PCA spans both carriageways!
+        mx = sum(p[0] for p in centroids) / len(centroids)
+        my = sum(p[1] for p in centroids) / len(centroids)
+        t_c_vals = [(p[0] - mx) * ux + (p[1] - my) * uy for p in centroids]
+        t_c_lo, t_c_hi = min(t_c_vals), max(t_c_vals)
+        if bar_cands_px and mean_bar_ang is not None:
+            perp_tol_m = 2.4 if bars <= 4 else 1.8
+            for bc in bar_cands_px:
+                if angle_diff_rad(bc["angle"], mean_bar_ang) > math.radians(16.0):
+                    continue
+                perp_m = abs((bc["cx"] - mx) * (-uy) + (bc["cy"] - my) * ux) * m_per_px
+                if perp_m > perp_tol_m:
+                    continue
+                tb = (bc["cx"] - mx) * ux + (bc["cy"] - my) * uy
+                if t_c_lo - 5.0 <= tb <= t_c_hi + 5.0:
+                    continue
+                gap_b_m = max(0.0, tb - t_c_hi, t_c_lo - tb) * m_per_px
+                if gap_b_m > 12.0:
+                    continue
+                if gap_b_m > 5.5:
+                    g_t = 0.5 * (t_c_hi + tb) if tb > t_c_hi else 0.5 * (t_c_lo + tb)
+                    if math.hypot(mx + g_t * ux - img_c, my + g_t * uy - img_c) * m_per_px < 5.0:
+                        continue
+                centroids.append([bc["cx"], bc["cy"]])
+                pts.append([bc["cx"], bc["cy"]])
+
+        # Refit true crosswalk axis via exact 2D PCA over all merged bar centroids
+        mx = sum(p[0] for p in centroids) / len(centroids)
+        my = sum(p[1] for p in centroids) / len(centroids)
+        if len(centroids) >= 3:
+            sxx = sum((p[0] - mx) ** 2 for p in centroids)
+            sxy = sum((p[0] - mx) * (p[1] - my) for p in centroids)
+            syy = sum((p[1] - my) ** 2 for p in centroids)
+            pca_ang = (0.5 * math.atan2(2.0 * sxy, sxx - syy)) % math.pi
+            if mean_bar_ang is None or angle_diff_rad(pca_ang, (mean_bar_ang + math.pi * 0.5) % math.pi) <= math.radians(38.0):
+                ang = pca_ang
+                ux, uy = math.cos(ang), math.sin(ang)
+
         if math.hypot(mx - img_c, my - img_c) * m_per_px > 26.5:
             continue
-        span = _clip_ray_px(mx, my, ux, uy, corridor_u, inset_px=8.0, max_half_px=250.0)
-        if span is None:
+
+        ts_det = [(p[0] - mx) * ux + (p[1] - my) * uy for p in pts]
+        t_det_min, t_det_max = min(ts_det), max(ts_det)
+        det_len_m = (t_det_max - t_det_min) * m_per_px
+
+        clipped = _clip_crosswalk_ray_bounded(
+            mx, my, ux, uy, t_det_min, t_det_max,
+            corridor_u, median_u, osm_cws_px, bar_cands_px, mean_bar_ang, m_per_px,
+            inset_px=8.0,
+        )
+        if clipped is None:
             continue
-        (x0, y0), (x1, y1) = span
-        if math.hypot(x1 - x0, y1 - y0) * m_per_px > 46.0:
-            ts_det = [(p[0] - mx) * ux + (p[1] - my) * uy for p in pts]
-            cand = LineString([(mx + (min(ts_det) - 45.0) * ux, my + (min(ts_det) - 45.0) * uy),
-                               (mx + (max(ts_det) + 45.0) * ux, my + (max(ts_det) + 45.0) * uy)])
-            cand = cand.intersection(corridor_u.buffer(1.5))
-            if cand.geom_type == "MultiLineString":
-                cand = max(cand.geoms, key=lambda g: g.length)
-            if cand.geom_type == "LineString" and len(cand.coords) >= 2:
-                x0, y0 = cand.coords[0]
-                x1, y1 = cand.coords[-1]
+        (x0, y0), (x1, y1), segs_px = clipped
 
         nx, ny = -uy, ux
         mid_x, mid_y = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
         if (mid_x - img_c) * nx + (mid_y - img_c) * ny < 0:
             nx, ny = -nx, -ny
 
-        cw_line = LineString([(x0, y0), (x1, y1)])
-        if median_u is not None and cw_line.intersects(median_u):
-            diff = cw_line.difference(median_u.buffer(4.0))
-            parts = [diff] if diff.geom_type == "LineString" else (
-                [g for g in diff.geoms if g.geom_type == "LineString"]
-                if diff.geom_type in ("MultiLineString", "GeometryCollection")
-                else []
-            )
-            segs_px = [
-                [[round(s.coords[0][0], 1), round(s.coords[0][1], 1)],
-                 [round(s.coords[-1][0], 1), round(s.coords[-1][1], 1)]]
-                for s in parts if s.length >= 18.0
-            ]
-        else:
-            segs_px = [[[round(x0, 1), round(y0, 1)], [round(x1, 1), round(y1, 1)]]]
+        s0 = (x0 - mx) * ux + (y0 - my) * uy
+        s1 = (x1 - mx) * ux + (y1 - my) * uy
+        span_lo, span_hi = (s0, s1) if s0 <= s1 else (s1, s0)
 
         merged_cws.append({
             "p0_px": [round(x0, 1), round(y0, 1)],
             "p1_px": [round(x1, 1), round(y1, 1)],
             "mid_px": [round(mid_x, 1), round(mid_y, 1)],
+            "origin_px": [mx, my],
             "ux": ux,
             "uy": uy,
             "nx": nx,
             "ny": ny,
             "angle": ang,
+            "span_lo": span_lo,
+            "span_hi": span_hi,
+            "det_lo": t_det_min,
+            "det_hi": t_det_max,
+            "det_len_m": round(det_len_m, 1),
             "bar_depth_m": round(max(2.2, min(3.1, float(np.median(depths)))), 2),
             "length_m": round(math.hypot(x1 - x0, y1 - y0) * m_per_px, 1),
             "segs_px": segs_px,
@@ -1116,11 +1653,16 @@ def extract_intersection_geojson(
                 break
             mx = 0.5 * (pts[0][0] + pts[-1][0])
             my = 0.5 * (pts[0][1] + pts[-1][1])
-            if math.hypot(mx - img_c, my - img_c) * m_per_px > 24.0:
+            mid_d_m = math.hypot(mx - img_c, my - img_c) * m_per_px
+            if mid_d_m > 24.0:
                 continue
             ang = math.atan2(pts[-1][1] - pts[0][1], pts[-1][0] - pts[0][0]) % math.pi
-            ux, uy = math.cos(ang), math.sin(ang)
             osm_ls = LineString(pts)
+            # Never synthesize a phantom OSM fallback crosswalk slicing through the dead center
+            # of an intersection (e.g. diagonal OSM footway shortcut at 17th & Arapahoe).
+            if len(merged_cws) >= 2 and osm_ls.distance(Point(img_c, img_c)) * m_per_px < 5.5:
+                continue
+            ux, uy = math.cos(ang), math.sin(ang)
             already = any(
                 angle_diff_rad(ang, cw["angle"]) <= math.radians(26.0)
                 and osm_ls.distance(LineString([cw["p0_px"], cw["p1_px"]])) * m_per_px < 6.5
@@ -1128,40 +1670,32 @@ def extract_intersection_geojson(
             )
             if already:
                 continue
-            span = _clip_ray_px(mx, my, ux, uy, corridor_u, inset_px=8.0, max_half_px=240.0)
-            if span is None:
+            clipped = _clip_osm_crosswalk_bounded(pts, corridor_u, median_u, m_per_px, pad_px=25.0, inset_px=7.0)
+            if clipped is None:
                 continue
-            (x0, y0), (x1, y1) = span
-            if math.hypot(x1 - x0, y1 - y0) * m_per_px > 44.0:
-                continue
+            (x0, y0), (x1, y1), segs_px = clipped
             nx, ny = -uy, ux
             mid_x, mid_y = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
             if (mid_x - img_c) * nx + (mid_y - img_c) * ny < 0:
                 nx, ny = -nx, -ny
-            cw_line = LineString([(x0, y0), (x1, y1)])
-            if median_u is not None and cw_line.intersects(median_u):
-                diff = cw_line.difference(median_u.buffer(4.0))
-                parts = [diff] if diff.geom_type == "LineString" else (
-                    [g for g in diff.geoms if g.geom_type == "LineString"]
-                    if diff.geom_type in ("MultiLineString", "GeometryCollection")
-                    else []
-                )
-                segs_px = [
-                    [[round(s.coords[0][0], 1), round(s.coords[0][1], 1)],
-                     [round(s.coords[-1][0], 1), round(s.coords[-1][1], 1)]]
-                    for s in parts if s.length >= 18.0
-                ] or [[[round(x0, 1), round(y0, 1)], [round(x1, 1), round(y1, 1)]]]
-            else:
-                segs_px = [[[round(x0, 1), round(y0, 1)], [round(x1, 1), round(y1, 1)]]]
+            s0 = (x0 - mx) * ux + (y0 - my) * uy
+            s1 = (x1 - mx) * ux + (y1 - my) * uy
+            span_lo, span_hi = (s0, s1) if s0 <= s1 else (s1, s0)
             merged_cws.append({
                 "p0_px": [round(x0, 1), round(y0, 1)],
                 "p1_px": [round(x1, 1), round(y1, 1)],
                 "mid_px": [round(mid_x, 1), round(mid_y, 1)],
+                "origin_px": [mx, my],
                 "ux": ux,
                 "uy": uy,
                 "nx": nx,
                 "ny": ny,
                 "angle": ang,
+                "span_lo": span_lo,
+                "span_hi": span_hi,
+                "det_lo": span_lo,
+                "det_hi": span_hi,
+                "det_len_m": round(math.hypot(x1 - x0, y1 - y0) * m_per_px, 1),
                 "bar_depth_m": 2.5,
                 "length_m": round(math.hypot(x1 - x0, y1 - y0) * m_per_px, 1),
                 "segs_px": segs_px,
@@ -1169,6 +1703,7 @@ def extract_intersection_geojson(
                 "source": "osm_curb_snapped",
             })
 
+    merged_cws = _sanitize_intersection_crosswalks(merged_cws, img_c, m_per_px)
     if not merged_cws:
         return None
 
@@ -1233,6 +1768,33 @@ def extract_intersection_geojson(
     throat_bcs: list[dict] = []
     merge_zones: list[dict] = []
     crop_poly = box(4, 4, img_size - 4, img_size - 4)
+    # Build convex intersection throat polygon from crosswalk endpoints so we know cleanly
+    # whether an unmatched green dash run lies INSIDE the intersection vs on an approach leg.
+    cw_hull_pts = [pt for cw in merged_cws for pt in (cw["p0_px"], cw["p1_px"])]
+    cw_throat_hull = Polygon(cw_hull_pts).convex_hull if len(cw_hull_pts) >= 3 else None
+    if cw_throat_hull is not None and not cw_throat_hull.is_valid:
+        cw_throat_hull = cw_throat_hull.buffer(0)
+
+    def _clip_bc_to_pavement(
+        sx0: float,
+        sy0: float,
+        sx1: float,
+        sy1: float,
+        ref_x: float,
+        ref_y: float,
+    ) -> tuple[float, float, float, float] | None:
+        bc_line = LineString([(sx0, sy0), (sx1, sy1)])
+        clipped = bc_line.intersection(corridor_u.buffer(1.0).intersection(crop_poly))
+        if median_u is not None and not clipped.is_empty and clipped.intersects(median_u):
+            clipped = clipped.difference(median_u.buffer(2.0))
+        segs = _extract_linestrings_geom(clipped)
+        if not segs:
+            return None
+        best = min(segs, key=lambda s: s.distance(Point(ref_x, ref_y)))
+        if best.length * m_per_px < 3.5:
+            return None
+        c0, c1 = best.coords[0], best.coords[-1]
+        return float(c0[0]), float(c0[1]), float(c1[0]), float(c1[1])
 
     for bc in green_res["bike_crossings"]:
         p0, p1 = bc["p0_px"], bc["p1_px"]
@@ -1306,14 +1868,21 @@ def extract_intersection_geojson(
                 p_lo, p_hi = min(perp_ts) + 18.5, max(perp_ts) - 18.5
                 if p_hi - p_lo >= 75.0:
                     if is_diagonal_cv:
-                        # Anchor diagonal crossing cleanly from inner edge of one crosswalk to the other
-                        t0, t1 = p_lo, p_hi
+                        # Anchor diagonal crossing cleanly toward inner crosswalk edges without
+                        # ever extrapolating > 4.5 m past observed green dashes (prevents dogleg
+                        # bike crossrides like Folsom & Walnut from shooting over the curbs!).
+                        t0 = max(t0 - 45.0, p_lo) if p_lo < t0 else min(t1 - 35.0, max(t0, p_lo))
+                        t1 = min(t1 + 45.0, p_hi) if p_hi > t1 else max(t0 + 35.0, min(t1, p_hi))
                     else:
                         t0 = max(t0 - 15.0, p_lo)
                         t1 = min(t1 + 15.0, p_hi)
 
             sx0, sy0 = base_x + t0 * c_ux, base_y + t0 * c_uy
             sx1, sy1 = base_x + t1 * c_ux, base_y + t1 * c_uy
+            clipped_bc = _clip_bc_to_pavement(sx0, sy0, sx1, sy1, mx, my)
+            if clipped_bc is None:
+                continue
+            sx0, sy0, sx1, sy1 = clipped_bc
             throat_bcs.append({
                 "p0_px": [round(sx0, 1), round(sy0, 1)],
                 "p1_px": [round(sx1, 1), round(sy1, 1)],
@@ -1324,6 +1893,28 @@ def extract_intersection_geojson(
                 "cw_ref": matched_cw,
             })
         else:
+            # Distinguish interior angled/dogleg bike crossings (e.g. Folsom & Walnut, 13th & Alpine)
+            # from true approach-leg car-bike merge zones OUTSIDE the intersection crosswalk hull!
+            in_throat = (
+                cw_throat_hull is not None
+                and not cw_throat_hull.is_empty
+                and cw_throat_hull.buffer(12.0).contains(Point(mx, my))
+            ) or (math.hypot(mx - img_c, my - img_c) * m_per_px < 13.5)
+            if in_throat:
+                clipped_bc = _clip_bc_to_pavement(p0[0], p0[1], p1[0], p1[1], mx, my)
+                if clipped_bc is not None:
+                    sx0, sy0, sx1, sy1 = clipped_bc
+                    throat_bcs.append({
+                        "p0_px": [round(sx0, 1), round(sy0, 1)],
+                        "p1_px": [round(sx1, 1), round(sy1, 1)],
+                        "ux": ux,
+                        "uy": uy,
+                        "width_m": 1.6,
+                        "length_m": round(math.hypot(sx1 - sx0, sy1 - sy0) * m_per_px, 1),
+                        "cw_ref": None,
+                    })
+                continue
+
             # Approach-leg aerial green conflict dashes -> dashed green & white car-bike merge zone!
             out_dx, out_dy = ux, uy
             if (mx - img_c) * out_dx + (my - img_c) * out_dy < 0:
@@ -1334,11 +1925,9 @@ def extract_intersection_geojson(
             t_out = max(t_vals) + 45.0
             raw_line = LineString([(mx + t_in * out_dx, my + t_in * out_dy), (mx + t_out * out_dx, my + t_out * out_dy)])
             clipped = raw_line.intersection(corridor_u.intersection(crop_poly))
-            segs = [clipped] if clipped.geom_type == "LineString" else (
-                [g for g in clipped.geoms if g.geom_type == "LineString"]
-                if clipped.geom_type in ("MultiLineString", "GeometryCollection")
-                else []
-            )
+            if cw_throat_hull is not None and not cw_throat_hull.is_empty:
+                clipped = clipped.difference(cw_throat_hull.buffer(18.0))
+            segs = _extract_linestrings_geom(clipped)
             if segs:
                 best = min(segs, key=lambda s: s.distance(Point(mx, my)))
                 if best.length * m_per_px >= 5.0:
