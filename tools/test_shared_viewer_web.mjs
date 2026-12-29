@@ -311,7 +311,11 @@ test('Navigation falls back gracefully after slow GPS lock and seamlessly recove
     assert.equal(h.Navigation.state.fallbackReason, 'timeout');
     assert.equal(h.elements.get('nav-fallback-bar').classList.contains('hidden'), false);
 
-    // Later GPS lock arrives -> exits manual fallback seamlessly
+    // Later GPS lock arrives -> exits manual fallback seamlessly, resets maneuver cursor, and starts logging lazily
+    h.Navigation.stepManeuver(1);
+    assert.equal(h.Navigation.state.currentManeuverIdx, 1);
+    assert.equal(h.Navigation.state.routeId, null, 'No empty route record should be created before first GPS fix');
+
     watchSuccessCb({
         coords: { latitude: 40.015, longitude: -105.268, accuracy: 8, speed: 4.5 },
         timestamp: Date.now()
@@ -320,6 +324,45 @@ test('Navigation falls back gracefully after slow GPS lock and seamlessly recove
     assert.equal(h.Navigation.state.manualFallback, false);
     assert.equal(h.elements.get('nav-fallback-bar').classList.contains('hidden'), true);
     assert.ok(h.Navigation.state.position !== null);
+    assert.equal(h.Navigation.state.currentManeuverIdx, 0, 'Maneuver cursor resets on GPS recovery so earlier turns are not skipped');
+    assert.ok(h.Navigation.state.routeId !== null, 'Route logging starts lazily on first real GPS fix');
+});
+
+test('Stale GPS error from an earlier watch cannot cancel a newer retryGps attempt', () => {
+    const watchErrorCbs = [];
+    const h = createNavHarness({
+        geolocation: {
+            watchPosition(_ok, err) {
+                watchErrorCbs.push(err);
+                return watchErrorCbs.length;
+            },
+            getCurrentPosition() {},
+            clearWatch() {}
+        },
+        isSecureContext: true
+    });
+
+    h.Navigation.start(SAMPLE_SEGMENTS, h.mapInstance, { destinationName: 'Pearl St' });
+    assert.equal(watchErrorCbs.length, 1);
+
+    // Retry GPS -> bumps gpsAttemptToken and registers watch #2
+    h.Navigation.retryGps();
+    assert.equal(watchErrorCbs.length, 2);
+
+    // Stale PERMISSION_DENIED firing from watch #1 must be ignored
+    watchErrorCbs[0]({ code: 1, message: 'Stale denied error' });
+    assert.equal(h.Navigation.state.manualFallback, false);
+    assert.equal(h.Navigation.state.watchId, 2);
+});
+
+test('openShareRouteModal does not rebind shared-viewer click listeners', () => {
+    const modalStart = appSource.indexOf('async function openShareRouteModal(');
+    const modalEnd = appSource.indexOf('function initShareRouteControls()', modalStart);
+    assert.ok(modalStart > 0 && modalEnd > modalStart);
+    const modalBody = appSource.slice(modalStart, modalEnd);
+    assert.equal(modalBody.includes('btn-shared-toggle-details'), false);
+    assert.equal(modalBody.includes('btn-shared-edit-route'), false);
+    assert.equal(modalBody.includes('btn-shared-explore'), false);
 });
 
 test('Shared route viewer helpers toggle read-only markers and compact stats cleanly', () => {
@@ -403,4 +446,69 @@ test('Shared route viewer helpers toggle read-only markers and compact stats cle
     assert.equal(startDraggable, true);
     assert.equal(endDraggable, true);
     assert.equal(switchedSection, 'plan');
+});
+
+test('applySharedRoutePayload exits viewer on route failure and respects user Explore during load', async () => {
+    const fnStart = appSource.indexOf('async function applySharedRoutePayload(');
+    const fnEnd = appSource.indexOf('async function loadIncomingSharedRouteFromUrl()', fnStart);
+    assert.ok(fnStart > 0 && fnEnd > fnStart);
+
+    const makeSandbox = (loadPresetImpl) => {
+        const calls = { enter: [], exit: [] };
+        const sandbox = {
+            unifiedRoutingEnabled: true,
+            regionsConfig: {},
+            activeRegionId: 'front_range',
+            activeSavedRouteId: null,
+            activeOfficialRouteType: null,
+            isViewingSharedRoute: false,
+            isSharedRouteViewerActive: false,
+            activeSharedWeightsOverride: null,
+            activeSharedOffsetsOverride: null,
+            lastRouteLengthMeters: 3000,
+            lastRouteElevationGainMeters: 50,
+            activeRouteBoundsPoints: [],
+            map: {},
+            document: { querySelectorAll: () => [] },
+            switchAppSection() {},
+            enterSharedRouteViewerMode(opts) {
+                sandbox.isSharedRouteViewerActive = true;
+                calls.enter.push(opts);
+            },
+            exitSharedRouteViewerMode(opts) {
+                sandbox.isSharedRouteViewerActive = false;
+                calls.exit.push(opts);
+            },
+            setSharedRouteBannerVisible() {},
+            renderSharedRouteStopsCard() {},
+            renderSharedRouteQuickStats() {},
+            updateSaveRouteButtonState() {},
+            fitMapToLatLngs() {},
+            getFitBoundsOptions: () => ({}),
+            setTimeout() {},
+            loadPresetRoute: loadPresetImpl
+        };
+        vm.runInNewContext(appSource.slice(fnStart, fnEnd), sandbox);
+        return { sandbox, calls };
+    };
+
+    const routePayload = { start_lat: 40.01, start_lon: -105.27, end_lat: 40.02, end_lon: -105.26, name: 'Test' };
+
+    // Case 1: route calculation fails -> exits viewer cleanly instead of showing blank card
+    const failed = makeSandbox(async () => false);
+    await failed.sandbox.applySharedRoutePayload(routePayload);
+    assert.equal(failed.sandbox.isSharedRouteViewerActive, false);
+    assert.equal(failed.calls.exit.length, 1);
+
+    // Case 2: user taps Explore while loadPresetRoute is awaiting -> does not trap back in viewer mode
+    let exitDuringLoad = null;
+    const escaped = makeSandbox(async () => {
+        exitDuringLoad();
+        return true;
+    });
+    exitDuringLoad = () => escaped.sandbox.exitSharedRouteViewerMode({ openPlanner: true });
+    await escaped.sandbox.applySharedRoutePayload(routePayload);
+    assert.equal(escaped.sandbox.isSharedRouteViewerActive, false);
+    assert.equal(escaped.calls.enter.length, 1);
+    assert.equal(escaped.calls.enter[0].loading, true);
 });

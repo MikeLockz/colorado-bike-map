@@ -4358,41 +4358,6 @@ async function openShareRouteModal(routePayload) {
     const previewImg = document.getElementById("share-route-preview-img");
     const urlInput = document.getElementById("share-route-url-input");
     const nativeBtn = document.getElementById("btn-native-share-url");
-    const detailsToggleBtn = document.getElementById("btn-shared-toggle-details");
-    const editRouteBtn = document.getElementById("btn-shared-edit-route");
-    const exploreBtn = document.getElementById("btn-shared-explore");
-    const tbtHeading = document.getElementById("turn-by-turn-heading");
-    const legendHeading = document.getElementById("route-legend-heading");
-
-    if (detailsToggleBtn) {
-        detailsToggleBtn.addEventListener("click", () => {
-            if (!isSharedRouteViewerActive) return;
-            setSharedViewerExpanded(!document.body.classList.contains("shared-viewer-expanded"));
-        });
-    }
-    if (editRouteBtn) {
-        editRouteBtn.addEventListener("click", () => {
-            exitSharedRouteViewerMode({ openPlanner: true });
-            showToast("Editing route in planner.");
-        });
-    }
-    if (exploreBtn) {
-        exploreBtn.addEventListener("click", () => {
-            exitSharedRouteViewerMode({ openPlanner: true });
-        });
-    }
-    if (tbtHeading) {
-        tbtHeading.addEventListener("click", () => {
-            if (!isSharedRouteViewerActive) return;
-            document.getElementById("turn-by-turn-container")?.classList.toggle("shared-accordion-open");
-        });
-    }
-    if (legendHeading) {
-        legendHeading.addEventListener("click", () => {
-            if (!isSharedRouteViewerActive) return;
-            document.getElementById("route-legend-box")?.classList.toggle("shared-accordion-open");
-        });
-    }
     if (!modal || !urlInput) return;
 
     modal.classList.remove("hidden");
@@ -4561,7 +4526,7 @@ async function applySharedRoutePayload(route) {
     switchAppSection("plan");
     enterSharedRouteViewerMode({ loading: true });
 
-    await loadPresetRoute(
+    const loaded = await loadPresetRoute(
         [route.start_lat, route.start_lon],
         [route.end_lat, route.end_lon],
         route.waypoints || [],
@@ -4572,13 +4537,27 @@ async function applySharedRoutePayload(route) {
             endLabel: route.end_point_name || ""
         }
     );
-    enterSharedRouteViewerMode({ loading: false });
+
+    if (!loaded) {
+        if (isSharedRouteViewerActive) {
+            exitSharedRouteViewerMode({ openPlanner: true });
+        }
+        return;
+    }
+
     setSharedRouteBannerVisible(true);
+    updateSaveRouteButtonState();
+
+    // Respect user exit if they tapped Explore / Edit while the route was still computing
+    if (!isSharedRouteViewerActive) {
+        return;
+    }
+
+    enterSharedRouteViewerMode({ loading: false });
     renderSharedRouteStopsCard();
     renderSharedRouteQuickStats(lastRouteLengthMeters, lastRouteElevationGainMeters);
-    updateSaveRouteButtonState();
     setTimeout(() => {
-        if (activeRouteBoundsPoints.length > 0) {
+        if (isSharedRouteViewerActive && activeRouteBoundsPoints.length > 0) {
             fitMapToLatLngs(map, activeRouteBoundsPoints, getFitBoundsOptions());
         }
     }, 80);
@@ -5079,7 +5058,7 @@ function debouncedCalculateRoute() {
 
 // Call backend API to compute route and render path on map
 async function calculateRoute(options = {}) {
-    if (!startMarker || !endMarker) return;
+    if (!startMarker || !endMarker) return false;
     const requestSeq = ++calculateRouteRequestSeq;
 
     const startLatLng = getMarkerLatLng(startMarker);
@@ -5110,13 +5089,14 @@ async function calculateRoute(options = {}) {
         });
 
         const data = await response.json();
-        if (requestSeq !== calculateRouteRequestSeq || !startMarker || !endMarker) return;
+        if (requestSeq !== calculateRouteRequestSeq || !startMarker || !endMarker) return false;
 
         if (data.error) {
             const message = typeof data.error === "string" ? data.error : data.error.message;
+            document.getElementById("shared-route-loading-card")?.classList.add("hidden");
             showToast(message || "Unable to calculate this route.");
             clearPolylines();
-            return;
+            return false;
         }
 
         // Draw path segments
@@ -5163,11 +5143,13 @@ async function calculateRoute(options = {}) {
 
         // Render turn-by-turn directions dynamically
         renderTurnByTurn(null, data.segments, lastRouteLegs, getActiveWaypointObjects());
+        return true;
 
     } catch (err) {
         console.error("Failed to fetch route:", err);
         document.getElementById("shared-route-loading-card")?.classList.add("hidden");
         alert("Unable to connect to routing server. Make sure the backend routing service is running.");
+        return false;
     }
 }
 

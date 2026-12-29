@@ -44,7 +44,8 @@ const Navigation = (() => {
         manualFallback: false,
         fallbackReason: null,
         manualStepMarker: null,
-        gpsFallbackTimer: null
+        gpsFallbackTimer: null,
+        gpsAttemptToken: 0
     };
 
     // --- Constants ---
@@ -232,13 +233,10 @@ const Navigation = (() => {
         // Request wake lock (best-effort)
         requestWakeLock();
 
-        // Start GPS with safe fallback to manual turn-by-turn if unavailable
+        // Start GPS with safe fallback to manual turn-by-turn if unavailable.
+        // Route telemetry logging starts lazily on the first real GPS fix so
+        // manual step-through sessions never create empty 0-GPS ride records.
         startGpsTrackingWithFallback(mapInstance, activeSessionToken);
-
-        // Start route recording only when GPS tracking is active (lazy-starts if GPS locks later)
-        if (!state.manualFallback) {
-            startRouteLogging(segments);
-        }
 
         // Request device orientation for compass heading (best-effort)
         requestDeviceOrientation();
@@ -396,6 +394,7 @@ const Navigation = (() => {
     }
 
     function exitManualFallbackMode() {
+        const wasManualFallback = state.manualFallback;
         clearTimeout(state.gpsFallbackTimer);
         state.gpsFallbackTimer = null;
         state.manualFallback = false;
@@ -404,10 +403,19 @@ const Navigation = (() => {
             state.manualStepMarker.remove();
             state.manualStepMarker = null;
         }
+        if (wasManualFallback) {
+            // Reset maneuver cursor so live GPS doesn't skip earlier turns after manual preview stepping
+            state.currentManeuverIdx = 0;
+            ANNOUNCED_PRE.clear();
+            ANNOUNCED_CONFIRM.clear();
+        }
         renderManualFallbackUI();
     }
 
     function startGpsTrackingWithFallback(mapInstance, activeSessionToken, options = {}) {
+        const attemptToken = (state.gpsAttemptToken || 0) + 1;
+        state.gpsAttemptToken = attemptToken;
+
         if (state.watchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
             navigator.geolocation.clearWatch(state.watchId);
             state.watchId = null;
@@ -437,7 +445,13 @@ const Navigation = (() => {
 
         // If GPS takes too long for initial lock, seamlessly offer manual stepping while watch stays live
         state.gpsFallbackTimer = setTimeout(() => {
-            if (state.active && state.sessionToken === activeSessionToken && !state.position && !state.manualFallback) {
+            if (
+                state.active &&
+                state.sessionToken === activeSessionToken &&
+                state.gpsAttemptToken === attemptToken &&
+                !state.position &&
+                !state.manualFallback
+            ) {
                 enterManualFallbackMode('timeout');
             }
         }, GPS_INITIAL_LOCK_FALLBACK_MS);
@@ -448,13 +462,13 @@ const Navigation = (() => {
                 : (ok, err, opts) => navigator.geolocation.getCurrentPosition(ok, err, opts);
             requestFn(
                 (pos) => {
-                    if (!state.active || state.sessionToken !== activeSessionToken) return;
+                    if (!state.active || state.sessionToken !== activeSessionToken || state.gpsAttemptToken !== attemptToken) return;
                     showToast("GPS location acquired!");
                     onPositionUpdate(pos, mapInstance);
                 },
                 (err) => {
-                    if (!state.active || state.sessionToken !== activeSessionToken) return;
-                    onPositionError(err, mapInstance, activeSessionToken);
+                    if (!state.active || state.sessionToken !== activeSessionToken || state.gpsAttemptToken !== attemptToken) return;
+                    onPositionError(err, mapInstance, activeSessionToken, attemptToken);
                 },
                 { enableHighAccuracy: true, maximumAge: 10000, timeout: 8000, fallbackMaximumAge: 15000 }
             );
@@ -462,12 +476,12 @@ const Navigation = (() => {
 
         state.watchId = navigator.geolocation.watchPosition(
             (pos) => {
-                if (!state.active || state.sessionToken !== activeSessionToken) return;
+                if (!state.active || state.sessionToken !== activeSessionToken || state.gpsAttemptToken !== attemptToken) return;
                 onPositionUpdate(pos, mapInstance);
             },
             (err) => {
-                if (!state.active || state.sessionToken !== activeSessionToken) return;
-                onPositionError(err, mapInstance, activeSessionToken);
+                if (!state.active || state.sessionToken !== activeSessionToken || state.gpsAttemptToken !== attemptToken) return;
+                onPositionError(err, mapInstance, activeSessionToken, attemptToken);
             },
             {
                 enableHighAccuracy: true,
@@ -524,6 +538,7 @@ const Navigation = (() => {
         state.active = false;
 
         // Stop GPS
+        state.gpsAttemptToken = (state.gpsAttemptToken || 0) + 1;
         clearTimeout(state.gpsFallbackTimer);
         state.gpsFallbackTimer = null;
         if (state.watchId !== null) {
@@ -729,8 +744,8 @@ const Navigation = (() => {
         logTick(smoothLat, smoothLng, accuracy, speed);
     }
 
-    function onPositionError(err, mapInstance, sessionToken = state.sessionToken) {
-        if (!state.active || sessionToken !== state.sessionToken) return;
+    function onPositionError(err, mapInstance, sessionToken = state.sessionToken, attemptToken = state.gpsAttemptToken) {
+        if (!state.active || sessionToken !== state.sessionToken || attemptToken !== state.gpsAttemptToken) return;
         console.warn('GPS error:', err?.code, err?.message);
         if (err && err.code === 1) { // PERMISSION_DENIED
             try {
@@ -756,6 +771,7 @@ const Navigation = (() => {
             if (
                 state.active &&
                 state.sessionToken === sessionToken &&
+                state.gpsAttemptToken === attemptToken &&
                 !state.position &&
                 !state.usedLowAccuracyWatchFallback &&
                 err &&
@@ -765,12 +781,22 @@ const Navigation = (() => {
                 state.usedLowAccuracyWatchFallback = true;
                 navigator.geolocation.getCurrentPosition(
                     (pos) => {
-                        if (state.active && state.sessionToken === sessionToken && !state.position) {
+                        if (
+                            state.active &&
+                            state.sessionToken === sessionToken &&
+                            state.gpsAttemptToken === attemptToken &&
+                            !state.position
+                        ) {
                             onPositionUpdate(pos, mapInstance);
                         }
                     },
                     () => {
-                        if (state.active && state.sessionToken === sessionToken && !state.position) {
+                        if (
+                            state.active &&
+                            state.sessionToken === sessionToken &&
+                            state.gpsAttemptToken === attemptToken &&
+                            !state.position
+                        ) {
                             enterManualFallbackMode(err.code === 3 ? 'timeout' : 'unavailable');
                         }
                     },
