@@ -38,6 +38,7 @@ let lastRouteLegs = [];
 let routeDragHandleMarker = null;
 let hoveredRouteDragContext = null;
 let routeLineDragState = null;
+let suppressNextMapClickUntil = 0;
 let liveDragAbortController = null;
 let liveDragThrottleTimer = null;
 let lastLiveDragRequestAt = 0;
@@ -1065,34 +1066,75 @@ function clearHoverFeedback() {
     }
     if (!routeLineDragState) {
         hideRouteDragHandle();
-    }
-    if (map?.getCanvas?.()) {
-        map.getCanvas().style.cursor = "";
+        if (map?.getCanvas?.()) {
+            map.getCanvas().style.cursor = "";
+        }
     }
 }
 
-function projectLngLatOntoLineCoords(lngLat, geoCoords) {
-    if (!Array.isArray(geoCoords) || geoCoords.length < 2) {
+function projectLngLatOntoLineCoords(lngLat, geometryOrCoords) {
+    const lineGroups = [];
+    if (geometryOrCoords && !Array.isArray(geometryOrCoords) && Array.isArray(geometryOrCoords.coordinates)) {
+        if (geometryOrCoords.type === "MultiLineString") {
+            geometryOrCoords.coordinates.forEach((line) => {
+                if (Array.isArray(line) && line.length >= 2) lineGroups.push(line);
+            });
+        } else if (geometryOrCoords.coordinates.length >= 2) {
+            lineGroups.push(geometryOrCoords.coordinates);
+        }
+    } else if (Array.isArray(geometryOrCoords) && geometryOrCoords.length >= 2) {
+        if (Array.isArray(geometryOrCoords[0]) && Array.isArray(geometryOrCoords[0][0])) {
+            geometryOrCoords.forEach((line) => {
+                if (Array.isArray(line) && line.length >= 2) lineGroups.push(line);
+            });
+        } else {
+            lineGroups.push(geometryOrCoords);
+        }
+    }
+    if (lineGroups.length === 0) {
         return { lng: lngLat.lng, lat: lngLat.lat };
     }
-    let bestPt = { lng: geoCoords[0][0], lat: geoCoords[0][1] };
+    let bestPt = { lng: lngLat.lng, lat: lngLat.lat };
     let bestDistSq = Infinity;
-    for (let i = 0; i < geoCoords.length - 1; i++) {
-        const ax = geoCoords[i][0], ay = geoCoords[i][1];
-        const bx = geoCoords[i + 1][0], by = geoCoords[i + 1][1];
-        const dx = bx - ax, dy = by - ay;
-        const lenSq = dx * dx + dy * dy;
-        let t = lenSq > 0 ? ((lngLat.lng - ax) * dx + (lngLat.lat - ay) * dy) / lenSq : 0;
-        t = Math.max(0, Math.min(1, t));
-        const px = ax + t * dx;
-        const py = ay + t * dy;
-        const dSq = (lngLat.lng - px) ** 2 + (lngLat.lat - py) ** 2;
-        if (dSq < bestDistSq) {
-            bestDistSq = dSq;
-            bestPt = { lng: px, lat: py };
+    for (const geoCoords of lineGroups) {
+        for (let i = 0; i < geoCoords.length - 1; i++) {
+            const ax = Number(geoCoords[i][0]), ay = Number(geoCoords[i][1]);
+            const bx = Number(geoCoords[i + 1][0]), by = Number(geoCoords[i + 1][1]);
+            if (!Number.isFinite(ax) || !Number.isFinite(ay) || !Number.isFinite(bx) || !Number.isFinite(by)) continue;
+            const dx = bx - ax, dy = by - ay;
+            const lenSq = dx * dx + dy * dy;
+            let t = lenSq > 0 ? ((lngLat.lng - ax) * dx + (lngLat.lat - ay) * dy) / lenSq : 0;
+            t = Math.max(0, Math.min(1, t));
+            const px = ax + t * dx;
+            const py = ay + t * dy;
+            const dSq = (lngLat.lng - px) ** 2 + (lngLat.lat - py) ** 2;
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                bestPt = { lng: px, lat: py };
+            }
         }
     }
     return bestPt;
+}
+
+function queryHoveredRouteDragTarget(point, lngLat, hitRadiusPx = 8) {
+    if (!map || !map.isStyleLoaded() || mapNonPlanMode || !point) return null;
+    const routeLayers = getInteractiveQueryLayers([
+        "active-route-segments-layer",
+        "active-route-crossings-layer"
+    ]);
+    if (routeLayers.length === 0) return null;
+    const queryBox = [
+        [point.x - hitRadiusPx, point.y - hitRadiusPx],
+        [point.x + hitRadiusPx, point.y + hitRadiusPx]
+    ];
+    const routeHits = map.queryRenderedFeatures(queryBox, { layers: routeLayers });
+    if (routeHits.length === 0) return null;
+    const hit = routeHits[0];
+    const props = hit.properties || {};
+    const legIndex = Number.isFinite(Number(props.leg_index)) ? Number(props.leg_index) : 0;
+    const snapped = projectLngLatOntoLineCoords(lngLat, hit.geometry);
+    return { hit, props, legIndex, snapped };
 }
 
 function hideRouteDragHandle() {
@@ -1122,8 +1164,10 @@ function showRouteDragHandle(lngLat, legIndex) {
     if (!routeDragHandleMarker) {
         const el = document.createElement("div");
         el.className = "route-drag-handle-marker";
-        el.title = "Drag to reshape route";
-        el.addEventListener("mousedown", onRouteDragHandleMouseDown);
+        el.setAttribute("aria-hidden", "true");
+        const dot = document.createElement("span");
+        dot.className = "route-drag-handle-dot";
+        el.appendChild(dot);
         routeDragHandleMarker = new maplibregl.Marker({
             element: el,
             anchor: "center",
@@ -1141,6 +1185,11 @@ function handleMapMouseMove(e) {
         clearHoverFeedback();
         return;
     }
+    const canvas = map.getCanvas?.();
+    if (e.originalEvent && canvas && e.originalEvent.target !== canvas) {
+        clearHoverFeedback();
+        return;
+    }
 
     const queryBox = [
         [e.point.x - 6, e.point.y - 6],
@@ -1148,51 +1197,43 @@ function handleMapMouseMove(e) {
     ];
 
     // 1. Check active route segments / crossings first
-    const routeLayers = getInteractiveQueryLayers([
-        "active-route-segments-layer",
-        "active-route-crossings-layer"
-    ]);
-    if (routeLayers.length > 0) {
-        const routeHits = map.queryRenderedFeatures(queryBox, { layers: routeLayers });
-        if (routeHits.length > 0) {
-            const hit = routeHits[0];
-            const props = hit.properties || {};
-            const legIndex = Number.isFinite(Number(props.leg_index)) ? Number(props.leg_index) : 0;
-            const snapped = projectLngLatOntoLineCoords(e.lngLat, hit.geometry?.coordinates);
-            const canDrag = canShapeCurrentRouteOnMap();
-            map.getCanvas().style.cursor = canDrag ? "grab" : "pointer";
-            if (canDrag) {
-                showRouteDragHandle(snapped, legIndex);
-            } else {
-                hideRouteDragHandle();
-            }
-            if (props.featureId !== hoveredRouteFeatureId) {
-                hoveredRouteFeatureId = props.featureId;
-                updateDynamicOverlaySource("routeHover", "active-route-hover", {
-                    type: "FeatureCollection",
-                    features: [{
-                        type: "Feature",
-                        geometry: hit.geometry,
-                        properties: { color: props.color || "#64ffda" }
-                    }]
-                });
-            }
-            if (!activeHoverPopup) {
-                activeHoverPopup = new maplibregl.Popup({
-                    closeButton: false,
-                    closeOnClick: false,
-                    offset: 14
-                });
-            }
-            const dragHint = canDrag
-                ? `<div style="margin-top:4px;font-size:11px;color:#64ffda;"><i class="fa-solid fa-hand"></i> Drag route to reshape</div>`
-                : "";
-            activeHoverPopup
-                .setLngLat(e.lngLat)
-                .setHTML((props.tooltipHtml || `<strong>${escapeHtml(props.name || "Route Segment")}</strong>`) + dragHint)
-                .addTo(map);
-            return;
+    const routeTarget = queryHoveredRouteDragTarget(e.point, e.lngLat, 8);
+    if (routeTarget) {
+        const { hit, props, legIndex, snapped } = routeTarget;
+        const canDrag = canShapeCurrentRouteOnMap();
+        map.getCanvas().style.cursor = canDrag ? "grab" : "pointer";
+        if (canDrag) {
+            showRouteDragHandle(snapped, legIndex);
+        } else {
+            hideRouteDragHandle();
         }
+        if (props.featureId !== hoveredRouteFeatureId) {
+            hoveredRouteFeatureId = props.featureId;
+            updateDynamicOverlaySource("routeHover", "active-route-hover", {
+                type: "FeatureCollection",
+                features: [{
+                    type: "Feature",
+                    geometry: hit.geometry,
+                    properties: { color: props.color || "#64ffda" }
+                }]
+            });
+        }
+        if (!activeHoverPopup) {
+            activeHoverPopup = new maplibregl.Popup({
+                closeButton: false,
+                closeOnClick: false,
+                offset: 14,
+                className: "map-hover-tooltip-popup"
+            });
+        }
+        const dragHint = canDrag
+            ? `<div style="margin-top:4px;font-size:11px;color:#64ffda;"><i class="fa-solid fa-hand"></i> Drag route to reshape</div>`
+            : "";
+        activeHoverPopup
+            .setLngLat(e.lngLat)
+            .setHTML((props.tooltipHtml || `<strong>${escapeHtml(props.name || "Route Segment")}</strong>`) + dragHint)
+            .addTo(map);
+        return;
     }
 
     hideRouteDragHandle();
@@ -1212,7 +1253,8 @@ function handleMapMouseMove(e) {
                 activeHoverPopup = new maplibregl.Popup({
                     closeButton: false,
                     closeOnClick: false,
-                    offset: 12
+                    offset: 12,
+                    className: "map-hover-tooltip-popup"
                 });
             }
             activeHoverPopup
@@ -1289,8 +1331,16 @@ function initMap() {
     // Map Click, Right-Click, Long-Press & Hover Listeners
     map.on("click", onMapClick);
     map.on("contextmenu", onMapContextMenu);
+    map.on("mousedown", onRouteLineMapMouseDown);
     map.on("mousemove", handleMapMouseMove);
-    map.on("mouseout", clearHoverFeedback);
+    map.on("mouseout", (e) => {
+        const related = e?.originalEvent?.relatedTarget;
+        const canvasContainer = map?.getCanvasContainer?.();
+        if (related && canvasContainer && canvasContainer.contains(related)) {
+            return;
+        }
+        clearHoverFeedback();
+    });
     map.on("movestart", hideMapContextMenu);
     map.on("moveend", () => {
         clearTimeout(mapMoveRegionDebounceTimer);
@@ -1379,6 +1429,9 @@ function onMapContextMenu(e) {
 
 // Map Click Handler: Set Start / Stop / Destination or Inspect
 function onMapClick(e) {
+    if (Date.now() < suppressNextMapClickUntil) {
+        return;
+    }
     hideMapContextMenu();
     const latlng = { lat: e.lngLat.lat, lng: e.lngLat.lng };
 
@@ -2576,16 +2629,39 @@ function getLegAnchorLatLngs(legIndex) {
     };
 }
 
-function onRouteDragHandleMouseDown(ev) {
-    if (ev.button !== 0 || !hoveredRouteDragContext || !canShapeCurrentRouteOnMap()) return;
-    ev.preventDefault();
-    ev.stopPropagation();
+function onRouteLineMapMouseDown(e) {
+    const orig = e?.originalEvent;
+    if (!orig || orig.button !== 0) return;
+    if (orig.shiftKey || orig.ctrlKey || orig.metaKey || orig.altKey) return;
+    if (routeLineDragState || mapNonPlanMode || !canShapeCurrentRouteOnMap()) return;
+    const canvas = map?.getCanvas?.();
+    if (canvas && orig.target !== canvas) return;
 
-    const legIndex = hoveredRouteDragContext.legIndex;
+    let dragTarget = null;
+    const directHit = queryHoveredRouteDragTarget(e.point, e.lngLat, 8);
+    if (directHit) {
+        dragTarget = { legIndex: directHit.legIndex, lngLat: directHit.snapped };
+    } else if (hoveredRouteDragContext && e.point && map?.project) {
+        const handlePx = map.project([hoveredRouteDragContext.lngLat.lng, hoveredRouteDragContext.lngLat.lat]);
+        if (Math.hypot(e.point.x - handlePx.x, e.point.y - handlePx.y) <= 14) {
+            dragTarget = hoveredRouteDragContext;
+        }
+    }
+    if (!dragTarget) return;
+
+    const legIndex = dragTarget.legIndex;
     const anchors = getLegAnchorLatLngs(legIndex);
     if (!anchors) return;
 
+    // Prevent MapLibre's DragPanHandler from claiming this mousedown
+    e.preventDefault();
+    orig.preventDefault();
+    showRouteDragHandle(dragTarget.lngLat, legIndex);
+
     map.dragPan.disable();
+    if (canvas) {
+        canvas.style.cursor = "grabbing";
+    }
     if (activeHoverPopup) {
         activeHoverPopup.remove();
         activeHoverPopup = null;
@@ -2597,15 +2673,19 @@ function onRouteDragHandleMouseDown(ev) {
     routeLineDragState = {
         legIndex,
         anchors,
-        startScreenX: ev.clientX,
-        startScreenY: ev.clientY,
-        currentLatLng: { ...hoveredRouteDragContext.lngLat },
+        startScreenX: orig.clientX,
+        startScreenY: orig.clientY,
+        currentLatLng: { ...dragTarget.lngLat },
         hasMoved: false,
         originalSegments: Array.isArray(window.lastRouteSegments) ? [...window.lastRouteSegments] : []
     };
 
     const onWindowMouseMove = (moveEv) => {
         if (!routeLineDragState) return;
+        if (moveEv.isTrusted && typeof moveEv.buttons === "number" && (moveEv.buttons & 1) === 0) {
+            cleanupDrag(true);
+            return;
+        }
         const distPx = Math.hypot(
             moveEv.clientX - routeLineDragState.startScreenX,
             moveEv.clientY - routeLineDragState.startScreenY
@@ -2653,8 +2733,12 @@ function onRouteDragHandleMouseDown(ev) {
         window.removeEventListener("mousemove", onWindowMouseMove);
         window.removeEventListener("mouseup", onWindowMouseUp);
         window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("blur", onWindowBlur);
         cancelLiveDragPreview();
         map.dragPan.enable();
+        if (map?.getCanvas?.()) {
+            map.getCanvas().style.cursor = "";
+        }
 
         const finished = routeLineDragState;
         routeLineDragState = null;
@@ -2662,6 +2746,7 @@ function onRouteDragHandleMouseDown(ev) {
 
         if (!finished) return;
         if (commit && finished.hasMoved) {
+            suppressNextMapClickUntil = Date.now() + 300;
             const insertIdx = activeLegIndexToWaypointInsertIndex(finished.legIndex);
             addStopAtCoordinate(finished.currentLatLng, {
                 kind: "via",
@@ -2675,6 +2760,7 @@ function onRouteDragHandleMouseDown(ev) {
     };
 
     const onWindowMouseUp = () => cleanupDrag(true);
+    const onWindowBlur = () => cleanupDrag(false);
     const onKeyDown = (keyEv) => {
         if (keyEv.key === "Escape") {
             cleanupDrag(false);
@@ -2684,6 +2770,7 @@ function onRouteDragHandleMouseDown(ev) {
     window.addEventListener("mousemove", onWindowMouseMove);
     window.addEventListener("mouseup", onWindowMouseUp);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onWindowBlur);
 }
 
 // --- Pointer Drag-to-Reorder Across Start, Stops, and Destination ---
