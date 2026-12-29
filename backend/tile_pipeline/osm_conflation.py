@@ -2233,6 +2233,121 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             _register_span_endpoints(beid, sp_b)
             stats["tj_osm_bridges"] += 1
 
+        # 4b-i. Complete divided-boulevard separate_cycleway crossings along the same OSM
+        #       highway=cycleway way_id (up to 3 hops / 45 m, e.g. 13th St contraflow way 416472796
+        #       crossing both carriageways of Canyon Blvd straight in the street).
+        cyc_bridges: list[tuple[list[int], dict, int]] = []
+        cyc_added: set[int] = set()
+        for n1, end_list in list(node_matched_ends.items()):
+            cyc_ends = [
+                (eid_a, sp_a, out_a)
+                for eid_a, sp_a, out_a in end_list
+                if osm.edges[eid_a].highway == "cycleway" and sp_a["props"].get("separate_cycleway")
+            ]
+            if len(cyc_ends) != 1:
+                continue
+            eid_a, sp_a, out_a = cyc_ends[0]
+            if out_a == (0.0, 0.0):
+                continue
+            edge_a = osm.edges[eid_a]
+            # Walk up to 3 unmatched edges strictly along the same OSM cycleway way_id
+            cur_n = n1
+            cur_dir = out_a
+            walk_ids: list[int] = []
+            walk_len = 0.0
+            reached_matched = False
+            for _hop in range(3):
+                nxt_eid = None
+                nxt_dir = (0.0, 0.0)
+                for cand_id in osm.node_class_edges.get(("offstreet", cur_n), ()):
+                    if cand_id == eid_a or cand_id in spans_by_edge or cand_id in cyc_added or cand_id in walk_ids:
+                        continue
+                    ce = osm.edges[cand_id]
+                    if ce.way_id != edge_a.way_id or abs(ce.layer - edge_a.layer) > 0:
+                        continue
+                    cdir = _edge_dir_from(ce, cur_n)
+                    if cur_dir[0] * cdir[0] + cur_dir[1] * cdir[1] >= 0.70:
+                        nxt_eid = cand_id
+                        nxt_dir = cdir
+                        break
+                if nxt_eid is None:
+                    break
+                ce = osm.edges[nxt_eid]
+                walk_len += ce.length_m
+                if walk_len > 45.0:
+                    break
+                walk_ids.append(nxt_eid)
+                cur_n = ce.v if ce.u == cur_n else ce.u
+                cur_dir = nxt_dir
+                if cur_n in node_matched_ends:
+                    reached_matched = True
+                    break
+            if reached_matched and walk_ids and not any(pe in cyc_added or pe in spans_by_edge for pe in walk_ids):
+                c_props = dict(sp_a["props"])
+                c_props["is_spur"] = False
+                cyc_added.update(walk_ids)
+                cyc_bridges.append((walk_ids, c_props, sp_a["minzoom"]))
+
+        for path_ids, c_props, c_mz in cyc_bridges:
+            for beid in path_ids:
+                bedge = osm.edges[beid]
+                sp_b = {
+                    "edge_id": beid,
+                    "s0": 0.0,
+                    "s1": bedge.length_m,
+                    "full_edge": True,
+                    "props": dict(c_props),
+                    "minzoom": c_mz,
+                    "bridged": True,
+                    "max_gis_len": 0.0,
+                }
+                spans_by_edge[beid].append(sp_b)
+                _register_span_endpoints(beid, sp_b)
+                stats["split_bike_crossing_completed"] += 1
+
+        # Helper: check if an existing parallel matched street-level cycleway already crosses
+        # within ~15 m of a pedestrian footway=crossing edge so we don't divert bike corridors
+        # onto adjacent sidewalk crosswalks (e.g. 13th St & Canyon Blvd).
+        def _has_parallel_matched_cycleway(cx_edge) -> bool:
+            lon_m = 0.5 * (cx_edge.coords[0][0] + cx_edge.coords[-1][0])
+            lat_m = 0.5 * (cx_edge.coords[0][1] + cx_edge.coords[-1][1])
+            mx_c = 111320.0 * math.cos(math.radians(lat_m))
+            my_c = 110540.0
+            dx_c = (cx_edge.coords[-1][0] - cx_edge.coords[0][0]) * mx_c
+            dy_c = (cx_edge.coords[-1][1] - cx_edge.coords[0][1]) * my_c
+            cl_c = math.hypot(dx_c, dy_c)
+            if cl_c < 1.0:
+                return False
+            ux_c, uy_c = dx_c / cl_c, dy_c / cl_c
+            cx_c = int(math.floor(lon_m * osm.inv_cell))
+            cy_c = int(math.floor(lat_m * osm.inv_cell))
+            off_grid = osm.grids["offstreet"]
+            seen_cands: set[int] = set()
+            for dx_g in (-1, 0, 1):
+                for dy_g in (-1, 0, 1):
+                    for item in off_grid.get((cx_c + dx_g, cy_c + dy_g), ()):
+                        cand_id = item[0]
+                        if cand_id in seen_cands or cand_id not in spans_by_edge:
+                            continue
+                        seen_cands.add(cand_id)
+                        ce = osm.edges[cand_id]
+                        if ce.highway != "cycleway" or ce.way_id == cx_edge.way_id:
+                            continue
+                        if not any(sp["props"].get("separate_cycleway") for sp in spans_by_edge[cand_id]):
+                            continue
+                        cdx = (ce.coords[-1][0] - ce.coords[0][0]) * mx_c
+                        cdy = (ce.coords[-1][1] - ce.coords[0][1]) * my_c
+                        cl = math.hypot(cdx, cdy)
+                        if cl < 1.0:
+                            continue
+                        if abs((cdx * ux_c + cdy * uy_c) / cl) < 0.75:
+                            continue
+                        cm_lon = 0.5 * (ce.coords[0][0] + ce.coords[-1][0])
+                        cm_lat = 0.5 * (ce.coords[0][1] + ce.coords[-1][1])
+                        if math.hypot((cm_lon - lon_m) * mx_c, (cm_lat - lat_m) * my_c) <= 15.0:
+                            return True
+            return False
+
         # 4b-ii. Complete split OSM bike crossings that terminated mid-road (e.g. a footway=crossing
         #        split at a median/arterial node where only one half was claimed by GIS, plus an
         #        optional <=25m bicycle=designated approach ramp into the connecting bike street).
@@ -2251,6 +2366,8 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 continue
             edge_a = osm.edges[eid_a]
             if edge_a.footway != "crossing":
+                continue
+            if _has_parallel_matched_cycleway(edge_a):
                 continue
 
             best_cx: tuple[float, list[int], dict, int] | None = None

@@ -18,6 +18,7 @@ from .pavement import (
     align_aerial_bike_crosswalks,
     load_pavement_features,
     prepare_curb_snapped_bike_features,
+    prune_turn_arrows_on_bike_lanes,
 )
 from .road_markings import (
     MARKINGS_LAYER_NAME,
@@ -156,6 +157,10 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         )
         if marking_features:
             curb_stats["aerial_bike_crosswalks_aligned"] = align_aerial_bike_crosswalks(
+                marking_features,
+                valid_features,
+            )
+            curb_stats["turn_arrows_pruned_on_bike_lanes"] = prune_turn_arrows_on_bike_lanes(
                 marking_features,
                 valid_features,
             )

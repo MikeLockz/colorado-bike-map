@@ -451,12 +451,20 @@ def discover_front_range_bike_intersections(
     for el in osm_ways:
         tags = el.get("tags") or {}
         hw = str(tags.get("highway") or "").strip().lower()
-        if hw not in _ARTERIAL_HIGHWAYS:
+        is_bike_residential = (
+            hw == "residential"
+            and (
+                str(tags.get("bicycle") or "").strip().lower() == "designated"
+                or bool(tags.get("cycleway") or tags.get("cycleway:left") or tags.get("cycleway:right") or tags.get("cycleway:both"))
+                or bool(tags.get("bike_route_network"))
+            )
+        )
+        if hw not in _ARTERIAL_HIGHWAYS and not is_bike_residential:
             continue
         name = str(tags.get("name") or "").strip()
         if not name:
             continue
-        r = hw_ranks.get(hw, 5)
+        r = hw_ranks.get(hw, 6 if is_bike_residential else 5)
         for nid in el.get("nodes") or ():
             nid_i = int(nid)
             pt = osm_nodes.get(nid_i)
@@ -465,9 +473,12 @@ def discover_front_range_bike_intersections(
                 if r < node_hw_rank[nid_i]:
                     node_hw_rank[nid_i] = r
 
-    # Raw candidate nodes where >= 2 distinct base-named arterial/collector streets meet
+    # Raw candidate nodes where >= 2 distinct base-named streets meet (residential bike routes
+    # only qualify when crossing a real trunk/primary/secondary/tertiary arterial, rank <= 4).
     raw_pts: list[dict] = []
     for nid, streets in node_streets.items():
+        if node_hw_rank[nid] > 5:
+            continue
         base_names = {_normalize_street_base(s) for s in streets}
         if len(base_names) < 2:
             continue
@@ -1096,9 +1107,13 @@ def extract_intersection_geojson(
             "source": "aerial_completed",
         })
 
-    # OSM fallback for a car-occluded leg when 2-3 legs had strong aerial evidence (never add >4th duplicate!)
-    if 2 <= len(merged_cws) <= 3:
+    # OSM fallback for car-occluded legs (2-3 aerial legs) OR brick/stamped-crosswalk intersections
+    # that have strong aerial green bike-crossride markings (e.g. 13th St & Canyon Blvd).
+    has_green_crossings = bool(green_res.get("bike_crossings"))
+    if (2 <= len(merged_cws) <= 3) or (len(merged_cws) < 2 and has_green_crossings and len(osm_cws_px) >= 2):
         for pts in osm_cws_px:
+            if len(merged_cws) >= 4:
+                break
             mx = 0.5 * (pts[0][0] + pts[-1][0])
             my = 0.5 * (pts[0][1] + pts[-1][1])
             if math.hypot(mx - img_c, my - img_c) * m_per_px > 24.0:
@@ -1123,6 +1138,21 @@ def extract_intersection_geojson(
             mid_x, mid_y = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
             if (mid_x - img_c) * nx + (mid_y - img_c) * ny < 0:
                 nx, ny = -nx, -ny
+            cw_line = LineString([(x0, y0), (x1, y1)])
+            if median_u is not None and cw_line.intersects(median_u):
+                diff = cw_line.difference(median_u.buffer(4.0))
+                parts = [diff] if diff.geom_type == "LineString" else (
+                    [g for g in diff.geoms if g.geom_type == "LineString"]
+                    if diff.geom_type in ("MultiLineString", "GeometryCollection")
+                    else []
+                )
+                segs_px = [
+                    [[round(s.coords[0][0], 1), round(s.coords[0][1], 1)],
+                     [round(s.coords[-1][0], 1), round(s.coords[-1][1], 1)]]
+                    for s in parts if s.length >= 18.0
+                ] or [[[round(x0, 1), round(y0, 1)], [round(x1, 1), round(y1, 1)]]]
+            else:
+                segs_px = [[[round(x0, 1), round(y0, 1)], [round(x1, 1), round(y1, 1)]]]
             merged_cws.append({
                 "p0_px": [round(x0, 1), round(y0, 1)],
                 "p1_px": [round(x1, 1), round(y1, 1)],
@@ -1134,7 +1164,7 @@ def extract_intersection_geojson(
                 "angle": ang,
                 "bar_depth_m": 2.5,
                 "length_m": round(math.hypot(x1 - x0, y1 - y0) * m_per_px, 1),
-                "segs_px": [[[round(x0, 1), round(y0, 1)], [round(x1, 1), round(y1, 1)]]],
+                "segs_px": segs_px,
                 "bars": 0,
                 "source": "osm_curb_snapped",
             })
@@ -1273,8 +1303,8 @@ def extract_intersection_geojson(
                         if abs(t_hit) < 260.0:
                             perp_ts.append(t_hit)
             if len(perp_ts) >= 2:
-                p_lo, p_hi = min(perp_ts) + 14.0, max(perp_ts) - 14.0
-                if p_hi - p_lo >= 80.0:
+                p_lo, p_hi = min(perp_ts) + 18.5, max(perp_ts) - 18.5
+                if p_hi - p_lo >= 75.0:
                     if is_diagonal_cv:
                         # Anchor diagonal crossing cleanly from inner edge of one crosswalk to the other
                         t0, t1 = p_lo, p_hi

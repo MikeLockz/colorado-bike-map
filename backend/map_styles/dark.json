@@ -3132,8 +3132,16 @@
       "source": "bike-routes",
       "source-layer": "bike_routes",
       "minzoom": 12,
+      "maxzoom": 17,
       "filter": [
         "all",
+        [
+          "==",
+          [
+            "geometry-type"
+          ],
+          "LineString"
+        ],
         [
           "==",
           [
@@ -3184,17 +3192,61 @@
           14,
           2.2,
           15,
-          3.0,
+          2.0,
           16,
-          4.4,
+          2.4,
           17,
-          5.0,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.55
+            ],
+            2.19
+          ],
           18,
-          9.4,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.55
+            ],
+            4.37
+          ],
           19,
-          18.4,
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.55
+            ],
+            8.75
+          ],
           20,
-          36.0
+          [
+            "*",
+            [
+              "coalesce",
+              [
+                "get",
+                "width_m"
+              ],
+              1.55
+            ],
+            17.49
+          ]
         ],
         "line-opacity": [
           "interpolate",
@@ -3216,6 +3268,47 @@
       }
     },
     {
+      "id": "bike-routes-sharrows-fill",
+      "type": "fill",
+      "source": "bike-routes",
+      "source-layer": "bike_routes",
+      "minzoom": 17,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "geometry-type"
+          ],
+          "Polygon"
+        ],
+        [
+          "==",
+          [
+            "get",
+            "route_category"
+          ],
+          "designated"
+        ],
+        [
+          "==",
+          [
+            "get",
+            "onroad_subtype"
+          ],
+          "sharrow"
+        ]
+      ],
+      "layout": {
+        "visibility": "visible"
+      },
+      "paint": {
+        "fill-color": "#a78bfa",
+        "fill-opacity": 0.22,
+        "fill-antialias": true
+      }
+    },
+    {
       "id": "bike-routes-sharrows",
       "type": "symbol",
       "source": "bike-routes",
@@ -3223,6 +3316,13 @@
       "minzoom": 15,
       "filter": [
         "all",
+        [
+          "==",
+          [
+            "geometry-type"
+          ],
+          "LineString"
+        ],
         [
           "==",
           [
@@ -6093,7 +6193,7 @@
             ],
             "center",
             4.4,
-            2.5
+            2.0
           ],
           16,
           [
@@ -6108,7 +6208,7 @@
             ],
             "center",
             4.9,
-            3.0
+            2.4
           ],
           17,
           [
@@ -6346,11 +6446,11 @@
             "zoom"
           ],
           14.5,
-          2.4,
+          1.7,
           15,
-          2.5,
+          2.0,
           16,
-          3.0,
+          2.4,
           17,
           [
             "*",
@@ -9084,6 +9184,7 @@
     "colorado_bike_map:bike_routes_layers": [
       "bike-routes-designated",
       "bike-routes-sharrows-band",
+      "bike-routes-sharrows-fill",
       "bike-routes-sharrows",
       "bike-routes-lanes-casing",
       "bike-routes-lanes",

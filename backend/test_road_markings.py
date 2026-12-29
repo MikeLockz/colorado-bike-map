@@ -459,6 +459,42 @@ class TestRoadMarkings(unittest.TestCase):
         for x10, x11 in zip(w10_xs[:3], w11_xs):
             self.assertAlmostEqual(x10, x11, delta=0.6)
 
+    def test_clip_crosswalk_to_pavement_curbs_trims_overhang_and_splits_median(self):
+        """Crosswalks extending past DRCOG road curbs are trimmed flush inside pavement and split around medians."""
+        from tile_pipeline.road_markings import (
+            _build_road_curb_index_for_markings,
+            _clip_crosswalk_to_pavement_curbs,
+        )
+
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        # Road corridor [-10..10] x [-20..20] with a center median island hole [-1.5..1.5] x [-15..15]
+        pave_feat = {
+            "type": "Feature",
+            "properties": {"pave_kind": "corridor"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [_ll(-10, -20), _ll(10, -20), _ll(10, 20), _ll(-10, 20), _ll(-10, -20)],
+                    [_ll(-1.5, -15), _ll(-1.5, 15), _ll(1.5, 15), _ll(1.5, -15), _ll(-1.5, -15)],
+                ],
+            },
+        }
+        bbox = (LON0 - 0.0003, LAT0 - 0.0003, LON0 + 0.0003, LAT0 + 0.0003)
+        curb_grid = _build_road_curb_index_for_markings([pave_feat], [bbox])
+
+        # Crosswalk extending 4 m onto both sidewalks and across the center median
+        cw = [_ll(-14, 0), _ll(14, 0)]
+        clipped = _clip_crosswalk_to_pavement_curbs(cw, curb_grid, curb_inset_m=0.18, min_span_m=2.0)
+        self.assertEqual(len(clipped), 2, f"Expected 2 median-split spans, got {clipped}")
+        left_xs = sorted((pt[0] - LON0) * M_PER_DEG_LON for pt in clipped[0])
+        right_xs = sorted((pt[0] - LON0) * M_PER_DEG_LON for pt in clipped[1])
+        self.assertAlmostEqual(left_xs[0], -9.82, delta=0.15)
+        self.assertAlmostEqual(left_xs[-1], -1.68, delta=0.15)
+        self.assertAlmostEqual(right_xs[0], 1.68, delta=0.15)
+        self.assertAlmostEqual(right_xs[-1], 9.82, delta=0.15)
+
 
 if __name__ == "__main__":
     unittest.main()

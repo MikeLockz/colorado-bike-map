@@ -256,6 +256,7 @@ struct MapLibreMapView: UIViewRepresentable {
     static let bikeRouteLayerIDs: Set<String> = [
         "bike-routes-designated",
         "bike-routes-sharrows-band",
+        "bike-routes-sharrows-fill",
         "bike-routes-sharrows",
         "bike-routes-lanes-casing",
         "bike-routes-lanes",
