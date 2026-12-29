@@ -15,6 +15,7 @@ from .common import DEFAULT_LAYER_NAME, DEFAULT_MAX_ZOOM, DEFAULT_MIN_ZOOM
 from .pavement import (
     DEFAULT_PAVEMENT_PATH,
     PAVEMENT_LAYER_NAME,
+    align_aerial_bike_crosswalks,
     load_pavement_features,
     prepare_curb_snapped_bike_features,
 )
@@ -153,6 +154,11 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             pavement_features,
             marking_features=marking_features,
         )
+        if marking_features:
+            curb_stats["aerial_bike_crosswalks_aligned"] = align_aerial_bike_crosswalks(
+                marking_features,
+                valid_features,
+            )
 
     compile_fc = {"type": "FeatureCollection", "features": valid_features}
 

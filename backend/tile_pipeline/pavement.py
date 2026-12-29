@@ -177,8 +177,13 @@ def _extract_linestrings(geom: dict) -> list[list[list[float]]]:
 def _build_curb_segment_index(
     pavement_features: list[dict],
     bike_features: list[dict],
-) -> dict[tuple[int, int], list[tuple[float, float, float, float]]]:
-    """Index only DRCOG Corridor curb segments near on-road bike-lane candidates."""
+) -> dict[tuple[int, int], list[tuple]]:
+    """Index only DRCOG Corridor curb segments near on-road bike-lane candidates.
+
+    Strips exact shared internal seam edges between abutting corridor polygons and tags
+    each segment with its source polygon index so ``_raycast_curb_distance`` also ignores
+    vertex-subdivided internal polygon seams.
+    """
     if not pavement_features:
         return {}
 
@@ -197,8 +202,9 @@ def _build_curb_segment_index(
     if not active_coarse:
         return {}
 
-    curb_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
-    for feat in pavement_features:
+    raw_segs: list[tuple[float, float, float, float, int, tuple]] = []
+    key_polys: dict[tuple, set[int]] = defaultdict(set)
+    for poly_idx, feat in enumerate(pavement_features):
         kind = (feat.get("properties") or {}).get("pave_kind")
         if kind not in ("corridor", "corridor_unpaved"):
             continue
@@ -230,9 +236,24 @@ def _build_curb_segment_index(
                         break
                 if not touches:
                     continue
-                seg = (x1, y1, x2, y2)
-                for fcell in _grid_cells_for_bbox(min_x, min_y, max_x, max_y, _FINE_CELL_DEG):
-                    curb_grid[fcell].append(seg)
+                k1 = (round(x1, 6), round(y1, 6))
+                k2 = (round(x2, 6), round(y2, 6))
+                canon = (k1, k2) if k1 <= k2 else (k2, k1)
+                key_polys[canon].add(poly_idx)
+                raw_segs.append((x1, y1, x2, y2, poly_idx, canon))
+
+    curb_grid: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+    for x1, y1, x2, y2, poly_idx, canon in raw_segs:
+        # Skip exact shared internal seam edges between 2+ abutting corridor polygons
+        if len(key_polys[canon]) >= 2:
+            continue
+        min_x = x1 if x1 < x2 else x2
+        max_x = x2 if x1 < x2 else x1
+        min_y = y1 if y1 < y2 else y2
+        max_y = y2 if y1 < y2 else y1
+        seg = (x1, y1, x2, y2, poly_idx)
+        for fcell in _grid_cells_for_bbox(min_x, min_y, max_x, max_y, _FINE_CELL_DEG):
+            curb_grid[fcell].append(seg)
     return curb_grid
 
 
@@ -317,9 +338,14 @@ def _raycast_curb_distance(
     lat0: float,
     mx: float,
     my: float,
-    curb_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]],
+    curb_grid: dict[tuple[int, int], list[tuple]],
 ) -> float | None:
-    """Cast ray P + t*N against nearby parallel curb segments and return nearest hit t (m)."""
+    """Cast ray P + t*N against nearby parallel curb segments and return nearest true curb hit t (m).
+
+    Paired hits within 0.35 m originating from two different corridor polygons indicate an
+    internal DRCOG tile-seam boundary (even when vertices are subdivided differently) and
+    are cancelled so the ray continues to the real outer/median curb.
+    """
     if not curb_grid:
         return None
     p_lon = lon0 + px / mx
@@ -331,8 +357,8 @@ def _raycast_curb_distance(
     min_lat = min(p_lat, e_lat)
     max_lat = max(p_lat, e_lat)
 
-    best_t: float | None = None
-    seen_segs: set[tuple[float, float, float, float]] = set()
+    hits: list[tuple[float, int]] = []
+    seen_segs: set[tuple] = set()
     for cell in _grid_cells_for_bbox(min_lon, min_lat, max_lon, max_lat, _FINE_CELL_DEG):
         bucket = curb_grid.get(cell)
         if not bucket:
@@ -345,6 +371,7 @@ def _raycast_curb_distance(
             ay = (seg[1] - lat0) * my
             bx = (seg[2] - lon0) * mx
             by = (seg[3] - lat0) * my
+            poly_id = int(seg[4]) if len(seg) >= 5 else -1
             sx = bx - ax
             sy = by - ay
             slen = math.hypot(sx, sy)
@@ -362,12 +389,31 @@ def _raycast_curb_distance(
             t = (rx * sy - ry * sx) / denom
             if t < _MIN_CURB_HIT_M or t > _MAX_CURB_HIT_M:
                 continue
-            if best_t is not None and t >= best_t:
-                continue
             u = (rx * ny - ry * nx) / denom
             if -0.02 <= u <= 1.02:
-                best_t = t
-    return best_t
+                hits.append((t, poly_id))
+
+    if not hits:
+        return None
+    hits.sort(key=lambda item: item[0])
+
+    # Group hits within 0.35 m: a single polygon hit (even at a shared vertex) is a real curb,
+    # whereas 2+ distinct polygons meeting at the same distance is an internal corridor seam.
+    i = 0
+    n_h = len(hits)
+    while i < n_h:
+        t0, pid0 = hits[i]
+        pids = {pid0}
+        j = i + 1
+        while j < n_h and (hits[j][0] - t0) <= 0.35:
+            pids.add(hits[j][1])
+            j += 1
+        # If multiple distinct known corridor polygons meet here, it's an internal seam -> skip!
+        if len(pids) >= 2 and -1 not in pids:
+            i = j
+            continue
+        return t0
+    return None
 
 
 def _fallback_curb_distance_m(props: dict) -> float:
@@ -910,15 +956,46 @@ def _convex_hull_2d(pts: list[tuple[float, float]]) -> list[tuple[float, float]]
     return lower[:-1] + upper[:-1]
 
 
+def _build_convex_planes(
+    raw_pts: list[tuple[float, float]],
+    lon0: float,
+    lat0: float,
+    mx: float,
+    my: float,
+    expand_m: float,
+) -> tuple[list[tuple[float, float, float]], float]:
+    local_pts = [((p[0] - lon0) * mx, (p[1] - lat0) * my) for p in raw_pts]
+    hull = _convex_hull_2d(local_pts)
+    if len(hull) < 3:
+        return [], 0.0
+    planes: list[tuple[float, float, float]] = []
+    n_h = len(hull)
+    max_r = 0.0
+    for i in range(n_h):
+        x0, y0 = hull[i]
+        x1, y1 = hull[(i + 1) % n_h]
+        max_r = max(max_r, math.hypot(x0, y0))
+        ex, ey = x1 - x0, y1 - y0
+        elen = math.hypot(ex, ey)
+        if elen < 1e-6:
+            continue
+        nx, ny = ey / elen, -ex / elen
+        d_out = nx * x0 + ny * y0 + expand_m
+        planes.append((nx, ny, d_out))
+    return planes, max_r
+
+
 def _build_aerial_intersection_throats(
     marking_features: list[dict] | None,
     *,
     expand_m: float = 1.4,
+    sharrow_stop_bar_expand_m: float = 0.85,
 ) -> list[dict]:
-    """Build exact convex throat hulls (in local meters) from aerial crosswalk clusters."""
+    """Build exact convex throat hulls (in local meters) from aerial crosswalk & stop-bar clusters."""
     if not marking_features:
         return []
     cw_pts_by_inter: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    sb_pts_by_inter: dict[str, list[tuple[float, float]]] = defaultdict(list)
     cw_count_by_inter: dict[str, int] = defaultdict(int)
     has_bike_throat: set[str] = set()
 
@@ -928,15 +1005,17 @@ def _build_aerial_intersection_throats(
         if not iid or not props.get("aerial_source"):
             continue
         mk = str(props.get("mark_kind") or "").strip()
+        geom = feat.get("geometry") or {}
+        coords = geom.get("coordinates") or []
         if mk in ("bike_crosswalk", "bike_box", "protected_corner_bikeway"):
             has_bike_throat.add(iid)
-        elif mk == "crosswalk":
-            geom = feat.get("geometry") or {}
-            coords = geom.get("coordinates") or []
-            if geom.get("type") == "LineString" and len(coords) >= 2:
-                cw_count_by_inter[iid] += 1
-                cw_pts_by_inter[iid].append((float(coords[0][0]), float(coords[0][1])))
-                cw_pts_by_inter[iid].append((float(coords[-1][0]), float(coords[-1][1])))
+        elif mk == "crosswalk" and geom.get("type") == "LineString" and len(coords) >= 2:
+            cw_count_by_inter[iid] += 1
+            cw_pts_by_inter[iid].append((float(coords[0][0]), float(coords[0][1])))
+            cw_pts_by_inter[iid].append((float(coords[-1][0]), float(coords[-1][1])))
+        elif mk == "stop_bar" and geom.get("type") == "LineString" and len(coords) >= 2:
+            sb_pts_by_inter[iid].append((float(coords[0][0]), float(coords[0][1])))
+            sb_pts_by_inter[iid].append((float(coords[-1][0]), float(coords[-1][1])))
 
     throats: list[dict] = []
     for iid, raw_pts in cw_pts_by_inter.items():
@@ -945,30 +1024,21 @@ def _build_aerial_intersection_throats(
         lon0 = sum(p[0] for p in raw_pts) / len(raw_pts)
         lat0 = sum(p[1] for p in raw_pts) / len(raw_pts)
         mx, my = _meters_per_deg(lat0)
-        local_pts = [((p[0] - lon0) * mx, (p[1] - lat0) * my) for p in raw_pts]
-        hull = _convex_hull_2d(local_pts)
-        if len(hull) < 3:
-            continue
-        # Precompute outward unit normals & half-plane constants (nx*x + ny*y <= d_out + expand_m)
-        planes: list[tuple[float, float, float]] = []
-        n_h = len(hull)
-        max_r = 0.0
-        for i in range(n_h):
-            x0, y0 = hull[i]
-            x1, y1 = hull[(i + 1) % n_h]
-            max_r = max(max_r, math.hypot(x0, y0))
-            ex, ey = x1 - x0, y1 - y0
-            elen = math.hypot(ex, ey)
-            if elen < 1e-6:
-                continue
-            # CCW hull -> outward normal is (ey, -ex) / elen
-            nx, ny = ey / elen, -ex / elen
-            d_out = nx * x0 + ny * y0 + expand_m
-            planes.append((nx, ny, d_out))
+        planes, max_r = _build_convex_planes(raw_pts, lon0, lat0, mx, my, expand_m)
         if len(planes) < 3:
             continue
-        pad_lon = (max_r + expand_m + 3.0) / mx
-        pad_lat = (max_r + expand_m + 3.0) / my
+        # Sharrow throat hull includes aerial stop_bar endpoints so incoming sharrows stop cleanly
+        # behind white stop bars while outgoing legs still stop flush at the crosswalk edge.
+        sb_pts = sb_pts_by_inter.get(iid) or []
+        if sb_pts:
+            sh_planes, sh_r = _build_convex_planes(raw_pts + sb_pts, lon0, lat0, mx, my, sharrow_stop_bar_expand_m)
+            if len(sh_planes) < 3:
+                sh_planes, sh_r = planes, max_r
+        else:
+            sh_planes, sh_r = planes, max_r
+        max_any_r = max(max_r, sh_r)
+        pad_lon = (max_any_r + expand_m + 3.0) / mx
+        pad_lat = (max_any_r + expand_m + 3.0) / my
         throats.append({
             "id": iid,
             "lon0": lon0,
@@ -976,13 +1046,19 @@ def _build_aerial_intersection_throats(
             "mx": mx,
             "my": my,
             "planes": planes,
+            "sharrow_planes": sh_planes,
             "bbox": (lon0 - pad_lon, lat0 - pad_lat, lon0 + pad_lon, lat0 + pad_lat),
             "has_bike_throat": iid in has_bike_throat,
         })
     return throats
 
 
-def _clip_line_outside_throat(coords: list[list[float]], throat: dict) -> list[list[list[float]]]:
+def _clip_line_outside_throat(
+    coords: list[list[float]],
+    throat: dict,
+    *,
+    planes_key: str = "planes",
+) -> list[list[list[float]]]:
     """Clip a WGS84 polyline outside one convex intersection throat hull (Cyrus-Beck)."""
     if len(coords) < 2:
         return [coords] if coords else []
@@ -993,7 +1069,7 @@ def _clip_line_outside_throat(coords: list[list[float]], throat: dict) -> list[l
         return [coords]
 
     lon0, lat0, mx, my = throat["lon0"], throat["lat0"], throat["mx"], throat["my"]
-    planes = throat["planes"]
+    planes = throat[planes_key]
     pieces: list[list[list[float]]] = []
     cur: list[list[float]] = []
 
@@ -1065,6 +1141,7 @@ def _clip_line_outside_throats(
     throats: list[dict],
     *,
     require_bike_throat: bool = False,
+    planes_key: str = "planes",
 ) -> tuple[list[list[list[float]]], bool]:
     """Clip a WGS84 polyline outside all matching aerial intersection throats."""
     active: list[list[list[float]]] = [coords]
@@ -1074,7 +1151,7 @@ def _clip_line_outside_throats(
             continue
         next_active: list[list[list[float]]] = []
         for seg in active:
-            clipped = _clip_line_outside_throat(seg, th)
+            clipped = _clip_line_outside_throat(seg, th, planes_key=planes_key)
             if len(clipped) != 1 or clipped[0] != seg:
                 did_clip = True
             next_active.extend(clipped)
@@ -1082,6 +1159,234 @@ def _clip_line_outside_throats(
         if not active:
             break
     return active, did_clip
+
+
+def _hermite_s_curve(
+    p0: list[float],
+    p1: list[float],
+    t_dir: tuple[float, float],
+    steps: int = 8,
+) -> list[list[float]]:
+    """Build a smooth cubic Hermite S-curve from p0 to p1 aligned along travel tangent t_dir."""
+    lon0, lat0 = float(p0[0]), float(p0[1])
+    mx, my = _meters_per_deg(lat0)
+    dx = (float(p1[0]) - lon0) * mx
+    dy = (float(p1[1]) - lat0) * my
+    tx, ty = t_dir
+    nx, ny = ty, -tx
+    along = dx * tx + dy * ty
+    across = dx * nx + dy * ny
+    pts: list[list[float]] = []
+    for i in range(steps + 1):
+        u = i / float(steps)
+        s_lat = u * u * (3.0 - 2.0 * u)
+        x = tx * (along * u) + nx * (across * s_lat)
+        y = ty * (along * u) + ny * (across * s_lat)
+        pts.append([round(lon0 + x / mx, 6), round(lat0 + y / my, 6)])
+    return pts
+
+
+def _slice_trim_end(coords: list[list[float]], trim_m: float, from_end: bool = True) -> list[list[float]]:
+    """Trim ``trim_m`` meters off the end (or start) of a WGS84 polyline."""
+    if len(coords) < 2 or trim_m <= 0.0:
+        return list(coords)
+    pts = list(reversed(coords)) if from_end else list(coords)
+    mx, my = _meters_per_deg(float(pts[0][1]))
+    acc = 0.0
+    out: list[list[float]] = []
+    for i in range(len(pts) - 1):
+        a, b = pts[i], pts[i + 1]
+        seg_len = math.hypot((b[0] - a[0]) * mx, (b[1] - a[1]) * my)
+        if acc + seg_len >= trim_m:
+            rem = max(0.0, trim_m - acc)
+            frac = rem / seg_len if seg_len > 1e-6 else 0.0
+            cut = [round(a[0] + (b[0] - a[0]) * frac, 6), round(a[1] + (b[1] - a[1]) * frac, 6)]
+            out = [cut] + pts[i + 1 :]
+            break
+        acc += seg_len
+    if not out:
+        return list(coords)
+    return list(reversed(out)) if from_end else out
+
+
+def _taper_sharrows_into_lanes(
+    sharrow_records: list[dict],
+    snapped_records: list[dict],
+    *,
+    taper_len_m: float = 6.5,
+    max_step_m: float = 4.5,
+) -> int:
+    """Smoothly taper z15+ sharrow endpoints into collinear bike-lane endpoints at shared OSM nodes."""
+    if not sharrow_records or not snapped_records:
+        return 0
+    lane_starts: dict[tuple[int, int], list[dict]] = defaultdict(list)
+    lane_ends: dict[tuple[int, int], list[dict]] = defaultdict(list)
+    for rec in snapped_records:
+        lane_starts[rec["orig_start_key"]].append(rec)
+        lane_ends[rec["orig_end_key"]].append(rec)
+
+    tapers = 0
+    for srec in sharrow_records:
+        sc = srec["feature"]["geometry"]["coordinates"]
+        if len(sc) < 2:
+            continue
+        slen = _polyline_length_m(sc)
+        # 1. Sharrow end -> bike lane start (e.g. SB 13th St sharrow -> interior bike lane)
+        end_candidates = lane_starts.get(srec["orig_end_key"])
+        if end_candidates and slen >= 4.0:
+            ts = _end_tangent_unit(sc, at_start=False)
+            if ts is not None:
+                mx, my = _meters_per_deg(float(sc[-1][1]))
+                best_target = None
+                best_dot = 0.70
+                for lrec in end_candidates:
+                    lc = lrec["feature"]["geometry"]["coordinates"]
+                    if len(lc) < 2:
+                        continue
+                    tl = _end_tangent_unit(lc, at_start=True)
+                    if tl is None:
+                        continue
+                    dot = ts[0] * tl[0] + ts[1] * tl[1]
+                    if dot < best_dot:
+                        continue
+                    gap = math.hypot((lc[0][0] - sc[-1][0]) * mx, (lc[0][1] - sc[-1][1]) * my)
+                    if 0.15 <= gap <= max_step_m:
+                        best_dot = dot
+                        best_target = lc[0]
+                if best_target is not None:
+                    use_taper = min(taper_len_m, slen * 0.45)
+                    trimmed = _slice_trim_end(sc, use_taper, from_end=True)
+                    if len(trimmed) >= 2:
+                        curve = _hermite_s_curve(trimmed[-1], best_target, ts, steps=8)
+                        sc = trimmed[:-1] + curve
+                        srec["feature"]["geometry"]["coordinates"] = sc
+                        slen = _polyline_length_m(sc)
+                        tapers += 1
+
+        # 2. Bike lane end -> sharrow start
+        start_candidates = lane_ends.get(srec["orig_start_key"])
+        if start_candidates and slen >= 4.0:
+            ts = _end_tangent_unit(sc, at_start=True)
+            if ts is not None:
+                mx, my = _meters_per_deg(float(sc[0][1]))
+                best_target = None
+                best_dot = 0.70
+                for lrec in start_candidates:
+                    lc = lrec["feature"]["geometry"]["coordinates"]
+                    if len(lc) < 2:
+                        continue
+                    tl = _end_tangent_unit(lc, at_start=False)
+                    if tl is None:
+                        continue
+                    dot = ts[0] * tl[0] + ts[1] * tl[1]
+                    if dot < best_dot:
+                        continue
+                    gap = math.hypot((lc[-1][0] - sc[0][0]) * mx, (lc[-1][1] - sc[0][1]) * my)
+                    if 0.15 <= gap <= max_step_m:
+                        best_dot = dot
+                        best_target = lc[-1]
+                if best_target is not None:
+                    use_taper = min(taper_len_m, slen * 0.45)
+                    trimmed = _slice_trim_end(sc, use_taper, from_end=False)
+                    if len(trimmed) >= 2:
+                        curve = _hermite_s_curve(best_target, trimmed[0], ts, steps=8)
+                        sc = curve + trimmed[1:]
+                        srec["feature"]["geometry"]["coordinates"] = sc
+                        tapers += 1
+    return tapers
+
+
+def align_aerial_bike_crosswalks(
+    marking_features: list[dict],
+    bike_features: list[dict],
+    *,
+    max_along_m: float = 6.5,
+    max_lat_m: float = 3.2,
+) -> int:
+    """Align aerial bike_crosswalk endpoints laterally to approaching z15+ bike lanes & contraflows.
+
+    Preserves the crossing's exact crosswalk-to-crosswalk span while ensuring diagonal crossings
+    (like 13th & Spruce SB) aim dead-center into both the northside bike lane and southside contraflow.
+    """
+    if not marking_features or not bike_features:
+        return 0
+
+    # Collect z15+ dedicated/protected bikeway endpoints with outward-pointing approach tangents
+    endpoints: list[tuple[float, float, float, float]] = []
+    for f in bike_features:
+        p = f.get("properties") or {}
+        sub = str(p.get("onroad_subtype") or "").strip().lower()
+        if sub not in ("lane", "protected") and not p.get("separate_cycleway"):
+            continue
+        tip = f.get("tippecanoe") or {}
+        if tip.get("maxzoom") is not None and int(tip["maxzoom"]) < 15:
+            continue
+        for ln in _extract_linestrings(f.get("geometry") or {}):
+            if len(ln) < 2:
+                continue
+            t0 = _end_tangent_unit(ln, at_start=True)
+            t1 = _end_tangent_unit(ln, at_start=False)
+            if t0 is not None:
+                endpoints.append((float(ln[0][0]), float(ln[0][1]), -t0[0], -t0[1]))
+            if t1 is not None:
+                endpoints.append((float(ln[-1][0]), float(ln[-1][1]), t1[0], t1[1]))
+
+    if not endpoints:
+        return 0
+
+    aligned_count = 0
+    for mf in marking_features:
+        mp = mf.get("properties") or {}
+        if mp.get("mark_kind") != "bike_crosswalk" or not mp.get("aerial_source"):
+            continue
+        g = mf.get("geometry") or {}
+        coords = g.get("coordinates") or []
+        if g.get("type") != "LineString" or len(coords) < 2:
+            continue
+        p0 = [float(coords[0][0]), float(coords[0][1])]
+        p1 = [float(coords[-1][0]), float(coords[-1][1])]
+        mx, my = _meters_per_deg(0.5 * (p0[1] + p1[1]))
+        dx = (p1[0] - p0[0]) * mx
+        dy = (p1[1] - p0[1]) * my
+        clen = math.hypot(dx, dy)
+        if clen < 4.0:
+            continue
+        ux, uy = dx / clen, dy / clen
+        nx, ny = uy, -ux
+
+        new_pts = [p0, p1]
+        changed = False
+        for end_i, (pt, out_ux, out_uy) in enumerate(((p0, -ux, -uy), (p1, ux, uy))):
+            best_lat_shift = None
+            best_score = float("inf")
+            for elon, elat, etx, ety in endpoints:
+                if abs(elon - pt[0]) > 0.0002 or abs(elat - pt[1]) > 0.00018:
+                    continue
+                # Endpoint must face roughly toward the crossing (within ~35 deg)
+                if abs(etx * ux + ety * uy) < 0.80:
+                    continue
+                vx = (elon - pt[0]) * mx
+                vy = (elat - pt[1]) * my
+                along = vx * out_ux + vy * out_uy
+                if along < -1.0 or along > max_along_m:
+                    continue
+                lat = vx * nx + vy * ny
+                if abs(lat) > max_lat_m:
+                    continue
+                score = abs(lat) + 0.35 * max(0.0, along)
+                if score < best_score:
+                    best_score = score
+                    best_lat_shift = lat
+            if best_lat_shift is not None and abs(best_lat_shift) >= 0.15:
+                new_pts[end_i] = [
+                    round(pt[0] + (nx * best_lat_shift) / mx, 6),
+                    round(pt[1] + (ny * best_lat_shift) / my, 6),
+                ]
+                changed = True
+        if changed:
+            mf["geometry"] = {"type": "LineString", "coordinates": new_pts}
+            aligned_count += 1
+    return aligned_count
 
 
 def prepare_curb_snapped_bike_features(
@@ -1164,6 +1469,7 @@ def prepare_curb_snapped_bike_features(
                         [list(pt[:2]) for pt in ln],
                         aerial_throats,
                         require_bike_throat=is_sep_cycleway,
+                        planes_key="sharrow_planes" if is_centered_sharrow else "planes",
                     )
                     if did_c:
                         any_clipped = True
@@ -1291,10 +1597,11 @@ def prepare_curb_snapped_bike_features(
         })
     if sharrow_records:
         _weld_shared_node_endpoints(sharrow_records, max_weld_m=4.5)
+    sharrow_lane_tapers = _taper_sharrows_into_lanes(sharrow_records, snapped_records)
 
     # Clip z15+ curb-snapped bike lanes cleanly outside aerial bike-crossing throats (so aerial
     # green bike crossrides carry cyclists cleanly through without floating cyan stubs) and clip
-    # z15+ sharrow bands cleanly outside all aerial intersection throats.
+    # z15+ sharrow bands cleanly behind incoming stop bars & crosswalks.
     final_snapped: list[dict] = []
     throat_lane_clips = 0
     for rec in snapped_records:
@@ -1319,7 +1626,10 @@ def prepare_curb_snapped_bike_features(
         f = rec["feature"]
         if aerial_throats:
             c_segs, did_c = _clip_line_outside_throats(
-                f["geometry"]["coordinates"], aerial_throats, require_bike_throat=False
+                f["geometry"]["coordinates"],
+                aerial_throats,
+                require_bike_throat=False,
+                planes_key="sharrow_planes",
             )
             if did_c:
                 throat_sharrow_clips += 1
@@ -1340,6 +1650,7 @@ def prepare_curb_snapped_bike_features(
         "curb_endpoints_welded": post_welds,
         "curb_t_overshoots_trimmed": t_trims,
         "sharrow_lane_features": len(final_sharrows),
+        "sharrow_lane_tapers": sharrow_lane_tapers,
         "aerial_throats_indexed": len(aerial_throats),
         "aerial_throat_lane_clips": throat_lane_clips,
         "aerial_throat_sharrow_clips": throat_sharrow_clips,

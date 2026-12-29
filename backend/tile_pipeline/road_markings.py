@@ -28,6 +28,8 @@ from statistics import median
 from .common import DEFAULT_BIKE_CROSSWALK_WIDTH_M, DEFAULT_CROSSWALK_WIDTH_M
 from .pavement import (
     _FINE_CELL_DEG,
+    _build_aerial_intersection_throats,
+    _clip_line_outside_throats,
     _compute_vertex_tangents,
     _grid_cells_for_bbox,
     _meters_per_deg,
@@ -399,8 +401,8 @@ def _measure_curb_half_widths(
 def _build_road_curb_index_for_markings(
     pavement_features: list[dict],
     road_bboxes: list[tuple[float, float, float, float]],
-) -> dict[tuple[int, int], list[tuple[float, float, float, float]]]:
-    """Index DRCOG Corridor curb segments near arterial/collector roads."""
+) -> dict[tuple[int, int], list[tuple]]:
+    """Index DRCOG Corridor curb segments near arterial/collector roads, excluding internal seams."""
     if not pavement_features or not road_bboxes:
         return {}
     coarse_deg = 0.0010
@@ -409,8 +411,9 @@ def _build_road_curb_index_for_markings(
         for cell in _grid_cells_for_bbox(min_lon, min_lat, max_lon, max_lat, coarse_deg, pad_cells=1):
             active_coarse.add(cell)
 
-    curb_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
-    for feat in pavement_features:
+    raw_segs: list[tuple[float, float, float, float, int, tuple]] = []
+    key_polys: dict[tuple, set[int]] = defaultdict(set)
+    for poly_idx, feat in enumerate(pavement_features):
         kind = (feat.get("properties") or {}).get("pave_kind")
         if kind != "corridor":
             continue
@@ -449,9 +452,23 @@ def _build_road_curb_index_for_markings(
                         break
                 if not touches:
                     continue
-                seg = (x1, y1, x2, y2)
-                for fcell in _grid_cells_for_bbox(min_x, min_y, max_x, max_y, _FINE_CELL_DEG):
-                    curb_grid[fcell].append(seg)
+                k1 = (round(x1, 6), round(y1, 6))
+                k2 = (round(x2, 6), round(y2, 6))
+                canon = (k1, k2) if k1 <= k2 else (k2, k1)
+                key_polys[canon].add(poly_idx)
+                raw_segs.append((x1, y1, x2, y2, poly_idx, canon))
+
+    curb_grid: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+    for x1, y1, x2, y2, poly_idx, canon in raw_segs:
+        if len(key_polys[canon]) >= 2:
+            continue
+        min_x = x1 if x1 < x2 else x2
+        max_x = x2 if x1 < x2 else x1
+        min_y = y1 if y1 < y2 else y2
+        max_y = y2 if y1 < y2 else y1
+        seg = (x1, y1, x2, y2, poly_idx)
+        for fcell in _grid_cells_for_bbox(min_x, min_y, max_x, max_y, _FINE_CELL_DEG):
+            curb_grid[fcell].append(seg)
     return curb_grid
 
 
@@ -1022,6 +1039,38 @@ def build_road_markings_features(
     features: list[dict] = []
     counts = defaultdict(int)
 
+    # Build convex intersection throats (crosswalks + stop bars + 0.75 m buffer) from aerial
+    # markings so car lane lines (lane_dash, lane_solid, center_yellow) stop cleanly right at
+    # solid white stop bars and NEVER draw inside the intersection box.
+    aerial_clip_throats = _build_aerial_intersection_throats(
+        aerial_raw_features,
+        expand_m=1.0,
+        sharrow_stop_bar_expand_m=0.75,
+    )
+
+    def _emit_car_line(coords_ll: list[list[float]], mk: str) -> None:
+        pieces = (
+            _clip_line_outside_throats(coords_ll, aerial_clip_throats, planes_key="sharrow_planes")[0]
+            if aerial_clip_throats
+            else [coords_ll]
+        )
+        for piece in pieces:
+            if len(piece) < 2:
+                continue
+            mid_pt = piece[len(piece) // 2]
+            # Suppress short residual slivers stranded inside a non-aerial major intersection box
+            mx_p, my_p = _meters_per_deg(mid_pt[1])
+            plen = sum(
+                math.hypot((b[0] - a[0]) * mx_p, (b[1] - a[1]) * my_p)
+                for a, b in zip(piece, piece[1:])
+            )
+            if plen < 3.5:
+                continue
+            if plen < 18.0 and _inside_intersection_box(mid_pt[0], mid_pt[1], extra_m=0.0):
+                continue
+            features.append(_emit_marking(piece, mk, layer_name))
+            counts[mk] += 1
+
     # Pass 3: Emit road lane markings and rotated Point turn-lane arrow symbols
     for spec in road_specs:
         pts = spec["pts"]
@@ -1030,8 +1079,11 @@ def build_road_markings_features(
         total_len = spec["total_len"]
         lon0, lat0, mx, my = spec["lon0"], spec["lat0"], spec["mx"], spec["my"]
 
-        s0_line = max(min(total_len * 0.35, spec["start_setback"]), spec["start_taper"])
-        s1_line = total_len - max(min(total_len * 0.35, spec["end_setback"]), spec["end_taper"])
+        # Never cap intersection setbacks to a fraction of total_len: interior dual-carriageway
+        # links inside an intersection (where start_setback + end_setback >= total_len) must
+        # emit ZERO car lane dividers inside the intersection box.
+        s0_line = max(spec["start_setback"], spec["start_taper"])
+        s1_line = total_len - max(spec["end_setback"], spec["end_taper"])
 
         if s1_line - s0_line >= 4.0:
             sub_pts = _slice_local_polyline(pts, cum, s0_line, s1_line)
@@ -1039,19 +1091,15 @@ def build_road_markings_features(
                 sub_t = _compute_vertex_tangents(sub_pts)
                 m_n = len(sub_pts)
                 for y_off in spec["yellow_offs"]:
-                    features.append(_emit_marking(
+                    _emit_car_line(
                         _offset_local_to_lonlat(sub_pts, sub_t, [y_off] * m_n, lon0, lat0, mx, my),
                         "center_yellow",
-                        layer_name,
-                    ))
-                    counts["center_yellow"] += 1
+                    )
                 for d_off, mk in spec["dash_offs"]:
-                    features.append(_emit_marking(
+                    _emit_car_line(
                         _offset_local_to_lonlat(sub_pts, sub_t, [d_off] * m_n, lon0, lat0, mx, my),
                         mk,
-                        layer_name,
-                    ))
-                    counts[mk] += 1
+                    )
 
         # Turn-lane arrows: forward lanes (rotated Point SDF icon)
         tl_fwd = spec["tl_fwd"]
@@ -1188,8 +1236,15 @@ def build_road_markings_features(
             )
             pairs = [(ya[0], yb[0]), (ya[1], yb[1])] if d_direct <= d_swap else [(ya[0], yb[1]), (ya[1], yb[0])]
             for p_start, p_end in pairs:
-                features.append(_emit_marking(_build_hermite_taper(p_start, p_end, t_a_in), "center_yellow", layer_name))
-                counts["center_yellow_tapers"] += 1
+                taper_ll = _build_hermite_taper(p_start, p_end, t_a_in)
+                taper_pieces = (
+                    _clip_line_outside_throats(taper_ll, aerial_clip_throats, planes_key="sharrow_planes")[0]
+                    if aerial_clip_throats
+                    else [taper_ll]
+                )
+                for piece in taper_pieces:
+                    features.append(_emit_marking(piece, "center_yellow", layer_name))
+                    counts["center_yellow_tapers"] += 1
 
         # Also smoothly connect matching white lane dividers within <= 1.6 m laterally across the taper
         if sa["dash_offs"] and sb["dash_offs"]:
@@ -1210,8 +1265,15 @@ def build_road_markings_features(
                         best_j = j
                 if best_j is not None:
                     used_b.add(best_j)
-                    features.append(_emit_marking(_build_hermite_taper(pa, db[best_j], t_a_in), "lane_dash", layer_name))
-                    counts["lane_dash_tapers"] += 1
+                    taper_ll = _build_hermite_taper(pa, db[best_j], t_a_in)
+                    taper_pieces = (
+                        _clip_line_outside_throats(taper_ll, aerial_clip_throats, planes_key="sharrow_planes")[0]
+                        if aerial_clip_throats
+                        else [taper_ll]
+                    )
+                    for piece in taper_pieces:
+                        features.append(_emit_marking(piece, "lane_dash", layer_name))
+                        counts["lane_dash_tapers"] += 1
 
     # Emit marked crosswalk centerlines (and green bike-crossing stripes when bike-designated),
     # suppressing noisy/duplicate OSM crossings inside aerial-reconstructed intersections.

@@ -1044,11 +1044,11 @@ def extract_intersection_geojson(
         my = sum(p[1] for p in pts) / len(pts)
         if math.hypot(mx - img_c, my - img_c) * m_per_px > 26.5:
             continue
-        span = _clip_ray_px(mx, my, ux, uy, corridor_u, inset_px=8.0, max_half_px=175.0)
+        span = _clip_ray_px(mx, my, ux, uy, corridor_u, inset_px=8.0, max_half_px=250.0)
         if span is None:
             continue
         (x0, y0), (x1, y1) = span
-        if math.hypot(x1 - x0, y1 - y0) * m_per_px > 29.0:
+        if math.hypot(x1 - x0, y1 - y0) * m_per_px > 46.0:
             ts_det = [(p[0] - mx) * ux + (p[1] - my) * uy for p in pts]
             cand = LineString([(mx + (min(ts_det) - 45.0) * ux, my + (min(ts_det) - 45.0) * uy),
                                (mx + (max(ts_det) + 45.0) * ux, my + (max(ts_det) + 45.0) * uy)])
@@ -1113,11 +1113,11 @@ def extract_intersection_geojson(
             )
             if already:
                 continue
-            span = _clip_ray_px(mx, my, ux, uy, corridor_u, inset_px=8.0, max_half_px=170.0)
+            span = _clip_ray_px(mx, my, ux, uy, corridor_u, inset_px=8.0, max_half_px=240.0)
             if span is None:
                 continue
             (x0, y0), (x1, y1) = span
-            if math.hypot(x1 - x0, y1 - y0) * m_per_px > 28.0:
+            if math.hypot(x1 - x0, y1 - y0) * m_per_px > 44.0:
                 continue
             nx, ny = -uy, ux
             mid_x, mid_y = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
@@ -1221,14 +1221,29 @@ def extract_intersection_geojson(
                     matched_cw = cw
 
         if matched_cw is not None:
-            c_ux, c_uy = matched_cw["ux"], matched_cw["uy"]
-            in_off_px = max(22.0, min(145.0, (mx - matched_cw["mid_px"][0]) * (-matched_cw["nx"]) + (my - matched_cw["mid_px"][1]) * (-matched_cw["ny"])))
-            base_x = matched_cw["mid_px"][0] - matched_cw["nx"] * in_off_px
-            base_y = matched_cw["mid_px"][1] - matched_cw["ny"] * in_off_px
+            cw_ang_diff = angle_diff_rad(ang, matched_cw["angle"])
+            is_diagonal_cv = (
+                int(bc.get("dash_count") or 0) >= 4
+                and float(bc.get("length_m") or 0.0) >= 7.0
+                and math.radians(6.0) <= cw_ang_diff <= math.radians(28.0)
+            )
+            if is_diagonal_cv:
+                # Preserve true diagonal bike-crossing bearing (e.g. 13th & Spruce SB shifting
+                # from interior bike lane back to west-of-median contraflow lane).
+                c_ux, c_uy = ux, uy
+                base_x, base_y = mx, my
+                eff_ang = ang
+            else:
+                c_ux, c_uy = matched_cw["ux"], matched_cw["uy"]
+                in_off_px = max(22.0, min(145.0, (mx - matched_cw["mid_px"][0]) * (-matched_cw["nx"]) + (my - matched_cw["mid_px"][1]) * (-matched_cw["ny"])))
+                base_x = matched_cw["mid_px"][0] - matched_cw["nx"] * in_off_px
+                base_y = matched_cw["mid_px"][1] - matched_cw["ny"] * in_off_px
+                eff_ang = matched_cw["angle"]
+
             # Deduplicate parallel bike crossrides by lateral separation (< 2.5 m) rather than cw_ref
             # so dual parallel crossrides (e.g. contraflow SB + NB 13th & Spruce) are both preserved.
             if any(
-                angle_diff_rad(math.atan2(c_uy, c_ux) % math.pi, math.atan2(t["uy"], t["ux"]) % math.pi) <= math.radians(22.0)
+                angle_diff_rad(math.atan2(c_uy, c_ux) % math.pi, math.atan2(t["uy"], t["ux"]) % math.pi) <= math.radians(26.0)
                 and abs(
                     (base_x - 0.5 * (t["p0_px"][0] + t["p1_px"][0])) * (-c_uy)
                     + (base_y - 0.5 * (t["p0_px"][1] + t["p1_px"][1])) * c_ux
@@ -1237,8 +1252,12 @@ def extract_intersection_geojson(
             ):
                 continue
 
-            t0 = (matched_cw["p0_px"][0] - base_x) * c_ux + (matched_cw["p0_px"][1] - base_y) * c_uy
-            t1 = (matched_cw["p1_px"][0] - base_x) * c_ux + (matched_cw["p1_px"][1] - base_y) * c_uy
+            if is_diagonal_cv:
+                t0 = (p0[0] - base_x) * c_ux + (p0[1] - base_y) * c_uy
+                t1 = (p1[0] - base_x) * c_ux + (p1[1] - base_y) * c_uy
+            else:
+                t0 = (matched_cw["p0_px"][0] - base_x) * c_ux + (matched_cw["p0_px"][1] - base_y) * c_uy
+                t1 = (matched_cw["p1_px"][0] - base_x) * c_ux + (matched_cw["p1_px"][1] - base_y) * c_uy
             if t0 > t1:
                 t0, t1 = t1, t0
 
@@ -1246,7 +1265,7 @@ def extract_intersection_geojson(
             for ocw in merged_cws:
                 if ocw is matched_cw:
                     continue
-                if angle_diff_rad(matched_cw["angle"], ocw["angle"]) >= math.radians(55.0):
+                if angle_diff_rad(eff_ang, ocw["angle"]) >= math.radians(50.0):
                     ou_x, ou_y = ocw["ux"], ocw["uy"]
                     det = c_ux * (-ou_y) - c_uy * (-ou_x)
                     if abs(det) > 1e-4:
@@ -1256,8 +1275,12 @@ def extract_intersection_geojson(
             if len(perp_ts) >= 2:
                 p_lo, p_hi = min(perp_ts) + 14.0, max(perp_ts) - 14.0
                 if p_hi - p_lo >= 80.0:
-                    t0 = max(t0 - 15.0, p_lo)
-                    t1 = min(t1 + 15.0, p_hi)
+                    if is_diagonal_cv:
+                        # Anchor diagonal crossing cleanly from inner edge of one crosswalk to the other
+                        t0, t1 = p_lo, p_hi
+                    else:
+                        t0 = max(t0 - 15.0, p_lo)
+                        t1 = min(t1 + 15.0, p_hi)
 
             sx0, sy0 = base_x + t0 * c_ux, base_y + t0 * c_uy
             sx1, sy1 = base_x + t1 * c_ux, base_y + t1 * c_uy
@@ -1355,62 +1378,99 @@ def extract_intersection_geojson(
         r_ux, r_uy = (ux, uy) if (ux * rx_in + uy * ry_in >= 0) else (-ux, -uy)
 
         adv_box = next((ab for ab in approach_boxes if ab["cw_idx"] == idx_cw), None)
-        setback_px = (cw["bar_depth_m"] * 0.5 + 2.1) / m_per_px
+        setback_px: float | None = None
         if adv_box is not None:
             setback_px = adv_box["depth_end_px"] + 4.0
         else:
             cw_line = LineString([cw["p0_px"], cw["p1_px"]])
+            best_sb_d: float | None = None
             for sb in white_res["stop_bars"]:
+                sb_ang = math.atan2(sb["p1_px"][1] - sb["p0_px"][1], sb["p1_px"][0] - sb["p0_px"][0]) % math.pi
+                if angle_diff_rad(sb_ang, cw["angle"]) > math.radians(22.0):
+                    continue
                 sbl = LineString([sb["p0_px"], sb["p1_px"]])
                 d_px = cw_line.distance(sbl)
                 if 14.0 <= d_px <= 70.0:
                     sb_mx = 0.5 * (sb["p0_px"][0] + sb["p1_px"][0])
                     sb_my = 0.5 * (sb["p0_px"][1] + sb["p1_px"][1])
                     if (sb_mx - cw["mid_px"][0]) * nx + (sb_my - cw["mid_px"][1]) * ny > 8.0:
-                        setback_px = d_px
-                        break
+                        if best_sb_d is None or d_px < best_sb_d:
+                            best_sb_d = d_px
+            setback_px = best_sb_d
+
+        # Only emit a stop bar when aerial CV detected a real painted stop bar (or advance bike box)
+        # on this leg — never fabricate one where only traffic-signal mast-arm poles exist.
+        if setback_px is None:
+            continue
 
         sb_mid_x = cw["mid_px"][0] + nx * setback_px
         sb_mid_y = cw["mid_px"][1] + ny * setback_px
 
-        # Check OSM one-way direction on this leg so we NEVER fabricate a stop bar on an outgoing
-        # one-way leg (e.g. west leg of westbound Spruce St) and span full incoming width on one-way approaches.
+        full_span = _clip_ray_px(sb_mid_x, sb_mid_y, r_ux, r_uy, corridor_u, inset_px=6.0, max_half_px=250.0)
+        if full_span is None:
+            continue
+        (fx0, fy0), (fx1, fy1) = full_span
+
+        # Check OSM one-way direction across the FULL width of this leg so we:
+        #   1) NEVER fabricate a stop bar on an outgoing one-way leg,
+        #   2) span full width on a true one-way approach, and
+        #   3) on wide divided boulevards (separate inward & outward oneway=yes ways, e.g. 120th Ave),
+        #      NEVER misclassify the entire boulevard as oneway_in — bound the stop bar to the
+        #      incoming carriageway only!
         leg_oneway_mode = "twoway"
+        divided_split_frac: float | None = None
         if osm_oneway_idx is not None:
-            sb_lon, sb_lat = proj.px_to_lonlat(sb_mid_x, sb_mid_y)
-            sb_pt = Point(sb_lon, sb_lat)
+            f0_lon, f0_lat = proj.px_to_lonlat(fx0, fy0)
+            f1_lon, f1_lat = proj.px_to_lonlat(fx1, fy1)
+            span_ll = LineString([(f0_lon, f0_lat), (f1_lon, f1_lat)])
             # Pixel (nx, ny) points outward from center; geographic ENU inward direction is (-nx, +ny)
             in_ex, in_ey = -nx, ny
-            d_deg = 0.00012
+            min_slon, min_slat, max_slon, max_slat = span_ll.bounds
+            pad_deg = 0.00010
             saw_twoway = False
             saw_inward = False
             saw_outward = False
-            for r_shp, r_meta in osm_oneway_idx.query_bbox(sb_lon - d_deg, sb_lat - d_deg, sb_lon + d_deg, sb_lat + d_deg):
-                # Distance in approx meters
-                if r_shp.distance(sb_pt) * 100000.0 > 10.5:
+            inward_ts: list[float] = []
+            outward_ts: list[float] = []
+            span_px_len = max(1.0, math.hypot(fx1 - fx0, fy1 - fy0))
+            for r_shp, r_meta in osm_oneway_idx.query_bbox(
+                min_slon - pad_deg, min_slat - pad_deg, max_slon + pad_deg, max_slat + pad_deg
+            ):
+                if r_shp.distance(span_ll) * 100000.0 > 7.5:
                     continue
                 dot_in = r_meta["ux"] * in_ex + r_meta["uy"] * in_ey
                 if abs(dot_in) < 0.72:
                     continue
+                # Project hit location onto full_span [0..1] (0 = left/outgoing curb, 1 = right/incoming curb)
+                c_pt = r_shp.interpolate(r_shp.project(span_ll.centroid))
+                c_px = proj.lonlat_to_px(c_pt.x, c_pt.y)
+                frac = ((c_px[0] - fx0) * r_ux + (c_px[1] - fy0) * r_uy) / span_px_len
                 if not r_meta["oneway"]:
                     saw_twoway = True
                 elif dot_in > 0.0:
                     saw_inward = True
+                    inward_ts.append(frac)
                 else:
                     saw_outward = True
+                    outward_ts.append(frac)
             if not saw_twoway and saw_outward and not saw_inward:
                 continue  # Outgoing one-way leg: no stop bar!
             if not saw_twoway and saw_inward and not saw_outward:
                 leg_oneway_mode = "oneway_in"
+            elif saw_inward and saw_outward and inward_ts and outward_ts:
+                # Divided boulevard: split stop bar cleanly between incoming and outgoing carriageways!
+                in_f = min(inward_ts)
+                out_f = max(outward_ts)
+                if in_f > out_f:
+                    divided_split_frac = max(0.25, min(0.75, 0.5 * (in_f + out_f)))
 
-        full_span = _clip_ray_px(sb_mid_x, sb_mid_y, r_ux, r_uy, corridor_u, inset_px=6.0, max_half_px=175.0)
-        if full_span is None:
-            continue
-        (fx0, fy0), (fx1, fy1) = full_span
         if leg_oneway_mode == "oneway_in":
             sb_half = LineString([(fx0, fy0), (fx1, fy1)])
         else:
-            sb_half = LineString([(0.5 * (fx0 + fx1), 0.5 * (fy0 + fy1)), (fx1, fy1)])
+            split_f = divided_split_frac if divided_split_frac is not None else 0.5
+            sx = fx0 + (fx1 - fx0) * split_f
+            sy = fy0 + (fy1 - fy0) * split_f
+            sb_half = LineString([(sx, sy), (fx1, fy1)])
         if median_u is not None and sb_half.intersects(median_u):
             diff = sb_half.difference(median_u.buffer(3.0))
             parts = [diff] if diff.geom_type == "LineString" else (
