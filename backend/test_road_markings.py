@@ -390,6 +390,75 @@ class TestRoadMarkings(unittest.TestCase):
                         f"Car lane line vertex inside intersection box: ({x:.1f}, {y:.1f})",
                     )
 
+    def test_flared_oneway_gore_anchors_lanes_to_stable_curb_and_neighbors(self):
+        # Mirrors NB Sheridan Blvd approaching W 120th Ave:
+        # - Way 10 (y=0..65): 5 lanes (left|left|||right), tight curbs at x=-11.5..+6.4 (w_drive~17.2m)
+        # - Way 11 (y=65..95): 4 lanes (left|left||), left median steady at x=-11.4, right curb flares to +8.5
+        # Lanes on Way 11 must stay anchored to the left median curb (~-11.05) and align smoothly
+        # with Way 10's leftmost 3 dividers (~-7.6, -4.2, -0.7) instead of re-centering into the right gore.
+        def _pt(x, y):
+            return [round(LON0 + x / M_PER_DEG_LON, 6), round(LAT0 + y / M_PER_DEG_LAT, 6)]
+
+        osm = {
+            "elements": [
+                _node(1, 0, 0),
+                _node(2, 0, 65),
+                _node(3, 0, 95),
+                _way(10, [1, 2], {
+                    "highway": "primary",
+                    "oneway": "yes",
+                    "lanes": "5",
+                    "turn:lanes": "left|left|||right",
+                }),
+                _way(11, [2, 3], {
+                    "highway": "primary",
+                    "oneway": "yes",
+                    "lanes": "4",
+                    "turn:lanes": "left|left||",
+                }),
+            ]
+        }
+        pave = [{
+            "type": "Feature",
+            "properties": {"pave_kind": "corridor"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[
+                    _pt(-11.5, -5),
+                    _pt(6.4, -5),
+                    _pt(6.4, 65),
+                    _pt(8.8, 100),
+                    _pt(-11.4, 100),
+                    _pt(-11.5, -5),
+                ]],
+            },
+        }]
+        feats, _ = road_markings.build_road_markings_features(pave, osm_data=osm, aerial_markings_path=None)
+
+        # Sample lane dividers on way 10 (mid y~30) and way 11 (mid y~85)
+        w10_xs = []
+        w11_xs = []
+        for f in feats:
+            if f["properties"]["mark_kind"] not in ("lane_dash", "lane_solid"):
+                continue
+            coords = f["geometry"]["coordinates"]
+            ys = [(pt[1] - LAT0) * M_PER_DEG_LAT for pt in coords]
+            xs = [(pt[0] - LON0) * M_PER_DEG_LON for pt in coords]
+            mid_y = 0.5 * (min(ys) + max(ys))
+            mid_x = 0.5 * (xs[0] + xs[-1])
+            if 15.0 <= mid_y <= 50.0:
+                w10_xs.append(mid_x)
+            elif 76.0 <= mid_y <= 92.0:
+                w11_xs.append(mid_x)
+
+        w10_xs.sort()
+        w11_xs.sort()
+        self.assertEqual(len(w10_xs), 4)
+        self.assertEqual(len(w11_xs), 3)
+        # All 3 continuing dividers on way 11 must align within 0.6 m of way 10's leftmost 3 dividers
+        for x10, x11 in zip(w10_xs[:3], w11_xs):
+            self.assertAlmostEqual(x10, x11, delta=0.6)
+
 
 if __name__ == "__main__":
     unittest.main()
