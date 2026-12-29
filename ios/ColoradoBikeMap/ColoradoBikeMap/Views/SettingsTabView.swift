@@ -517,8 +517,113 @@ struct SettingsTabView: View {
                     .tint(.primaryMint)
                 }
                 .padding(16)
+
+                if viewModel.showOfficialRoutesLayer {
+                    Divider()
+                        .background(Color.onSurfaceVariant.opacity(0.12))
+                        .padding(.horizontal, 16)
+
+                    bikeDesignationsLegend
+                        .padding(16)
+                }
             }
         }
+    }
+
+    private var bikeDesignationsLegend: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("BIKE DESIGNATIONS")
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundColor(.onSurfaceVariant)
+                Spacer()
+                Text(viewModel.mapTheme.displayName)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.onSurfaceVariant.opacity(0.8))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(BikeRouteDesignation.allCases) { designation in
+                    HStack(spacing: 10) {
+                        bikeRouteLegendSwatch(designation, theme: viewModel.mapTheme)
+                        Text(designation.title)
+                            .font(.system(size: 12))
+                            .foregroundColor(.onSurfaceVariant)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bikeRouteLegendSwatch(_ designation: BikeRouteDesignation, theme: MapTheme) -> some View {
+        let color = designation.color(for: theme)
+        let isDaylight = theme == .daylight
+
+        ZStack {
+            if isDaylight {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color(hex: "#f2f3f5"))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(Color.black.opacity(0.14), lineWidth: 0.75)
+                    )
+            }
+
+            switch designation.swatchStyle {
+            case .spineGlow, .loopGlow:
+                RoundedRectangle(cornerRadius: 2.5)
+                    .fill(color)
+                    .frame(width: 24, height: 5)
+                    .shadow(color: color.opacity(isDaylight ? 0.35 : 0.55), radius: 3, x: 0, y: 0)
+            case .solid(let height):
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(color)
+                    .frame(width: 24, height: height)
+                    .opacity(designation == .bikeLane ? 0.86 : 1.0)
+            case .protectedBarrier:
+                let barrierColor = Color(hex: designation.barrierHexColor(for: theme) ?? "#f8fafc")
+                VStack(spacing: 1) {
+                    Path { path in
+                        path.move(to: CGPoint(x: 0, y: 0.75))
+                        path.addLine(to: CGPoint(x: 24, y: 0.75))
+                    }
+                    .stroke(
+                        barrierColor.opacity(isDaylight ? 0.92 : 0.85),
+                        style: StrokeStyle(lineWidth: 1.5, dash: [3.5, 2.5])
+                    )
+                    .frame(width: 24, height: 1.5)
+
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(color)
+                        .frame(width: 24, height: 3.5)
+                }
+            case .dashed(let dash, let gap, let height, let opacity):
+                Path { path in
+                    path.move(to: CGPoint(x: 0, y: height / 2))
+                    path.addLine(to: CGPoint(x: 24, y: height / 2))
+                }
+                .stroke(
+                    color.opacity(opacity),
+                    style: StrokeStyle(lineWidth: height, lineCap: .round, dash: [dash, gap])
+                )
+                .frame(width: 24, height: height)
+            case .sharrowBand:
+                let glyphColor = Color(hex: designation.glyphHexColor(for: theme) ?? "#d8b4fe")
+                ZStack {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(color.opacity(isDaylight ? 0.24 : 0.28))
+                        .frame(width: 24, height: 9)
+                    Text("»")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(glyphColor)
+                        .offset(y: -0.5)
+                }
+            }
+        }
+        .frame(width: 30, height: 15)
     }
 
     private var offlineMapsSection: some View {

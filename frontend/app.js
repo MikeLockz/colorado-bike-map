@@ -243,12 +243,16 @@ function summarizeRouteSegments(segments = []) {
 }
 
 const OFFICIAL_ROUTE_COLORS = {
+    featured_spine: "#22d3ee",
+    featured_loop: "#f59e0b",
     paths: "#2dd4bf",
     sidepath: "#7fa9a0",
     soft: "#e2b07e",
     protected: "#818cf8",
     lanes: "#38bdf8",
+    sharrow: "#a78bfa",
     designated: "#c084fc",
+    connectors: "#94a3b8",
     other: "#94a3b8",
     "Multi-Use Path": "#2dd4bf",
     "Bike Park Path": "#2dd4bf",
@@ -259,6 +263,7 @@ const OFFICIAL_ROUTE_COLORS = {
     "Separated Bike Lane": "#818cf8",
     "Contra Flow Bike Lane": "#818cf8",
     "On-Street Bike Lane": "#38bdf8",
+    "Shared Lane (Sharrow)": "#a78bfa",
     "Designated Bike Route": "#c084fc",
     "Bikeable Shoulder": "#94a3b8"
 };
@@ -928,9 +933,13 @@ function syncPlanOverlayLayerVisibility() {
 }
 
 function syncMapThemeUI() {
+    const isDaylight = currentMapTheme === "daylight";
+    if (document.body) {
+        document.body.classList.toggle("map-theme-daylight", isDaylight);
+    }
     const mapContainer = map?.getContainer?.() || document.getElementById("map");
     if (mapContainer) {
-        mapContainer.classList.toggle("map-theme-daylight", currentMapTheme === "daylight");
+        mapContainer.classList.toggle("map-theme-daylight", isDaylight);
     }
     document.querySelectorAll(".map-theme-btn[data-map-theme]").forEach((btn) => {
         const active = btn.dataset.mapTheme === currentMapTheme;
