@@ -11,7 +11,7 @@
     "adams_county_bike_stress_data.json": "fc3ca54eb781fcc8952d1b57a13ca399070bfcdaa26988db87f87cebe50f60db",
     "arvada_bike_offstreet_data.json": "5e60e35c0234b32bb83d5d3bc3edb80f6ac0f19cead819b3e13181bd01cfe736",
     "arvada_bike_stress_data.json": "e26e49ac526fe9bc657d05cff7eb4146c54ae498bd03f3dfd90d0d9506de7001",
-    "bike-routes.pmtiles": "12339ae9473833f9879d72cba6c1e502fc0b090f68404f249fd0d4a86d1a6edc",
+    "bike-routes.pmtiles": "df6ad802e16f1f5f1431d9fa70f1cc3c2c77c8d7447bc1a2040fd8f5c6921986",
     "boulder_bike_offstreet_data.json": "db0cc5718d017b4c66f1a9bf0492cad132932b29154b489ee77dfaf52f4da8db",
     "boulder_bike_stress_data.json": "0ab603db9e5596c9aa1a9b01abad769ff33e7630273cd875605a663dafcb9a67",
     "boulder_county_bike_offstreet_data.json": "1108b4d910c868dabe5da1fda7b864df26ec7ce5cd81a498f18c9bdf5df71336",
@@ -44,9 +44,23 @@
     "jeffco_bike_stress_data.json": "9924e6e25a3d4c3fec2bd73cadab7c779a49db551539adbf87d5c0a7eda9d2e7",
     "lakewood_bike_offstreet_data.json": "cb640939193f5fe684bbd24f70c108fa9c30dc26b40f7ba26e14963ced261f56",
     "lakewood_bike_stress_data.json": "95126e69761900df6586213bb2138847efed23be9c11f522c1ee6d4e0cedcdd0",
-    "road-pavement.pmtiles": "0c34a38cf0e6f2b6e0842f5b64ec47225282fb668c0aaf0daab38b3aff50e3b6",
+    "road-pavement.pmtiles": "93bc7310b227016d076d1624b4319285fcaec6affac038eb00a62cd2777fd61e",
     "westminster_bike_offstreet_data.json": "a9f1afd0760ff3feeeb69940a8e8db797db7c72bb331b7701248673544e76ac8",
     "westminster_bike_stress_data.json": "c4122b539869425a4ee6607e6c1f69d2011e6bf05b8b3db951d07fe528130be0",
     "westminster_playground_data.json": "3906bce18f785791bb1b8df64f8cbcce285a4fa6358002505cd169f09eb40802"
+  },
+  "pmtiles": {
+    "tag": "bike-tiles-2026-12-30-v3",
+    "asset": "bike-tiles-2026-12-30-v3.pmtiles",
+    "url": "https://github.com/MikeLockz/colorado-bike-map/releases/download/bike-tiles-2026-12-30-v3/bike-tiles-2026-12-30-v3.pmtiles",
+    "sha256": "df6ad802e16f1f5f1431d9fa70f1cc3c2c77c8d7447bc1a2040fd8f5c6921986",
+    "bytes": 5939132
+  },
+  "road_pavement_pmtiles": {
+    "tag": "pavement-tiles-2026-12-30-v3",
+    "asset": "pavement-tiles-2026-12-30-v3.pmtiles",
+    "url": "https://github.com/MikeLockz/colorado-bike-map/releases/download/pavement-tiles-2026-12-30-v3/pavement-tiles-2026-12-30-v3.pmtiles",
+    "sha256": "93bc7310b227016d076d1624b4319285fcaec6affac038eb00a62cd2777fd61e",
+    "bytes": 6546527
   }
 }

@@ -148,6 +148,80 @@ PRIORITY_CORRIDORS = (
     "west 92nd avenue",
     "federal boulevard",
     "wadsworth parkway",
+    # Arvada, Golden, Lakewood & Wheat Ridge
+    "ralston road",
+    "west 64th avenue",
+    "west 72nd avenue",
+    "west 80th avenue",
+    "west 58th avenue",
+    "west 44th avenue",
+    "west 38th avenue",
+    "west 32nd avenue",
+    "kipling street",
+    "garrison street",
+    "wadsworth boulevard",
+    "west 20th avenue",
+    "west 10th avenue",
+    "west 6th avenue",
+    "west alameda avenue",
+    "west jewell avenue",
+    "washington avenue",
+    # Denver Metro protected bikeways & neighborhood bikeways
+    "14th street",
+    "15th street",
+    "16th street",
+    "17th avenue",
+    "18th street",
+    "19th street",
+    "blake street",
+    "larimer street",
+    "lawrence street",
+    "arapahoe street",
+    "stout street",
+    "champa street",
+    "lincoln street",
+    "marion street",
+    "downing street",
+    "franklin street",
+    "lafayette street",
+    "gaylord street",
+    "bannock street",
+    "cherokee street",
+    "speer boulevard",
+    "east colfax avenue",
+    "west colfax avenue",
+    "east 12th avenue",
+    "east 13th avenue",
+    "east 7th avenue",
+    "east 1st avenue",
+    "east alameda avenue",
+    "east evans avenue",
+    "east montview boulevard",
+    "martin luther king jr boulevard",
+    "york street",
+    "josephine street",
+    "university boulevard",
+    "colorado boulevard",
+    "monaco parkway",
+    "west 23rd avenue",
+    "west 29th avenue",
+    "east 23rd avenue",
+    "east 29th avenue",
+    "east 35th avenue",
+    "west 13th avenue",
+    "west 14th avenue",
+    "south broadway",
+    "north broadway",
+    "washington street",
+    "sherman street",
+    "grant street",
+    "logan street",
+    "stuart street",
+    "tennyson street",
+    "pecos street",
+    "zuni street",
+    "kalamath street",
+    "santa fe drive",
 )
 
 _ARTERIAL_HIGHWAYS = frozenset({
@@ -188,7 +262,17 @@ def classify_area(lat: float, lon: float) -> str:
     """Tag an intersection with its Front Range sub-area for reporting and QC."""
     if _in_bbox(lat, lon, BOULDER_AERIAL_BBOX):
         return "boulder"
-    for area in ("superior", "louisville_lafayette", "erie", "westminster", "broomfield"):
+    for area in (
+        "superior",
+        "louisville_lafayette",
+        "erie",
+        "westminster",
+        "broomfield",
+        "golden",
+        "arvada",
+        "lakewood",
+        "denver",
+    ):
         if area in REGIONS and _in_bbox(lat, lon, REGIONS[area]["bbox"]):
             return area
     if lon <= -105.12 and lat >= 40.02:
@@ -496,11 +580,18 @@ def discover_front_range_bike_intersections(
             "hw_rank": node_hw_rank[nid],
         })
 
-    # Cluster nearby nodes (<= 32 m) to collapse divided-boulevard 4-node boxes to 1 center
+    # Cluster nearby nodes (<= 32 m) using a spatial grid (O(N)) to collapse divided-boulevard
+    # 4-node boxes to 1 center without quadratic blowup across Denver Metro.
     used = [False] * len(raw_pts)
     clusters: list[dict] = []
-    mx = 111320.0 * math.cos(math.radians(39.98))
+    mx = 111320.0 * math.cos(math.radians(39.85))
     my = 110540.0
+    cluster_cell = 0.00045  # ~40-50 m (> 32 m threshold)
+    pt_grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for idx_p, p in enumerate(raw_pts):
+        gx = int(math.floor(p["lon"] / cluster_cell))
+        gy = int(math.floor(p["lat"] / cluster_cell))
+        pt_grid[(gx, gy)].append(idx_p)
 
     for i, pi in enumerate(raw_pts):
         if used[i]:
@@ -508,20 +599,22 @@ def discover_front_range_bike_intersections(
         used[i] = True
         grp = [pi]
         streets_all = set(pi["streets"])
-        changed = True
-        while changed:
-            changed = False
-            for j, pj in enumerate(raw_pts):
-                if used[j]:
-                    continue
-                if any(
-                    math.hypot((pj["lon"] - g["lon"]) * mx, (pj["lat"] - g["lat"]) * my) <= 32.0
-                    for g in grp
-                ):
-                    used[j] = True
-                    grp.append(pj)
-                    streets_all.update(pj["streets"])
-                    changed = True
+        queue = [pi]
+        while queue:
+            cur = queue.pop()
+            cgx = int(math.floor(cur["lon"] / cluster_cell))
+            cgy = int(math.floor(cur["lat"] / cluster_cell))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for j in pt_grid.get((cgx + dx, cgy + dy), ()):
+                        if used[j]:
+                            continue
+                        pj = raw_pts[j]
+                        if math.hypot((pj["lon"] - cur["lon"]) * mx, (pj["lat"] - cur["lat"]) * my) <= 32.0:
+                            used[j] = True
+                            grp.append(pj)
+                            streets_all.update(pj["streets"])
+                            queue.append(pj)
 
         c_lat = sum(g["lat"] for g in grp) / len(grp)
         c_lon = sum(g["lon"] for g in grp) / len(grp)
@@ -2531,7 +2624,17 @@ def main() -> int:
     parser.add_argument(
         "--preserve-existing",
         default=None,
-        help="Optional existing aerial_markings.json whose high-confidence Boulder intersections are preserved/merged when not replaced",
+        help="Optional existing aerial_markings.json whose high-confidence intersections are preserved/merged when not replaced",
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip candidates within 22 m of an already-extracted intersection in --preserve-existing before fetching imagery",
+    )
+    parser.add_argument(
+        "--discover-only",
+        action="store_true",
+        help="Only discover and summarize candidate intersections by area, then exit without fetching imagery",
     )
     parser.add_argument("--workers", type=int, default=4, help="Parallel worker threads for aerial crop fetch & CV (default: 4)")
     parser.add_argument("--qc-html", default=None, help="Optional path to write interactive visual QC HTML sheet")
@@ -2558,11 +2661,6 @@ def main() -> int:
         offstreet_paths=offstreet_paths,
     )
 
-    print("Building Front Range OSM crosswalk & one-way indices...")
-    osm_markings, _ = build_road_markings_features(pavement_features, osm_paths=osm_paths, aerial_markings_path=None)
-    osm_cw_idx = build_osm_crosswalk_index(osm_markings)
-    osm_oneway_idx = build_osm_oneway_index(osm_nodes, osm_ways)
-
     candidates = discover_front_range_bike_intersections(
         osm_nodes,
         osm_ways,
@@ -2573,8 +2671,53 @@ def main() -> int:
     )
     if area_filter:
         candidates = [c for c in candidates if c["area"] in area_filter]
+    if args.skip_existing and args.preserve_existing:
+        prev_inters_skip, prev_feats_skip = _load_existing_boulder_baseline(args.preserve_existing)
+        if prev_inters_skip:
+            mx_s = 111320.0 * math.cos(math.radians(39.85))
+            my_s = 110540.0
+            skip_cell = 0.0005
+            skip_grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+            for pi in prev_inters_skip:
+                if not prev_feats_skip.get(pi.get("id")):
+                    continue
+                plon, plat = float(pi["lon"]), float(pi["lat"])
+                skip_grid[(int(math.floor(plon / skip_cell)), int(math.floor(plat / skip_cell)))].append((plon, plat))
+            kept_cands = []
+            skipped_existing = 0
+            for c in candidates:
+                clon, clat = float(c["lon"]), float(c["lat"])
+                gx, gy = int(math.floor(clon / skip_cell)), int(math.floor(clat / skip_cell))
+                near = False
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for plon, plat in skip_grid.get((gx + dx, gy + dy), ()):
+                            if math.hypot((clon - plon) * mx_s, (clat - plat) * my_s) < 22.0:
+                                near = True
+                                break
+                        if near:
+                            break
+                    if near:
+                        break
+                if near:
+                    skipped_existing += 1
+                else:
+                    kept_cands.append(c)
+            candidates = kept_cands
+            print(f"Skipped {skipped_existing} candidates already present in {args.preserve_existing}")
+
     area_cand_counts = Counter(c["area"] for c in candidates)
+    prot_counts = Counter(c["area"] for c in candidates if c.get("has_protected"))
     print(f"Discovered {len(candidates)} Front Range bike-corridor intersections: {dict(sorted(area_cand_counts.items()))}")
+    if prot_counts:
+        print(f"  With protected bikeway: {dict(sorted(prot_counts.items()))}")
+    if args.discover_only:
+        return 0
+
+    print("Building Front Range OSM crosswalk & one-way indices...")
+    osm_markings, _ = build_road_markings_features(pavement_features, osm_paths=osm_paths, aerial_markings_path=None)
+    osm_cw_idx = build_osm_crosswalk_index(osm_markings)
+    osm_oneway_idx = build_osm_oneway_index(osm_nodes, osm_ways)
 
     limit = 0 if args.all else int(args.limit)
     batch = candidates if limit <= 0 else candidates[:limit]
@@ -2600,10 +2743,27 @@ def main() -> int:
         except Exception as exc:
             return inter, None, str(exc)
 
-    raw_results: list[tuple[dict, dict | None, str | None]] = []
+    raw_results: list[tuple[dict, dict | None, str | None]] = [None] * len(batch)  # type: ignore[list-item]
     if args.workers > 1 and len(batch) > 1:
+        done_count = 0
+        ok_live = 0
+        err_live = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-            raw_results = list(pool.map(_run_one, batch))
+            fut_to_idx = {pool.submit(_run_one, inter): idx for idx, inter in enumerate(batch)}
+            for fut in concurrent.futures.as_completed(fut_to_idx):
+                idx = fut_to_idx[fut]
+                item = fut.result()
+                raw_results[idx] = item
+                done_count += 1
+                if item[2] is not None:
+                    err_live += 1
+                elif item[1] is not None:
+                    ok_live += 1
+                if done_count % 50 == 0 or done_count == len(batch):
+                    print(
+                        f"  [progress] {done_count}/{len(batch)} processed (extracted={ok_live}, errors={err_live})",
+                        flush=True,
+                    )
     else:
         raw_results = [_run_one(inter) for inter in batch]
 
