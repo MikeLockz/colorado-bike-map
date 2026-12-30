@@ -25,18 +25,19 @@ GRAPH_CACHE_DIR = os.path.join(BACKEND_DIR, ".graph_cache")
 # --- Configuration & Defaults ---
 # Moved from app.py to prevent circular imports during CLI/sync usage.
 UNIFIED_GRAPH_ID = "front_range"
-UNIFIED_SERVICE_BBOX = (39.65, -105.30, 40.105, -104.88)
+UNIFIED_SERVICE_BBOX = (39.52, -105.30, 40.105, -104.80)
 
-# Unified graph configuration merges OSM tiles and pluggable municipal/county/regional GIS
+# Unified graph configuration merges clipped OSM PBF and pluggable municipal/county/regional GIS
 # overlays into a single connected routing graph covering Boulder, Superior, Louisville,
 # Lafayette, Erie, Gunbarrel, Broomfield, Westminster, Arvada, Golden, Wheat Ridge,
-# Lakewood, Denver, and surrounding corridors.
+# Lakewood, Denver, Englewood, Sheridan, Littleton, Greenwood Village, Centennial,
+# Highlands Ranch, Cherry Creek Reservoir, and surrounding corridors.
 UNIFIED_GRAPH_CONFIG = {
     "id": UNIFIED_GRAPH_ID,
-    "name": "Boulder, Broomfield & Denver",
+    "name": "Boulder, Broomfield & Denver Metro",
     "bbox": UNIFIED_SERVICE_BBOX,
-    "center": (39.88, -105.09),
-    "default_zoom": 11,
+    "center": (39.81, -105.05),
+    "default_zoom": 10,
     "capabilities": {"playgrounds": True, "official_routes": True},
     "osm_cache_files": [
         os.path.join(BACKEND_DIR, "front_range.osm.pbf"),
@@ -49,9 +50,15 @@ UNIFIED_GRAPH_CONFIG = {
         os.path.join(BACKEND_DIR, "arvada_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "lakewood_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "erie_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "englewood_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "sheridan_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "littleton_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "greenwood_village_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "centennial_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "boulder_county_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "jeffco_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "adams_county_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "arapahoe_county_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "drcog_bike_stress_data.json"),
     ],
     "offstreet_cache_files": [
@@ -62,9 +69,16 @@ UNIFIED_GRAPH_CONFIG = {
         os.path.join(BACKEND_DIR, "arvada_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "lakewood_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "erie_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "englewood_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "sheridan_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "littleton_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "greenwood_village_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "centennial_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "ssprd_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "boulder_county_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "jeffco_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "adams_county_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "douglas_county_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "drcog_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "cotrex_bike_offstreet_data.json"),
     ],
@@ -76,6 +90,9 @@ UNIFIED_GRAPH_CONFIG = {
         os.path.join(BACKEND_DIR, "broomfield_playground_data.json"),
         os.path.join(BACKEND_DIR, "westminster_playground_data.json"),
         os.path.join(BACKEND_DIR, "denver_playground_data.json"),
+        os.path.join(BACKEND_DIR, "greenwood_village_playground_data.json"),
+        os.path.join(BACKEND_DIR, "ssprd_playground_data.json"),
+        os.path.join(BACKEND_DIR, "douglas_county_playground_data.json"),
     ],
     "place_cache_files": [
         os.path.join(BACKEND_DIR, "boulder_place_osm_data.json"),
@@ -193,6 +210,56 @@ REGIONS = {
         "build_priority": 9,
         "playgrounds_cache_file": os.path.join(BACKEND_DIR, "denver_playground_data.json"),
     },
+    "englewood": {
+        "name": "Englewood & Sheridan",
+        "display_order": 10,
+        "bbox": (39.62, -105.05, 39.675, -104.96),
+        "center": (39.648, -104.995),
+        "default_zoom": 13,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 10,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "ssprd_playground_data.json"),
+    },
+    "littleton": {
+        "name": "Littleton",
+        "display_order": 11,
+        "bbox": (39.565, -105.08, 39.635, -104.96),
+        "center": (39.608, -105.017),
+        "default_zoom": 13,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 11,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "ssprd_playground_data.json"),
+    },
+    "greenwood_village": {
+        "name": "Greenwood Village & Cherry Creek",
+        "display_order": 12,
+        "bbox": (39.595, -104.97, 39.665, -104.80),
+        "center": (39.622, -104.890),
+        "default_zoom": 13,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 12,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "greenwood_village_playground_data.json"),
+    },
+    "centennial": {
+        "name": "Centennial",
+        "display_order": 13,
+        "bbox": (39.555, -105.00, 39.605, -104.80),
+        "center": (39.580, -104.895),
+        "default_zoom": 13,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 13,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "ssprd_playground_data.json"),
+    },
+    "highlands_ranch": {
+        "name": "Highlands Ranch",
+        "display_order": 14,
+        "bbox": (39.52, -105.06, 39.575, -104.88),
+        "center": (39.550, -104.970),
+        "default_zoom": 13,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 14,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "douglas_county_playground_data.json"),
+    },
 }
 
 DEFAULT_WEIGHTS = {
@@ -292,6 +359,19 @@ OPTIONAL_SOURCE_BASENAMES = {
     "jeffco_bike_offstreet_data.json",
     "adams_county_bike_stress_data.json",
     "adams_county_bike_offstreet_data.json",
+    "englewood_bike_stress_data.json",
+    "englewood_bike_offstreet_data.json",
+    "sheridan_bike_stress_data.json",
+    "sheridan_bike_offstreet_data.json",
+    "littleton_bike_stress_data.json",
+    "littleton_bike_offstreet_data.json",
+    "greenwood_village_bike_stress_data.json",
+    "greenwood_village_bike_offstreet_data.json",
+    "centennial_bike_stress_data.json",
+    "centennial_bike_offstreet_data.json",
+    "ssprd_bike_offstreet_data.json",
+    "arapahoe_county_bike_stress_data.json",
+    "douglas_county_bike_offstreet_data.json",
 }
 
 

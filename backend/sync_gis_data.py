@@ -130,6 +130,55 @@ ADAMS_COUNTY_ROADS_URL = "https://services3.arcgis.com/4PNQOtAivErR7nbT/arcgis/r
 ADAMS_COUNTY_STRESS_CACHE = "adams_county_bike_stress_data.json"
 ADAMS_COUNTY_OFFSTREET_CACHE = "adams_county_bike_offstreet_data.json"
 
+# City of Littleton GIS (City tier: priority 10 / Streets 15)
+LITTLETON_TRAILS_URL = "https://services6.arcgis.com/lJUBf9F1fZJRB4zT/arcgis/rest/services/Trails_and_Paths/FeatureServer/178/query"
+LITTLETON_STREETS_URL = "https://services6.arcgis.com/lJUBf9F1fZJRB4zT/arcgis/rest/services/StreetCenterline/FeatureServer/1/query"
+LITTLETON_STRESS_CACHE = "littleton_bike_stress_data.json"
+LITTLETON_OFFSTREET_CACHE = "littleton_bike_offstreet_data.json"
+
+# City of Englewood GIS (City tier: priority 10 / Streets 15)
+ENGLEWOOD_BIKE_ROUTES_URL = "https://agiso.englewoodco.gov/public/rest/services/Parks/BikeRoutes/MapServer/0/query"
+ENGLEWOOD_TRAILS_URL = "https://agiso.englewoodco.gov/public/rest/services/Parks/Trails/MapServer/0/query"
+ENGLEWOOD_ROADS_URL = "https://agiso.englewoodco.gov/arcgis/rest/services/Englewood_Base_Map/FeatureServer/0/query"
+ENGLEWOOD_STRESS_CACHE = "englewood_bike_stress_data.json"
+ENGLEWOOD_OFFSTREET_CACHE = "englewood_bike_offstreet_data.json"
+
+# City of Sheridan GIS (City tier: priority 10)
+SHERIDAN_BIKE_FACILITIES_URL = "https://services8.arcgis.com/l2tzdU7MS2RitdZd/arcgis/rest/services/Bicycle_Facilities/FeatureServer/0/query"
+SHERIDAN_STRESS_CACHE = "sheridan_bike_stress_data.json"
+SHERIDAN_OFFSTREET_CACHE = "sheridan_bike_offstreet_data.json"
+
+# City of Greenwood Village GIS (City tier: priority 10)
+GREENWOOD_VILLAGE_TRAILS_URL = "https://online.greenwoodvillage.com/server/rest/services/City/GreenwoodVillage_GeneralMapViewer_Web_New/MapServer/6/query"
+GREENWOOD_VILLAGE_PLAYGROUNDS_URL = "https://online.greenwoodvillage.com/server/rest/services/City/Website_Public/MapServer/11/query"
+GREENWOOD_VILLAGE_STRESS_CACHE = "greenwood_village_bike_stress_data.json"
+GREENWOOD_VILLAGE_OFFSTREET_CACHE = "greenwood_village_bike_offstreet_data.json"
+GREENWOOD_VILLAGE_PLAYGROUNDS_CACHE = "greenwood_village_playground_data.json"
+
+# City of Centennial GIS (City tier: priority 10 / Streets 15)
+CENTENNIAL_TRAILS_URL = "https://services2.arcgis.com/qzGaVFGfQxn25AYB/arcgis/rest/services/COC_Trails_BikePaths_Update/FeatureServer/0/query"
+CENTENNIAL_STREETS_URL = "https://maps.centennialco.gov/arcgis/rest/services/Centennial_Streets_Public_Facing/FeatureServer/1/query"
+CENTENNIAL_STRESS_CACHE = "centennial_bike_stress_data.json"
+CENTENNIAL_OFFSTREET_CACHE = "centennial_bike_offstreet_data.json"
+
+# South Suburban Parks & Recreation District (City tier: priority 10)
+SSPRD_MAJOR_TRAILS_URL = "https://services3.arcgis.com/ZFmKUKfLNHslSqEG/arcgis/rest/services/Trails/FeatureServer/0/query"
+SSPRD_TRAILS_INVENTORY_URL = "https://services3.arcgis.com/ZFmKUKfLNHslSqEG/arcgis/rest/services/Trails_Inventory/FeatureServer/0/query"
+SSPRD_PLAYGROUNDS_URL = "https://services3.arcgis.com/ZFmKUKfLNHslSqEG/arcgis/rest/services/Playgrounds/FeatureServer/0/query"
+SSPRD_PARKS_URL = "https://services3.arcgis.com/ZFmKUKfLNHslSqEG/arcgis/rest/services/SSPRD_Parks/FeatureServer/0/query"
+SSPRD_OFFSTREET_CACHE = "ssprd_bike_offstreet_data.json"
+SSPRD_PLAYGROUNDS_CACHE = "ssprd_playground_data.json"
+
+# Arapahoe County GIS (County tier: Streets priority 25)
+ARAPAHOE_COUNTY_STREETS_URL = "https://gis.arapahoegov.com/arcgis/rest/services/OpenDataService/FeatureServer/1/query"
+ARAPAHOE_COUNTY_STRESS_CACHE = "arapahoe_county_bike_stress_data.json"
+
+# Douglas County GIS (County tier: priority 20)
+DOUGLAS_COUNTY_TRAILS_URL = "https://services.arcgis.com/seTexOicoRXDvRsJ/arcgis/rest/services/Douglas_County_Trails_Miles/FeatureServer/0/query"
+DOUGLAS_COUNTY_PLAYGROUNDS_URL = "https://services.arcgis.com/seTexOicoRXDvRsJ/arcgis/rest/services/Playground_Locations_view/FeatureServer/21/query"
+DOUGLAS_COUNTY_OFFSTREET_CACHE = "douglas_county_bike_offstreet_data.json"
+DOUGLAS_COUNTY_PLAYGROUNDS_CACHE = "douglas_county_playground_data.json"
+
 BROOMFIELD_STREET_STRESS_MAP = {
     "local": "Low",
     "connector": "Medium",
@@ -1241,6 +1290,21 @@ def _parse_int_safe(raw, default=0):
         return default
 
 
+def _parse_speed_mph(raw, default=0):
+    if raw is None:
+        return default
+    text = str(raw).strip()
+    if not text:
+        return default
+    match = re.search(r"(\d+)", text)
+    if not match:
+        return default
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return default
+
+
 def _is_soft_surface(raw_surface):
     low = str(raw_surface or "").strip().lower()
     if not low:
@@ -1272,7 +1336,7 @@ def _is_hard_surface(raw_surface):
         return False
     return any(
         tok in low
-        for tok in ("concrete", "asphalt", "paved", "hard", "boardwalk", "deck", "brick", "chip")
+        for tok in ("concrete", "asphalt", "asphault", "paved", "hard", "boardwalk", "deck", "brick", "chip")
     )
 
 
@@ -2121,6 +2185,717 @@ def normalize_adams_county_road(feature):
     }
 
 
+# --- South Denver Metro Normalizers ---
+
+def normalize_littleton_trail(feature):
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None
+    surface = str(properties.get("SURFTYPE") or "").strip()
+    is_soft = _is_soft_surface(surface) or "wood" in surface.lower()
+    name = str(properties.get("NAME") or "Littleton Trail").strip() or "Littleton Trail"
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": round_geometry_coords(geometry),
+        "properties": {
+            "FACILITYTYPE": "Soft Surface Trail" if is_soft else "Multi-Use Path",
+            "BICYCLES": "Yes",
+            "EBIKE": "Yes",
+            "NAME": name,
+            "SOURCE_REGION": "littleton",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+            "SOURCE_LAYER": "Littleton_Trails",
+            "SOURCE_SURFACE_TYPE": surface,
+            "COMFORT_CLASS": "soft_surface" if is_soft else "hard_surface",
+        },
+    }
+
+
+def normalize_littleton_street(feature):
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None
+    roadclass = str(properties.get("ROADCLASS") or "").strip().lower()
+    speed = _parse_speed_mph(properties.get("SPEEDLIMIT"), 0)
+    lanes = _parse_int_safe(properties.get("NUMLANES"), 0)
+    adt = _parse_int_safe(properties.get("ADT"), 0)
+    pribike = str(properties.get("PRIBIKE") or "").strip().lower()
+    name = str(properties.get("FULLNAME") or "Littleton Street").strip() or "Littleton Street"
+
+    if pribike == "yes":
+        return {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": round_geometry_coords(geometry),
+            "properties": {
+                "BIKESTRESS": "Low",
+                "FACILITYTYPE": "Designated Bike Route",
+                "STREETNAME": name,
+                "SPEEDLIMIT": speed if speed > 0 else None,
+                "SOURCE_REGION": "littleton",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "Littleton_PrimaryBikeRoutes",
+                "SOURCE_CLASS": roadclass or "primary_bike",
+            },
+        }
+
+    if any(k in roadclass for k in ("arterial", "highway", "freeway", "expressway", "commercial corridor")):
+        stress = "High"
+    elif speed >= 40 or lanes >= 4 or adt >= 10000:
+        stress = "High"
+    elif "local" in roadclass and (speed == 0 or speed <= 30) and (lanes == 0 or lanes <= 2):
+        stress = "Low"
+    elif "collector" in roadclass:
+        stress = "Medium" if (speed >= 35 or adt >= 5000) else "Low" if (0 < speed <= 25 and lanes <= 2) else "Medium"
+    elif 0 < speed <= 25 and (lanes == 0 or lanes <= 2):
+        stress = "Low"
+    elif speed >= 35:
+        stress = "Medium"
+    else:
+        return None
+
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": round_geometry_coords(geometry),
+        "properties": {
+            "BIKESTRESS": stress,
+            "FACILITYTYPE": "None",
+            "STREETNAME": name,
+            "SPEEDLIMIT": speed if speed > 0 else None,
+            "SOURCE_REGION": "littleton",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY_STREET,
+            "SOURCE_LAYER": "Littleton_Streets",
+            "SOURCE_CLASS": roadclass,
+        },
+    }
+
+
+def normalize_englewood_bike_route(feature):
+    """Normalize Englewood BikeRoutes (MapServer/0) into (stress_feature, offstreet_feature)."""
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None, None
+    status = str(properties.get("STATUS") or "").strip().lower()
+    if status != "existing":
+        return None, None
+
+    layer = str(properties.get("Layer") or "").strip().lower()
+    rtype = str(properties.get("Type") or "").strip().lower()
+    name = str(properties.get("NAME") or properties.get("Street_nam") or "Englewood Bike Route").strip()
+    geom = round_geometry_coords(geometry)
+
+    if layer == "off-street" or "off-street" in layer or "trail" in rtype:
+        return None, {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "FACILITYTYPE": "Multi-Use Path",
+                "BICYCLES": "Yes",
+                "EBIKE": "Yes",
+                "NAME": name or "Englewood Path",
+                "SOURCE_REGION": "englewood",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "Englewood_BikeRoutes",
+                "COMFORT_CLASS": "hard_surface",
+            },
+        }
+
+    if "striped" in rtype and "not striped" not in rtype:
+        stress, mapped_fac = "None", "On-Street Bike Lane"
+    elif any(k in rtype for k in ("sharrow", "not striped", "local", "regional", "signed", "route", "bike")) or layer == "on-street":
+        stress, mapped_fac = "Low", "Designated Bike Route"
+    else:
+        return None, None
+
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": geom,
+        "properties": {
+            "BIKESTRESS": stress,
+            "FACILITYTYPE": mapped_fac,
+            "STREETNAME": name or "Englewood Bike Route",
+            "SOURCE_REGION": "englewood",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+            "SOURCE_LAYER": "Englewood_BikeRoutes",
+            "SOURCE_CLASS": f"{layer}:{rtype}".strip(":"),
+        },
+    }, None
+
+
+def normalize_englewood_trail(feature):
+    """Normalize Englewood Trails (MapServer/0) into (stress_feature, offstreet_feature)."""
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None, None
+    status = str(properties.get("STATUS") or "").strip().lower()
+    if status != "existing":
+        return None, None
+    usage = str(properties.get("USAGE") or "").strip().lower()
+    ttype = str(properties.get("TYPE") or "").strip().lower()
+    if "equestrian" in usage or "equestrian" in ttype or "no public" in usage or "hiking only" in usage or "hike only" in usage:
+        return None, None
+
+    surface = str(properties.get("SURFACE") or "").strip()
+    name = str(properties.get("TRAIL_NAME") or "Englewood Trail").strip() or "Englewood Trail"
+    geom = round_geometry_coords(geometry)
+
+    if ttype in {"streetlane", "bike lane", "bikelane"}:
+        return {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "BIKESTRESS": "None",
+                "FACILITYTYPE": "On-Street Bike Lane",
+                "STREETNAME": name,
+                "SOURCE_REGION": "englewood",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "Englewood_Trails",
+                "SOURCE_CLASS": ttype,
+            },
+        }, None
+    if ttype in {"bikeroute", "bike route"}:
+        return {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "BIKESTRESS": "Low",
+                "FACILITYTYPE": "Designated Bike Route",
+                "STREETNAME": name,
+                "SOURCE_REGION": "englewood",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "Englewood_Trails",
+                "SOURCE_CLASS": ttype,
+            },
+        }, None
+
+    is_soft = _is_soft_surface(surface) or "soft" in ttype or "unpaved" in ttype
+    return None, {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": geom,
+        "properties": {
+            "FACILITYTYPE": "Soft Surface Trail" if is_soft else "Multi-Use Path",
+            "BICYCLES": "Yes",
+            "EBIKE": "Yes",
+            "NAME": name,
+            "SOURCE_REGION": "englewood",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+            "SOURCE_LAYER": "Englewood_Trails",
+            "SOURCE_SURFACE_TYPE": surface,
+            "COMFORT_CLASS": "soft_surface" if is_soft else "hard_surface",
+        },
+    }
+
+
+def normalize_englewood_road(feature):
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None
+    status = str(properties.get("STATUS") or "").strip().upper()
+    if status and status != "PUBLIC ROW":
+        return None
+    new_class = str(properties.get("NEW_CLASS") or "").strip()
+    # NEW_CLASS: '1'=Arterial (Evans/Broadway), '4'/'6'=Local/Cul-de-sac; skip '5' ramps and leave '2'/'3' neutral
+    if new_class == "1":
+        stress = "High"
+    elif new_class in {"4", "6"}:
+        stress = "Low"
+    else:
+        return None
+    name = str(properties.get("FULL_NAME") or "Englewood Street").strip() or "Englewood Street"
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": round_geometry_coords(geometry),
+        "properties": {
+            "BIKESTRESS": stress,
+            "FACILITYTYPE": "None",
+            "STREETNAME": name,
+            "SOURCE_REGION": "englewood",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY_STREET,
+            "SOURCE_LAYER": "Englewood_Roads",
+            "SOURCE_CLASS": new_class,
+        },
+    }
+
+
+def normalize_sheridan_bike_facility(feature):
+    """Normalize Sheridan Bicycle_Facilities (STATUS encodes facility type!) into (stress_feature, offstreet_feature)."""
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None, None
+    status = str(properties.get("STATUS") or "").strip().lower()
+    surface = str(properties.get("SURFACE") or "").strip()
+    name = str(properties.get("TRAIL_NAME") or "Sheridan Bikeway").strip() or "Sheridan Bikeway"
+    geom = round_geometry_coords(geometry)
+
+    if status == "trail":
+        is_soft = _is_soft_surface(surface)
+        return None, {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "FACILITYTYPE": "Soft Surface Trail" if is_soft else "Multi-Use Path",
+                "BICYCLES": "Yes",
+                "EBIKE": "Yes",
+                "NAME": name,
+                "SOURCE_REGION": "sheridan",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "Sheridan_BikeFacilities",
+                "SOURCE_SURFACE_TYPE": surface,
+                "COMFORT_CLASS": "soft_surface" if is_soft else "hard_surface",
+            },
+        }
+    if "dedicated lane" in status or "bike lane" in status:
+        return {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "BIKESTRESS": "None",
+                "FACILITYTYPE": "On-Street Bike Lane",
+                "STREETNAME": name,
+                "SOURCE_REGION": "sheridan",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "Sheridan_BikeFacilities",
+                "SOURCE_CLASS": status,
+            },
+        }, None
+    if "bike-friendly" in status or "bike friendly" in status or "route" in status:
+        return {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "BIKESTRESS": "Low",
+                "FACILITYTYPE": "Designated Bike Route",
+                "STREETNAME": name,
+                "SOURCE_REGION": "sheridan",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "Sheridan_BikeFacilities",
+                "SOURCE_CLASS": status,
+            },
+        }, None
+    return None, None
+
+
+def normalize_greenwood_village_trail(feature):
+    """Normalize Greenwood Village Sidewalk & Trail System into (stress_feature, offstreet_feature)."""
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None, None
+    status = str(properties.get("FEATURE_STATUS") or "").strip().lower()
+    if status != "existing":
+        return None, None
+
+    ttype = str(properties.get("TRAIL_TYPE") or "").strip().lower()
+    surface = str(properties.get("SURFACE_TYPE") or "").strip()
+    name = str(properties.get("NAME") or "Greenwood Village Trail").strip() or "Greenwood Village Trail"
+    geom = round_geometry_coords(geometry)
+
+    if ttype == "road":
+        return None, None
+    if "bike lane" in ttype:
+        return {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "BIKESTRESS": "None",
+                "FACILITYTYPE": "On-Street Bike Lane",
+                "STREETNAME": name,
+                "SOURCE_REGION": "greenwood_village",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "GreenwoodVillage_Trails",
+                "SOURCE_CLASS": ttype,
+            },
+        }, None
+    if ttype == "wide sidewalk":
+        return None, {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "FACILITYTYPE": "Multi-Use Path",
+                "BICYCLES": "Yes",
+                "EBIKE": "Yes",
+                "NAME": name,
+                "SOURCE_REGION": "greenwood_village",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "GreenwoodVillage_Trails",
+                "SOURCE_TRAIL_TYPE": "detached sidewalk",
+                "SOURCE_SURFACE_TYPE": surface,
+                "COMFORT_CLASS": "hard_surface",
+            },
+        }
+    if ttype == "sidewalk":
+        return None, {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "FACILITYTYPE": "Sidewalk",
+                "BICYCLES": "Yes",
+                "EBIKE": "Yes",
+                "NAME": name,
+                "SOURCE_REGION": "greenwood_village",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "GreenwoodVillage_Trails",
+                "SOURCE_TRAIL_TYPE": "sidewalk",
+                "SOURCE_SURFACE_TYPE": surface,
+                "COMFORT_CLASS": "hard_surface",
+            },
+        }
+    if "public trail" in ttype or "trail" in ttype:
+        is_soft = _is_soft_surface(surface)
+        return None, {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "FACILITYTYPE": "Soft Surface Trail" if is_soft else "Multi-Use Path",
+                "BICYCLES": "Yes",
+                "EBIKE": "Yes",
+                "NAME": name,
+                "SOURCE_REGION": "greenwood_village",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "GreenwoodVillage_Trails",
+                "SOURCE_SURFACE_TYPE": surface,
+                "COMFORT_CLASS": "soft_surface" if is_soft else "hard_surface",
+            },
+        }
+    return None, None
+
+
+def normalize_greenwood_village_playground(feature):
+    properties = feature.get("properties") or {}
+    pt = _polygon_centroid_point(feature.get("geometry"))
+    if not pt:
+        return None
+    park_name = str(properties.get("PARK_NAME") or properties.get("DESCRIPTION") or "").strip()
+    if not park_name:
+        return None
+    name = park_name if "playground" in park_name.lower() else f"{park_name} Playground"
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": pt,
+        "properties": {
+            "OBJECTID": properties.get("OBJECTID"),
+            "PROPNAME": park_name,
+            "NAME": name,
+            "PLAYTYPE": "Park Playground",
+            "SOURCE_REGION": "greenwood_village",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+            "SOURCE_LAYER": "GreenwoodVillage_Playgrounds",
+        },
+    }
+
+
+def normalize_centennial_trail(feature):
+    """Normalize Centennial Trails & Bike Paths into (stress_feature, offstreet_feature)."""
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None, None
+    ttype = str(properties.get("Type") or "").strip().lower()
+    surface = str(properties.get("Surface") or "").strip()
+    name = str(properties.get("NAME") or "Centennial Bikeway").strip() or "Centennial Bikeway"
+    geom = round_geometry_coords(geometry)
+
+    if "dedicated lane" in ttype or "bike lane" in ttype:
+        return {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "BIKESTRESS": "None",
+                "FACILITYTYPE": "On-Street Bike Lane",
+                "STREETNAME": name,
+                "SOURCE_REGION": "centennial",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "Centennial_Trails",
+                "SOURCE_CLASS": ttype,
+            },
+        }, None
+    if "shared lane" in ttype or "on-street" in ttype:
+        return {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "BIKESTRESS": "Low",
+                "FACILITYTYPE": "Designated Bike Route",
+                "STREETNAME": name,
+                "SOURCE_REGION": "centennial",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "Centennial_Trails",
+                "SOURCE_CLASS": ttype,
+            },
+        }, None
+    if "off-street" in ttype or "trail" in ttype or not ttype:
+        is_soft = _is_soft_surface(surface) and not _is_hard_surface(surface)
+        return None, {
+            "type": "Feature",
+            "id": feature.get("id"),
+            "geometry": geom,
+            "properties": {
+                "FACILITYTYPE": "Soft Surface Trail" if is_soft else "Multi-Use Path",
+                "BICYCLES": "Yes",
+                "EBIKE": "Yes",
+                "NAME": name,
+                "SOURCE_REGION": "centennial",
+                "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+                "SOURCE_LAYER": "Centennial_Trails",
+                "SOURCE_SURFACE_TYPE": surface,
+                "COMFORT_CLASS": "soft_surface" if is_soft else "hard_surface",
+            },
+        }
+    return None, None
+
+
+def normalize_centennial_street(feature):
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None
+    status = str(properties.get("STATUS") or "").strip().lower()
+    if status in {"retired", "vacated", "private", "interstate", "proposed"}:
+        return None
+    road_use = str(properties.get("RoadUse") or "").strip().lower()
+    if any(k in road_use for k in ("private", "interstate", "vacated", "retired")):
+        return None
+
+    eng = str(properties.get("ENGINEER") or "").strip().lower()
+    lanes = _parse_int_safe(properties.get("LANES"), 0)
+    speed = _parse_speed_mph(properties.get("SPEEDLIMIT"), 0)
+
+    if any(k in eng for k in ("major arterial", "minor arterial", "arterial", "highway", "freeway", "expressway")):
+        stress = "High"
+    elif lanes >= 4 or speed >= 40:
+        stress = "High"
+    elif "local" in eng and (lanes == 0 or lanes <= 2) and (speed == 0 or speed <= 30):
+        stress = "Low"
+    elif "minor collector" in eng:
+        stress = "Low" if (0 < speed <= 25 and (lanes == 0 or lanes <= 2)) else "Medium"
+    elif "collector" in eng:
+        stress = "Medium"
+    elif 0 < speed <= 25 and (lanes == 0 or lanes <= 2):
+        stress = "Low"
+    elif speed >= 35:
+        stress = "Medium"
+    else:
+        return None
+
+    name = str(properties.get("FULLNAME") or "Centennial Street").strip() or "Centennial Street"
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": round_geometry_coords(geometry),
+        "properties": {
+            "BIKESTRESS": stress,
+            "FACILITYTYPE": "None",
+            "STREETNAME": name,
+            "SPEEDLIMIT": speed if speed > 0 else None,
+            "SOURCE_REGION": "centennial",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY_STREET,
+            "SOURCE_LAYER": "Centennial_Streets",
+            "SOURCE_CLASS": eng,
+        },
+    }
+
+
+def normalize_ssprd_major_trail(feature):
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None
+    name = str(properties.get("Name") or "South Suburban Trail").strip() or "South Suburban Trail"
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": round_geometry_coords(geometry),
+        "properties": {
+            "FACILITYTYPE": "Multi-Use Path",
+            "BICYCLES": "Yes",
+            "EBIKE": "Yes",
+            "NAME": name,
+            "SOURCE_REGION": "ssprd",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+            "SOURCE_LAYER": "SSPRD_MajorTrails",
+            "COMFORT_CLASS": "hard_surface",
+        },
+    }
+
+
+def normalize_ssprd_trail_inventory(feature):
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None
+    tclass = str(properties.get("Trail_Classification") or "").strip().lower()
+    location = str(properties.get("Location") or "").strip().lower()
+    if "facility sidewalk" in tclass or "facility sidewalk" in location or tclass == "sidewalk":
+        return None
+    surface = str(properties.get("Surface") or "").strip()
+    is_soft = _is_soft_surface(surface)
+    park_name = str(properties.get("Park_Name") or "").strip()
+    name = f"{park_name} Trail" if park_name and "trail" not in park_name.lower() else (park_name or "South Suburban Trail")
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": round_geometry_coords(geometry),
+        "properties": {
+            "FACILITYTYPE": "Soft Surface Trail" if is_soft else "Multi-Use Path",
+            "BICYCLES": "Yes",
+            "EBIKE": "Yes",
+            "NAME": name,
+            "SOURCE_REGION": "ssprd",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+            "SOURCE_LAYER": "SSPRD_TrailsInventory",
+            "SOURCE_SURFACE_TYPE": surface,
+            "COMFORT_CLASS": "soft_surface" if is_soft else "hard_surface",
+        },
+    }
+
+
+def normalize_ssprd_playground(feature, park_names_by_gis_id=None):
+    properties = feature.get("properties") or {}
+    if str(properties.get("Is_Playground_There") or "").strip().lower() != "yes":
+        return None
+    pt = _polygon_centroid_point(feature.get("geometry"))
+    if not pt:
+        return None
+    gis_id = str(properties.get("GIS_ID") or "").strip()
+    raw_park = str(properties.get("Park_Name") or "").strip()
+    resolved_park = (park_names_by_gis_id or {}).get(gis_id, "").strip()
+    if not resolved_park and raw_park and not raw_park.isdigit():
+        resolved_park = raw_park
+    if not resolved_park:
+        resolved_park = "South Suburban Park"
+    name = resolved_park if "playground" in resolved_park.lower() else f"{resolved_park} Playground"
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": pt,
+        "properties": {
+            "OBJECTID": properties.get("OBJECTID"),
+            "GIS_ID": gis_id or None,
+            "PROPNAME": resolved_park,
+            "NAME": name,
+            "PLAYTYPE": "Park Playground",
+            "SOURCE_REGION": "ssprd",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_CITY,
+            "SOURCE_LAYER": "SSPRD_Playgrounds",
+        },
+    }
+
+
+def normalize_arapahoe_county_street(feature):
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None
+    cls = str(properties.get("CLASSIFICATION") or "").strip().lower()
+    # Leave 'collector' and 'secondary collector' neutral (residential cul-de-sacs carry Secondary Collector tags)
+    if any(k in cls for k in ("arterial", "state highway", "us highway", "toll road", "freeway", "expressway", "interstate")):
+        stress = "High"
+    elif cls == "minor" or cls == "local":
+        stress = "Low"
+    else:
+        return None
+    name = str(properties.get("FULL_NAME") or "Arapahoe County Street").strip() or "Arapahoe County Street"
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": round_geometry_coords(geometry),
+        "properties": {
+            "BIKESTRESS": stress,
+            "FACILITYTYPE": "None",
+            "STREETNAME": name,
+            "SOURCE_REGION": "arapahoe_county",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_COUNTY_STREET,
+            "SOURCE_LAYER": "ArapahoeCounty_Streets",
+            "SOURCE_CLASS": cls,
+        },
+    }
+
+
+def normalize_douglas_county_trail(feature):
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None
+    status = str(properties.get("STATUS") or "").strip().upper()
+    if status != "EXISTING":
+        return None
+    desc = str(properties.get("DESCRIPTIO") or "").strip().upper()
+    if desc == "OHV" or "OHV" in desc:
+        return None
+    is_soft = "UNPAVED" in desc or _is_soft_surface(desc)
+    name = str(properties.get("NAME") or "Douglas County Trail").strip() or "Douglas County Trail"
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": round_geometry_coords(geometry),
+        "properties": {
+            "FACILITYTYPE": "Soft Surface Trail" if is_soft else "Multi-Use Path",
+            "BICYCLES": "Yes",
+            "EBIKE": "Yes",
+            "NAME": name,
+            "SOURCE_REGION": "douglas_county",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_COUNTY,
+            "SOURCE_LAYER": "DouglasCounty_Trails",
+            "SOURCE_SURFACE_TYPE": desc,
+            "COMFORT_CLASS": "soft_surface" if is_soft else "hard_surface",
+        },
+    }
+
+
+def normalize_douglas_county_playground(feature):
+    properties = feature.get("properties") or {}
+    pt = _polygon_centroid_point(feature.get("geometry"))
+    if not pt:
+        return None
+    park_name = str(
+        properties.get("DC_Playground_Name")
+        or properties.get("DC_Park_Name")
+        or properties.get("Park")
+        or ""
+    ).strip()
+    if not park_name:
+        return None
+    name = park_name if "playground" in park_name.lower() else f"{park_name} Playground"
+    return {
+        "type": "Feature",
+        "id": feature.get("id"),
+        "geometry": pt,
+        "properties": {
+            "OBJECTID": properties.get("OBJECTID"),
+            "PROPNAME": str(properties.get("DC_Park_Name") or properties.get("Park") or park_name).strip(),
+            "NAME": name,
+            "PLAYTYPE": "Park Playground",
+            "SOURCE_REGION": "douglas_county",
+            "SOURCE_PRIORITY": SOURCE_PRIORITY_COUNTY,
+            "SOURCE_LAYER": "DouglasCounty_Playgrounds",
+        },
+    }
+
+
 # --- DRCOG High Injury Network & Traffic Signals ---
 
 def normalize_drcog_hin(feature):
@@ -2823,6 +3598,347 @@ def fetch_adams_county_data(bbox=REGIONAL_QUERY_BBOX):
     )
 
 
+def fetch_littleton_data(bbox=REGIONAL_QUERY_BBOX):
+    raw_trails = fetch_arcgis_geojson_pages(
+        LITTLETON_TRAILS_URL,
+        where="1=1",
+        out_fields="OBJECTID,NAME,SURFTYPE,TRAIL_FUNCTION",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    raw_streets = fetch_arcgis_geojson_pages(
+        LITTLETON_STREETS_URL,
+        where="1=1",
+        out_fields="OBJECTID,FULLNAME,ROADCLASS,SPEEDLIMIT,NUMLANES,ADT,PRIBIKE",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    stress_features = [item for f in raw_streets if (item := normalize_littleton_street(f))]
+    offstreet_features = [item for f in raw_trails if (item := normalize_littleton_trail(f))]
+    return (
+        _build_collection(
+            stress_features,
+            [LITTLETON_STREETS_URL],
+            label="Littleton Streets & Primary Bike Routes",
+        ),
+        _build_collection(
+            offstreet_features,
+            [LITTLETON_TRAILS_URL],
+            label="Littleton Trails & Paths",
+        ),
+    )
+
+
+def fetch_englewood_data(bbox=REGIONAL_QUERY_BBOX):
+    raw_bike_routes = fetch_arcgis_geojson_pages(
+        ENGLEWOOD_BIKE_ROUTES_URL,
+        where="STATUS = 'Existing'",
+        out_fields="OBJECTID,Street_nam,NAME,Type,Layer,STATUS,Purpose",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=1000,
+        geometry_precision=6,
+    )
+    raw_trails = fetch_arcgis_geojson_pages(
+        ENGLEWOOD_TRAILS_URL,
+        where="STATUS = 'Existing'",
+        out_fields="OBJECTID_1,TRAIL_NAME,TYPE,STATUS,SURFACE,USAGE",
+        order_by="OBJECTID_1",
+        bbox=bbox,
+        page_size=1000,
+        geometry_precision=6,
+    )
+    raw_roads = fetch_arcgis_geojson_pages(
+        ENGLEWOOD_ROADS_URL,
+        where="1=1",
+        out_fields="OBJECTID,FULL_NAME,NEW_CLASS,STATUS",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    stress_features = []
+    offstreet_features = []
+    for f in raw_bike_routes:
+        s_item, o_item = normalize_englewood_bike_route(f)
+        if s_item:
+            stress_features.append(s_item)
+        if o_item:
+            offstreet_features.append(o_item)
+    for f in raw_trails:
+        s_item, o_item = normalize_englewood_trail(f)
+        if s_item:
+            stress_features.append(s_item)
+        if o_item:
+            offstreet_features.append(o_item)
+    for f in raw_roads:
+        if item := normalize_englewood_road(f):
+            stress_features.append(item)
+
+    return (
+        _build_collection(
+            stress_features,
+            [ENGLEWOOD_BIKE_ROUTES_URL, ENGLEWOOD_TRAILS_URL, ENGLEWOOD_ROADS_URL],
+            label="Englewood Bike Routes & Roads",
+        ),
+        _build_collection(
+            offstreet_features,
+            [ENGLEWOOD_BIKE_ROUTES_URL, ENGLEWOOD_TRAILS_URL],
+            label="Englewood Trails & Off-Street Paths",
+        ),
+    )
+
+
+def fetch_sheridan_data(bbox=REGIONAL_QUERY_BBOX):
+    raw_facilities = fetch_arcgis_geojson_pages(
+        SHERIDAN_BIKE_FACILITIES_URL,
+        where="1=1",
+        out_fields="FID,TRAIL_NAME,STATUS,SURFACE,USAGE",
+        order_by="FID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    stress_features = []
+    offstreet_features = []
+    for f in raw_facilities:
+        s_item, o_item = normalize_sheridan_bike_facility(f)
+        if s_item:
+            stress_features.append(s_item)
+        if o_item:
+            offstreet_features.append(o_item)
+
+    return (
+        _build_collection(
+            stress_features,
+            [SHERIDAN_BIKE_FACILITIES_URL],
+            label="Sheridan On-Street Bike Facilities",
+        ),
+        _build_collection(
+            offstreet_features,
+            [SHERIDAN_BIKE_FACILITIES_URL],
+            label="Sheridan Trails",
+        ),
+    )
+
+
+def fetch_greenwood_village_data(bbox=REGIONAL_QUERY_BBOX):
+    raw_trails = fetch_arcgis_geojson_pages(
+        GREENWOOD_VILLAGE_TRAILS_URL,
+        where="FEATURE_STATUS = 'Existing'",
+        out_fields="OBJECTID,NAME,TRAIL_TYPE,SURFACE_TYPE,FEATURE_STATUS",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    raw_playgrounds = fetch_arcgis_geojson_pages(
+        GREENWOOD_VILLAGE_PLAYGROUNDS_URL,
+        where="1=1",
+        out_fields="OBJECTID,PARK_NAME,DESCRIPTION",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    stress_features = []
+    offstreet_features = []
+    for f in raw_trails:
+        s_item, o_item = normalize_greenwood_village_trail(f)
+        if s_item:
+            stress_features.append(s_item)
+        if o_item:
+            offstreet_features.append(o_item)
+    playgrounds = [item for f in raw_playgrounds if (item := normalize_greenwood_village_playground(f))]
+
+    return (
+        _build_collection(
+            stress_features,
+            [GREENWOOD_VILLAGE_TRAILS_URL],
+            label="Greenwood Village Bike Lanes",
+        ),
+        _build_collection(
+            offstreet_features,
+            [GREENWOOD_VILLAGE_TRAILS_URL],
+            label="Greenwood Village Trails & Sidewalks",
+        ),
+        _build_collection(
+            playgrounds,
+            [GREENWOOD_VILLAGE_PLAYGROUNDS_URL],
+            label="Greenwood Village Playgrounds",
+            validate_lines=False,
+        ),
+    )
+
+
+def fetch_centennial_data(bbox=REGIONAL_QUERY_BBOX):
+    raw_trails = fetch_arcgis_geojson_pages(
+        CENTENNIAL_TRAILS_URL,
+        where="1=1",
+        out_fields="OBJECTID_1,NAME,Use_,Type,Surface,Width",
+        order_by="OBJECTID_1",
+        bbox=bbox,
+        page_size=1000,
+        geometry_precision=6,
+    )
+    raw_streets = fetch_arcgis_geojson_pages(
+        CENTENNIAL_STREETS_URL,
+        where="1=1",
+        out_fields="OBJECTID,FULLNAME,ENGINEER,LANES,SPEEDLIMIT,STATUS,RoadUse",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    stress_features = []
+    offstreet_features = []
+    for f in raw_trails:
+        s_item, o_item = normalize_centennial_trail(f)
+        if s_item:
+            stress_features.append(s_item)
+        if o_item:
+            offstreet_features.append(o_item)
+    for f in raw_streets:
+        if item := normalize_centennial_street(f):
+            stress_features.append(item)
+
+    return (
+        _build_collection(
+            stress_features,
+            [CENTENNIAL_TRAILS_URL, CENTENNIAL_STREETS_URL],
+            label="Centennial Bike Lanes & Streets",
+        ),
+        _build_collection(
+            offstreet_features,
+            [CENTENNIAL_TRAILS_URL],
+            label="Centennial Trails & Bike Paths",
+        ),
+    )
+
+
+def fetch_ssprd_data(bbox=REGIONAL_QUERY_BBOX):
+    raw_major = fetch_arcgis_geojson_pages(
+        SSPRD_MAJOR_TRAILS_URL,
+        where="1=1",
+        out_fields="OBJECTID,Name",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    raw_inv = fetch_arcgis_geojson_pages(
+        SSPRD_TRAILS_INVENTORY_URL,
+        where="1=1",
+        out_fields="OBJECTID,Park_Name,Trail_Classification,Location,Surface",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    raw_parks = fetch_arcgis_geojson_pages(
+        SSPRD_PARKS_URL,
+        where="1=1",
+        out_fields="FID,GIS_ID,Park_Name",
+        order_by="FID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    park_names_by_gis_id = {}
+    for park in raw_parks:
+        props = park.get("properties") or {}
+        gid = str(props.get("GIS_ID") or "").strip()
+        pname = str(props.get("Park_Name") or "").strip()
+        if gid and pname:
+            park_names_by_gis_id[gid] = pname
+
+    raw_playgrounds = fetch_arcgis_geojson_pages(
+        SSPRD_PLAYGROUNDS_URL,
+        where="Is_Playground_There = 'Yes'",
+        out_fields="OBJECTID,GIS_ID,Park_Name,Age_2to5,Age_5to12,Is_Playground_There",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    offstreet_features = [item for f in raw_major if (item := normalize_ssprd_major_trail(f))]
+    offstreet_features.extend(item for f in raw_inv if (item := normalize_ssprd_trail_inventory(f)))
+    playgrounds = [
+        item for f in raw_playgrounds if (item := normalize_ssprd_playground(f, park_names_by_gis_id))
+    ]
+    return (
+        _build_collection(
+            offstreet_features,
+            [SSPRD_MAJOR_TRAILS_URL, SSPRD_TRAILS_INVENTORY_URL],
+            label="South Suburban Parks & Recreation Trails",
+        ),
+        _build_collection(
+            playgrounds,
+            [SSPRD_PLAYGROUNDS_URL, SSPRD_PARKS_URL],
+            label="South Suburban Parks & Recreation Playgrounds",
+            validate_lines=False,
+        ),
+    )
+
+
+def fetch_arapahoe_county_data(bbox=REGIONAL_QUERY_BBOX):
+    raw_streets = fetch_arcgis_geojson_pages(
+        ARAPAHOE_COUNTY_STREETS_URL,
+        where="1=1",
+        out_fields="OBJECTID,FULL_NAME,CLASSIFICATION,ROW_CITY",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=1000,
+        geometry_precision=6,
+    )
+    stress_features = [item for f in raw_streets if (item := normalize_arapahoe_county_street(f))]
+    return _build_collection(
+        stress_features,
+        [ARAPAHOE_COUNTY_STREETS_URL],
+        label="Arapahoe County Street Centerlines",
+    )
+
+
+def fetch_douglas_county_data(bbox=REGIONAL_QUERY_BBOX):
+    raw_trails = fetch_arcgis_geojson_pages(
+        DOUGLAS_COUNTY_TRAILS_URL,
+        where="STATUS = 'EXISTING'",
+        out_fields="OBJECTID,NAME,STATUS,SOURCE,DESCRIPTIO,MAINTAIN",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    raw_playgrounds = fetch_arcgis_geojson_pages(
+        DOUGLAS_COUNTY_PLAYGROUNDS_URL,
+        where="1=1",
+        out_fields="OBJECTID,Park,DC_Park_Name,DC_Playground_Name,ADA",
+        order_by="OBJECTID",
+        bbox=bbox,
+        page_size=2000,
+        geometry_precision=6,
+    )
+    offstreet_features = [item for f in raw_trails if (item := normalize_douglas_county_trail(f))]
+    playgrounds = [item for f in raw_playgrounds if (item := normalize_douglas_county_playground(f))]
+    return (
+        _build_collection(
+            offstreet_features,
+            [DOUGLAS_COUNTY_TRAILS_URL],
+            label="Douglas County Trails",
+        ),
+        _build_collection(
+            playgrounds,
+            [DOUGLAS_COUNTY_PLAYGROUNDS_URL],
+            label="Douglas County Playgrounds",
+            validate_lines=False,
+        ),
+    )
+
+
 # --- Sync Orchestrators ---
 
 def sync_boulder(backend_dir, replaced_regions):
@@ -2948,6 +4064,78 @@ def sync_adams_county(backend_dir, replaced_regions):
     replaced_regions.add(UNIFIED_GRAPH_ID)
     print(f"Saved {ADAMS_COUNTY_STRESS_CACHE} ({len(stress_data['features'])} features)")
     print(f"Saved {ADAMS_COUNTY_OFFSTREET_CACHE} ({len(offstreet_data['features'])} features)")
+
+
+def sync_littleton(backend_dir, replaced_regions):
+    stress_data, offstreet_data = fetch_littleton_data()
+    atomic_json_write(os.path.join(backend_dir, LITTLETON_STRESS_CACHE), stress_data)
+    atomic_json_write(os.path.join(backend_dir, LITTLETON_OFFSTREET_CACHE), offstreet_data)
+    replaced_regions.add(UNIFIED_GRAPH_ID)
+    print(f"Saved {LITTLETON_STRESS_CACHE} ({len(stress_data['features'])} features)")
+    print(f"Saved {LITTLETON_OFFSTREET_CACHE} ({len(offstreet_data['features'])} features)")
+
+
+def sync_englewood(backend_dir, replaced_regions):
+    stress_data, offstreet_data = fetch_englewood_data()
+    atomic_json_write(os.path.join(backend_dir, ENGLEWOOD_STRESS_CACHE), stress_data)
+    atomic_json_write(os.path.join(backend_dir, ENGLEWOOD_OFFSTREET_CACHE), offstreet_data)
+    replaced_regions.add(UNIFIED_GRAPH_ID)
+    print(f"Saved {ENGLEWOOD_STRESS_CACHE} ({len(stress_data['features'])} features)")
+    print(f"Saved {ENGLEWOOD_OFFSTREET_CACHE} ({len(offstreet_data['features'])} features)")
+
+
+def sync_sheridan(backend_dir, replaced_regions):
+    stress_data, offstreet_data = fetch_sheridan_data()
+    atomic_json_write(os.path.join(backend_dir, SHERIDAN_STRESS_CACHE), stress_data)
+    atomic_json_write(os.path.join(backend_dir, SHERIDAN_OFFSTREET_CACHE), offstreet_data)
+    replaced_regions.add(UNIFIED_GRAPH_ID)
+    print(f"Saved {SHERIDAN_STRESS_CACHE} ({len(stress_data['features'])} features)")
+    print(f"Saved {SHERIDAN_OFFSTREET_CACHE} ({len(offstreet_data['features'])} features)")
+
+
+def sync_greenwood_village(backend_dir, replaced_regions):
+    stress_data, offstreet_data, playgrounds_data = fetch_greenwood_village_data()
+    atomic_json_write(os.path.join(backend_dir, GREENWOOD_VILLAGE_STRESS_CACHE), stress_data)
+    atomic_json_write(os.path.join(backend_dir, GREENWOOD_VILLAGE_OFFSTREET_CACHE), offstreet_data)
+    atomic_json_write(os.path.join(backend_dir, GREENWOOD_VILLAGE_PLAYGROUNDS_CACHE), playgrounds_data)
+    replaced_regions.add(UNIFIED_GRAPH_ID)
+    print(f"Saved {GREENWOOD_VILLAGE_STRESS_CACHE} ({len(stress_data['features'])} features)")
+    print(f"Saved {GREENWOOD_VILLAGE_OFFSTREET_CACHE} ({len(offstreet_data['features'])} features)")
+    print(f"Saved {GREENWOOD_VILLAGE_PLAYGROUNDS_CACHE} ({len(playgrounds_data['features'])} playgrounds)")
+
+
+def sync_centennial(backend_dir, replaced_regions):
+    stress_data, offstreet_data = fetch_centennial_data()
+    atomic_json_write(os.path.join(backend_dir, CENTENNIAL_STRESS_CACHE), stress_data)
+    atomic_json_write(os.path.join(backend_dir, CENTENNIAL_OFFSTREET_CACHE), offstreet_data)
+    replaced_regions.add(UNIFIED_GRAPH_ID)
+    print(f"Saved {CENTENNIAL_STRESS_CACHE} ({len(stress_data['features'])} features)")
+    print(f"Saved {CENTENNIAL_OFFSTREET_CACHE} ({len(offstreet_data['features'])} features)")
+
+
+def sync_ssprd(backend_dir, replaced_regions):
+    offstreet_data, playgrounds_data = fetch_ssprd_data()
+    atomic_json_write(os.path.join(backend_dir, SSPRD_OFFSTREET_CACHE), offstreet_data)
+    atomic_json_write(os.path.join(backend_dir, SSPRD_PLAYGROUNDS_CACHE), playgrounds_data)
+    replaced_regions.add(UNIFIED_GRAPH_ID)
+    print(f"Saved {SSPRD_OFFSTREET_CACHE} ({len(offstreet_data['features'])} features)")
+    print(f"Saved {SSPRD_PLAYGROUNDS_CACHE} ({len(playgrounds_data['features'])} playgrounds)")
+
+
+def sync_arapahoe_county(backend_dir, replaced_regions):
+    stress_data = fetch_arapahoe_county_data()
+    atomic_json_write(os.path.join(backend_dir, ARAPAHOE_COUNTY_STRESS_CACHE), stress_data)
+    replaced_regions.add(UNIFIED_GRAPH_ID)
+    print(f"Saved {ARAPAHOE_COUNTY_STRESS_CACHE} ({len(stress_data['features'])} features)")
+
+
+def sync_douglas_county(backend_dir, replaced_regions):
+    offstreet_data, playgrounds_data = fetch_douglas_county_data()
+    atomic_json_write(os.path.join(backend_dir, DOUGLAS_COUNTY_OFFSTREET_CACHE), offstreet_data)
+    atomic_json_write(os.path.join(backend_dir, DOUGLAS_COUNTY_PLAYGROUNDS_CACHE), playgrounds_data)
+    replaced_regions.add(UNIFIED_GRAPH_ID)
+    print(f"Saved {DOUGLAS_COUNTY_OFFSTREET_CACHE} ({len(offstreet_data['features'])} features)")
+    print(f"Saved {DOUGLAS_COUNTY_PLAYGROUNDS_CACHE} ({len(playgrounds_data['features'])} playgrounds)")
 
 
 def _round_polygon_coords(coords, decimals=6):
@@ -3104,6 +4292,15 @@ def main():
     parser.add_argument("--erie", action="store_true", help="refresh Town of Erie GIS caches")
     parser.add_argument("--jeffco", action="store_true", help="refresh Jefferson County Bike Network, Trails & Streets caches")
     parser.add_argument("--adams-county", action="store_true", help="refresh Adams County Trails & Roads caches")
+    parser.add_argument("--littleton", action="store_true", help="refresh City of Littleton Trails & Streets caches")
+    parser.add_argument("--englewood", action="store_true", help="refresh City of Englewood Bike Routes, Trails & Roads caches")
+    parser.add_argument("--sheridan", action="store_true", help="refresh City of Sheridan Bicycle Facilities caches")
+    parser.add_argument("--greenwood-village", action="store_true", help="refresh City of Greenwood Village Trails & Playgrounds caches")
+    parser.add_argument("--centennial", action="store_true", help="refresh City of Centennial Trails & Streets caches")
+    parser.add_argument("--ssprd", action="store_true", help="refresh South Suburban Parks & Recreation Trails & Playgrounds caches")
+    parser.add_argument("--arapahoe-county", action="store_true", help="refresh Arapahoe County Street Centerlines cache")
+    parser.add_argument("--douglas-county", action="store_true", help="refresh Douglas County Trails & Playgrounds caches")
+    parser.add_argument("--south-denver", action="store_true", help="refresh all South Denver Metro municipal & county GIS caches")
     parser.add_argument("--drcog", action="store_true", help="refresh DRCOG Regional Bicycle Facility Inventory, HIN, Signals, Counts, and Active Corridors caches")
     parser.add_argument("--drcog-calibration", action="store_true", help="refresh only DRCOG Bike Counts and Active Transportation Corridors caches")
     parser.add_argument("--pavement", action="store_true", help="refresh DRCOG 2024 Edge-of-Pavement polygon cache for high-zoom road rendering")
@@ -3124,6 +4321,15 @@ def main():
     want_erie = getattr(args, "erie", False) is True
     want_jeffco = getattr(args, "jeffco", False) is True
     want_adams_county = getattr(args, "adams_county", False) is True
+    want_south_denver = getattr(args, "south_denver", False) is True
+    want_littleton = want_south_denver or getattr(args, "littleton", False) is True
+    want_englewood = want_south_denver or getattr(args, "englewood", False) is True
+    want_sheridan = want_south_denver or getattr(args, "sheridan", False) is True
+    want_greenwood_village = want_south_denver or getattr(args, "greenwood_village", False) is True
+    want_centennial = want_south_denver or getattr(args, "centennial", False) is True
+    want_ssprd = want_south_denver or getattr(args, "ssprd", False) is True
+    want_arapahoe_county = want_south_denver or getattr(args, "arapahoe_county", False) is True
+    want_douglas_county = want_south_denver or getattr(args, "douglas_county", False) is True
     want_drcog = getattr(args, "drcog", False) is True
     want_drcog_cal = getattr(args, "drcog_calibration", False) is True
     want_pavement = getattr(args, "pavement", False) is True
@@ -3140,6 +4346,14 @@ def main():
         want_erie,
         want_jeffco,
         want_adams_county,
+        want_littleton,
+        want_englewood,
+        want_sheridan,
+        want_greenwood_village,
+        want_centennial,
+        want_ssprd,
+        want_arapahoe_county,
+        want_douglas_county,
         want_drcog,
         want_drcog_cal,
         want_pavement,
@@ -3152,6 +4366,8 @@ def main():
         want_boulder = want_broomfield = want_boulder_county = True
         want_denver = want_westminster = want_arvada = want_lakewood = want_erie = True
         want_jeffco = want_adams_county = want_drcog = want_cotrex = True
+        want_littleton = want_englewood = want_sheridan = want_greenwood_village = True
+        want_centennial = want_ssprd = want_arapahoe_county = want_douglas_county = True
 
     replaced_regions = set()
     try:
@@ -3175,6 +4391,22 @@ def main():
             sync_jeffco(backend_dir, replaced_regions)
         if want_adams_county:
             sync_adams_county(backend_dir, replaced_regions)
+        if want_littleton:
+            sync_littleton(backend_dir, replaced_regions)
+        if want_englewood:
+            sync_englewood(backend_dir, replaced_regions)
+        if want_sheridan:
+            sync_sheridan(backend_dir, replaced_regions)
+        if want_greenwood_village:
+            sync_greenwood_village(backend_dir, replaced_regions)
+        if want_centennial:
+            sync_centennial(backend_dir, replaced_regions)
+        if want_ssprd:
+            sync_ssprd(backend_dir, replaced_regions)
+        if want_arapahoe_county:
+            sync_arapahoe_county(backend_dir, replaced_regions)
+        if want_douglas_county:
+            sync_douglas_county(backend_dir, replaced_regions)
         if want_drcog:
             sync_drcog(backend_dir, replaced_regions)
         elif want_drcog_cal:

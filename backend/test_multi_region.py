@@ -671,6 +671,11 @@ class MultiRegionContractTests(unittest.TestCase):
             "golden",
             "lakewood",
             "denver",
+            "englewood",
+            "littleton",
+            "greenwood_village",
+            "centennial",
+            "highlands_ranch",
         ]
         for idx, region_id in enumerate(expected_order):
             self.assertIn(region_id, regions)
@@ -679,8 +684,130 @@ class MultiRegionContractTests(unittest.TestCase):
         self.assertEqual(router.normalize_persisted_region("boulder"), "boulder")
         self.assertEqual(router.normalize_persisted_region("broomfield"), "broomfield")
         self.assertEqual(router.normalize_persisted_region("front_range"), "front_range")
-        for bookmark in ["louisville_lafayette", "superior", "erie", "westminster", "arvada", "golden", "lakewood", "denver", None]:
+        for bookmark in [
+            "louisville_lafayette",
+            "superior",
+            "erie",
+            "westminster",
+            "arvada",
+            "golden",
+            "lakewood",
+            "denver",
+            "englewood",
+            "littleton",
+            "greenwood_village",
+            "centennial",
+            "highlands_ranch",
+            None,
+        ]:
             self.assertEqual(router.normalize_persisted_region(bookmark), router.UNIFIED_GRAPH_ID)
+
+    def test_south_denver_metro_gis_normalizers(self):
+        geom = {"type": "LineString", "coordinates": [[-105.01, 39.61], [-105.00, 39.62]]}
+        pt = {"type": "Point", "coordinates": [-104.96, 39.61]}
+
+        # Littleton: string speed limit + PRIBIKE
+        lt_pri = sync_gis_data.normalize_littleton_street({
+            "geometry": geom,
+            "properties": {"FULLNAME": "S Windermere St", "ROADCLASS": "Local", "SPEEDLIMIT": "25 MPH", "NUMLANES": 2, "PRIBIKE": "Yes"},
+        })
+        self.assertEqual(lt_pri["properties"]["FACILITYTYPE"], "Designated Bike Route")
+        self.assertEqual(lt_pri["properties"]["BIKESTRESS"], "Low")
+        self.assertEqual(lt_pri["properties"]["SPEEDLIMIT"], 25)
+        lt_art = sync_gis_data.normalize_littleton_street({
+            "geometry": geom,
+            "properties": {"FULLNAME": "S Broadway", "ROADCLASS": "Commercial Corridor", "SPEEDLIMIT": "40 MPH", "NUMLANES": 4},
+        })
+        self.assertEqual(lt_art["properties"]["BIKESTRESS"], "High")
+
+        # Englewood: Envisioned filtered out; Existing Striped -> On-Street Bike Lane
+        self.assertEqual(
+            sync_gis_data.normalize_englewood_bike_route({
+                "geometry": geom,
+                "properties": {"NAME": "Floyd Ave", "Type": "Striped", "Layer": "On-street", "STATUS": "Envisioned"},
+            }),
+            (None, None),
+        )
+        eng_s, eng_o = sync_gis_data.normalize_englewood_bike_route({
+            "geometry": geom,
+            "properties": {"NAME": "Floyd Ave", "Type": "Striped", "Layer": "On-street", "STATUS": "Existing"},
+        })
+        self.assertIsNone(eng_o)
+        self.assertEqual(eng_s["properties"]["FACILITYTYPE"], "On-Street Bike Lane")
+
+        # Sheridan: STATUS encodes facility type
+        sh_s, sh_o = sync_gis_data.normalize_sheridan_bike_facility({
+            "geometry": geom,
+            "properties": {"TRAIL_NAME": "Bear Creek", "STATUS": "Trail", "SURFACE": "Concrete"},
+        })
+        self.assertIsNone(sh_s)
+        self.assertEqual(sh_o["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        sh_s2, _ = sync_gis_data.normalize_sheridan_bike_facility({
+            "geometry": geom,
+            "properties": {"TRAIL_NAME": "W Oxford Ave", "STATUS": "Bike-friendly Rd"},
+        })
+        self.assertEqual(sh_s2["properties"]["FACILITYTYPE"], "Designated Bike Route")
+
+        # Greenwood Village: Removed skipped; Wide Sidewalk -> detached sidewalk Multi-Use Path
+        self.assertEqual(
+            sync_gis_data.normalize_greenwood_village_trail({
+                "geometry": geom,
+                "properties": {"NAME": "Old Trail", "TRAIL_TYPE": "Public Trail", "FEATURE_STATUS": "Removed"},
+            }),
+            (None, None),
+        )
+        _, gv_wide = sync_gis_data.normalize_greenwood_village_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Orchard Path", "TRAIL_TYPE": "Wide Sidewalk", "SURFACE_TYPE": "Concrete", "FEATURE_STATUS": "Existing"},
+        })
+        self.assertEqual(gv_wide["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        self.assertEqual(gv_wide["properties"]["SOURCE_TRAIL_TYPE"], "detached sidewalk")
+
+        # Centennial: 'Asphault' typo handled as hard-surface Multi-Use Path
+        _, cen_o = sync_gis_data.normalize_centennial_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Willow Creek", "Type": "Off-Street", "Surface": "Asphault"},
+        })
+        self.assertEqual(cen_o["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        self.assertEqual(cen_o["properties"]["COMFORT_CLASS"], "hard_surface")
+
+        # SSPRD playground joins numeric Park_Name via GIS_ID lookup
+        ssprd_pg = sync_gis_data.normalize_ssprd_playground(
+            {
+                "geometry": pt,
+                "properties": {"OBJECTID": 1, "GIS_ID": "PK-42", "Park_Name": "42", "Is_Playground_There": "Yes"},
+            },
+            park_names_by_gis_id={"PK-42": "DeKoevend Park"},
+        )
+        self.assertEqual(ssprd_pg["properties"]["NAME"], "DeKoevend Park Playground")
+
+        # Arapahoe County leaves Secondary Collector neutral, maps Minor -> Low & Arterial -> High
+        self.assertIsNone(sync_gis_data.normalize_arapahoe_county_street({
+            "geometry": geom,
+            "properties": {"FULL_NAME": "E Phillips Cir S", "CLASSIFICATION": "Secondary Collector"},
+        }))
+        self.assertEqual(
+            sync_gis_data.normalize_arapahoe_county_street({
+                "geometry": geom,
+                "properties": {"FULL_NAME": "S University Blvd", "CLASSIFICATION": "Principal Arterial"},
+            })["properties"]["BIKESTRESS"],
+            "High",
+        )
+
+        # Douglas County filters PROPOSED and OHV
+        self.assertIsNone(sync_gis_data.normalize_douglas_county_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Future", "STATUS": "PROPOSED", "DESCRIPTIO": "PAVED"},
+        }))
+        self.assertIsNone(sync_gis_data.normalize_douglas_county_trail({
+            "geometry": geom,
+            "properties": {"NAME": "OHV Track", "STATUS": "EXISTING", "DESCRIPTIO": "OHV"},
+        }))
+        dc_paved = sync_gis_data.normalize_douglas_county_trail({
+            "geometry": geom,
+            "properties": {"NAME": "C-470 Trail", "STATUS": "EXISTING", "DESCRIPTIO": "PAVED"},
+        })
+        self.assertEqual(dc_paved["properties"]["FACILITYTYPE"], "Multi-Use Path")
 
     def test_simplify_bike_route_line_douglas_peucker_and_rounding(self):
         # Collinear interior points should drop under 5m DP, sharp corner should stay, coords rounded to 5dp

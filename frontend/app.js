@@ -820,6 +820,31 @@ function fallbackLocalRendering() {
             name: "Denver",
             display_order: 9,
             bbox: [39.65, -105.06, 39.80, -104.88]
+        },
+        englewood: {
+            name: "Englewood & Sheridan",
+            display_order: 10,
+            bbox: [39.62, -105.05, 39.675, -104.96]
+        },
+        littleton: {
+            name: "Littleton",
+            display_order: 11,
+            bbox: [39.565, -105.08, 39.635, -104.96]
+        },
+        greenwood_village: {
+            name: "Greenwood Village & Cherry Creek",
+            display_order: 12,
+            bbox: [39.595, -104.97, 39.665, -104.80]
+        },
+        centennial: {
+            name: "Centennial",
+            display_order: 13,
+            bbox: [39.555, -105.00, 39.605, -104.80]
+        },
+        highlands_ranch: {
+            name: "Highlands Ranch",
+            display_order: 14,
+            bbox: [39.52, -105.06, 39.575, -104.88]
         }
     };
     defaultRegionId = "boulder";

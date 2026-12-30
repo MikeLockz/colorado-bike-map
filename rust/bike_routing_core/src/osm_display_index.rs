@@ -172,6 +172,14 @@ fn format_bike_route_label_rust(raw: &str) -> Option<String> {
             "lakewood ",
             "wheat ridge ",
             "adams county ",
+            "englewood ",
+            "sheridan ",
+            "littleton ",
+            "greenwood village ",
+            "centennial ",
+            "highlands ranch ",
+            "arapahoe county ",
+            "douglas county ",
         ]
         .iter()
         .any(|p| low.starts_with(p))

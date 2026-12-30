@@ -884,6 +884,11 @@ struct ColoradoBikeMapTests {
         #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.755, longitude: -105.221)) == "golden")
         #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.725, longitude: -105.095)) == "lakewood")
         #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.745, longitude: -104.990)) == "denver")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.648, longitude: -104.988)) == "englewood")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.608, longitude: -105.017)) == "littleton")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.617, longitude: -104.915)) == "greenwood_village")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.579, longitude: -104.900)) == "centennial")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.553, longitude: -104.970)) == "highlands_ranch")
 
         // Corridor coordinate (Davidson Mesa) falls back to nearest named region within service area
         let corridorRegion = vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.970, longitude: -105.175))
