@@ -1676,8 +1676,13 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
 
         matched_run_count = sum(1 for eid_cur, *_ in valid_runs if eid_cur is not None)
         if matched_run_count == 0:
-            fallback_items.append((feat, way_class))
-            stats["gis_unmatched_full_fallback"] += 1
+            # Drop short (< 120 m) completely-unmatched on-street `designated` GIS stubs
+            # (e.g. Low_Stress_Network schematics dangling off-road after masking against lanes).
+            if cat == "designated" and way_class == "road" and gis_total_len < 120.0:
+                stats["gis_short_unmatched_overhang_trimmed"] += 1
+            else:
+                fallback_items.append((feat, way_class))
+                stats["gis_unmatched_full_fallback"] += 1
             continue
 
         # Compute matched span bounds for every matched run
@@ -1835,6 +1840,11 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                     continue
 
                 # Exterior tail unmatched sub-run
+                # Never emit off-road unmatched exterior tails for on-street `designated` routes
+                # (e.g. Low_Stress_Network GIS schematics overshooting a T-intersection into a park).
+                if cat == "designated" and way_class == "road":
+                    stats["gis_short_unmatched_overhang_trimmed"] += 1
+                    continue
                 if rlen >= eff_min_fb:
                     fb_coords = [list(p) for p in sub_pts[i0 : i1 + 1]]
                     # Anchor inner end onto adjacent matched OSM edge
@@ -1935,8 +1945,13 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             else:
                 stats["gis_full_matched"] += 1
         else:
-            fallback_items.append((feat, way_class))
-            stats["gis_unmatched_full_fallback"] += 1
+            # Drop short (< 120 m) completely-unmatched on-street `designated` GIS stubs
+            # (e.g. Low_Stress_Network schematics dangling off-road after masking against lanes).
+            if cat == "designated" and way_class == "road" and gis_total_len < 120.0:
+                stats["gis_short_unmatched_overhang_trimmed"] += 1
+            else:
+                fallback_items.append((feat, way_class))
+                stats["gis_unmatched_full_fallback"] += 1
 
     # 3. Resolve & merge overlapping agency claims on each OSM edge (with <=30m intersection extension
     #    and exact >30m mid-block splits). Distinct featured_route slugs sharing an OSM edge are

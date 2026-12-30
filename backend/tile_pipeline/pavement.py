@@ -1371,6 +1371,66 @@ def _build_convex_planes(
     return planes, max_r
 
 
+def _complete_l_intersection_corner(
+    cw_segs: list[tuple[tuple[float, float], tuple[float, float]]],
+) -> tuple[float, float] | None:
+    """For an L-shaped 2-crosswalk T-intersection, return the missing opposite corner of the box.
+
+    Without the 4th corner, the convex hull of two perpendicular crosswalks is a triangle whose
+    diagonal cuts across the intersection, leaving the far-side bike lane unclipped inside the box.
+    """
+    if len(cw_segs) != 2:
+        return None
+    (a0, a1), (b0, b1) = cw_segs
+    lon0 = 0.25 * (a0[0] + a1[0] + b0[0] + b1[0])
+    lat0 = 0.25 * (a0[1] + a1[1] + b0[1] + b1[1])
+    mx, my = _meters_per_deg(lat0)
+
+    def _to_m(pt: tuple[float, float]) -> tuple[float, float]:
+        return ((pt[0] - lon0) * mx, (pt[1] - lat0) * my)
+
+    ax0, ay0 = _to_m(a0)
+    ax1, ay1 = _to_m(a1)
+    bx0, by0 = _to_m(b0)
+    bx1, by1 = _to_m(b1)
+    la = math.hypot(ax1 - ax0, ay1 - ay0)
+    lb = math.hypot(bx1 - bx0, by1 - by0)
+    if la < 4.0 or lb < 4.0:
+        return None
+    uax, uay = (ax1 - ax0) / la, (ay1 - ay0) / la
+    ubx, uby = (bx1 - bx0) / lb, (by1 - by0) / lb
+    if abs(uax * ubx + uay * uby) > 0.45:
+        return None
+
+    # Find nearest corner pair (shared corner of the L) and opposite far endpoints
+    a_pts = ((ax0, ay0), (ax1, ay1))
+    b_pts = ((bx0, by0), (bx1, by1))
+    best_d = float("inf")
+    best_ij = (0, 0)
+    for i in (0, 1):
+        for j in (0, 1):
+            d = math.hypot(a_pts[i][0] - b_pts[j][0], a_pts[i][1] - b_pts[j][1])
+            if d < best_d:
+                best_d = d
+                best_ij = (i, j)
+    if best_d > 18.0:
+        return None
+
+    a_far = a_pts[1 - best_ij[0]]
+    b_far = b_pts[1 - best_ij[1]]
+    det = uax * uby - uay * ubx
+    if abs(det) < 0.5:
+        return None
+    dx = b_far[0] - a_far[0]
+    dy = b_far[1] - a_far[1]
+    t = (uax * dy - uay * dx) / det
+    cx = a_far[0] + t * ubx
+    cy = a_far[1] + t * uby
+    if math.hypot(cx, cy) > 45.0:
+        return None
+    return (lon0 + cx / mx, lat0 + cy / my)
+
+
 def _build_aerial_intersection_throats(
     marking_features: list[dict] | None,
     *,
@@ -1381,6 +1441,7 @@ def _build_aerial_intersection_throats(
     if not marking_features:
         return []
     cw_pts_by_inter: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    cw_segs_by_inter: dict[str, list[tuple[tuple[float, float], tuple[float, float]]]] = defaultdict(list)
     cw_max_width_by_inter: dict[str, float] = defaultdict(lambda: 2.8)
     sb_pts_by_inter: dict[str, list[tuple[float, float]]] = defaultdict(list)
     cw_count_by_inter: dict[str, int] = defaultdict(int)
@@ -1421,8 +1482,11 @@ def _build_aerial_intersection_throats(
             has_bike_throat.add(iid)
         elif mk == "crosswalk" and geom.get("type") == "LineString" and len(coords) >= 2:
             cw_count_by_inter[iid] += 1
-            cw_pts_by_inter[iid].append((float(coords[0][0]), float(coords[0][1])))
-            cw_pts_by_inter[iid].append((float(coords[-1][0]), float(coords[-1][1])))
+            c0 = (float(coords[0][0]), float(coords[0][1]))
+            c1 = (float(coords[-1][0]), float(coords[-1][1]))
+            cw_pts_by_inter[iid].append(c0)
+            cw_pts_by_inter[iid].append(c1)
+            cw_segs_by_inter[iid].append((c0, c1))
             try:
                 cw_w = float(props.get("width_m") or 2.8)
                 if cw_w > cw_max_width_by_inter[iid]:
@@ -1437,13 +1501,18 @@ def _build_aerial_intersection_throats(
     for iid, raw_pts in cw_pts_by_inter.items():
         if cw_count_by_inter[iid] < 2 or len(raw_pts) < 4:
             continue
-        lon0 = sum(p[0] for p in raw_pts) / len(raw_pts)
-        lat0 = sum(p[1] for p in raw_pts) / len(raw_pts)
+        hull_pts = list(raw_pts)
+        if cw_count_by_inter[iid] == 2:
+            l_corner = _complete_l_intersection_corner(cw_segs_by_inter[iid])
+            if l_corner is not None:
+                hull_pts.append(l_corner)
+        lon0 = sum(p[0] for p in hull_pts) / len(hull_pts)
+        lat0 = sum(p[1] for p in hull_pts) / len(hull_pts)
         mx, my = _meters_per_deg(lat0)
         # Expand past the full half-width of the widest zebra crosswalk (+0.35 m gap)
         # so dedicated bike lanes & contraflows stop cleanly BEFORE the white crosswalk bars.
         eff_expand = max(expand_m, 0.5 * cw_max_width_by_inter[iid] + 0.35)
-        planes, max_r = _build_convex_planes(raw_pts, lon0, lat0, mx, my, eff_expand)
+        planes, max_r = _build_convex_planes(hull_pts, lon0, lat0, mx, my, eff_expand)
         if len(planes) < 3:
             continue
         # Sharrow throat hull includes aerial stop_bar endpoints so incoming sharrows stop cleanly
@@ -1451,7 +1520,7 @@ def _build_aerial_intersection_throats(
         sb_pts = sb_pts_by_inter.get(iid) or []
         if sb_pts:
             # Build union-style outer hull: stop bars get +0.85m clearance; crosswalks get full eff_expand
-            sh_planes, sh_r = _build_convex_planes(raw_pts + sb_pts, lon0, lat0, mx, my, max(sharrow_stop_bar_expand_m, 0.5 * cw_max_width_by_inter[iid] + 0.20))
+            sh_planes, sh_r = _build_convex_planes(hull_pts + sb_pts, lon0, lat0, mx, my, max(sharrow_stop_bar_expand_m, 0.5 * cw_max_width_by_inter[iid] + 0.20))
             if len(sh_planes) < 3:
                 sh_planes, sh_r = planes, max_r
         else:
@@ -1491,6 +1560,8 @@ def _build_aerial_intersection_throats(
                 visited[start_i] = True
                 cluster = [start_i]
                 queue = [start_i]
+                seed_mid = cand_osm[start_i]["mid"]
+                mx_seed, my_seed = _meters_per_deg(seed_mid[1])
                 while queue:
                     cur_i = queue.pop()
                     cw_a = cand_osm[cur_i]
@@ -1506,6 +1577,12 @@ def _build_aerial_intersection_throats(
                                         seen_cands.add(nb)
                     for nb in seen_cands:
                         cw_b = cand_osm[nb]
+                        # Bound cluster radius around seed so adjacent intersections cannot chain-merge
+                        if math.hypot(
+                            (cw_b["mid"][0] - seed_mid[0]) * mx_seed,
+                            (cw_b["mid"][1] - seed_mid[1]) * my_seed,
+                        ) > 42.0:
+                            continue
                         min_ep_d = min(
                             math.hypot((pa[0] - pb[0]) * mx_a, (pa[1] - pb[1]) * my_a)
                             for pa in (cw_a["p0"], cw_a["p1"])
@@ -1540,6 +1617,13 @@ def _build_aerial_intersection_throats(
                     raw_pts.append(cw["p1"])
                     if cw["width_m"] > max_cw_w:
                         max_cw_w = cw["width_m"]
+                if len(cluster) == 2:
+                    l_corner = _complete_l_intersection_corner(
+                        [(cand_osm[cluster[0]]["p0"], cand_osm[cluster[0]]["p1"]),
+                         (cand_osm[cluster[1]]["p0"], cand_osm[cluster[1]]["p1"])]
+                    )
+                    if l_corner is not None:
+                        raw_pts.append(l_corner)
                 lon0 = sum(p[0] for p in raw_pts) / len(raw_pts)
                 lat0 = sum(p[1] for p in raw_pts) / len(raw_pts)
                 mx, my = _meters_per_deg(lat0)
@@ -3262,7 +3346,11 @@ def prepare_curb_snapped_bike_features(
             props = feat.get("properties") or {}
             tip = dict(feat.get("tippecanoe") or {})
             is_sep_cycleway = bool(props.get("separate_cycleway"))
-            is_onroad_lane = str(props.get("onroad_subtype") or "").strip().lower() in ("lane", "protected")
+            sub_low = str(props.get("onroad_subtype") or "").strip().lower()
+            is_onroad_lane = sub_low in ("lane", "protected", "quiet_route") or (
+                str(props.get("route_category") or "").strip().lower() == "designated"
+                and sub_low != "sharrow"
+            )
             if (
                 aerial_throats
                 and (is_sep_cycleway or is_onroad_lane)

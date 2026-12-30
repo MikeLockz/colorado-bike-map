@@ -5193,11 +5193,21 @@ def build_bike_routes_geojson(
                 source_class = str(props.get("SOURCE_CLASS") or "").strip().lower()
 
                 # Broomfield's Detached Sidewalk features have BAT_TRAILTYPE="Trail" & BAT_BIKE="Yes"
-                # (including Broomfield Trail, Lake Link Trail, North Community Trail, etc.).
+                # (including Broomfield Trail, Lake Link Trail, North Community Trail, etc.), and a few
+                # official 8-ft featured-route links are tagged Attached Sidewalk.
                 # Keep them as Sidepath routes instead of masking them out as pedestrian sidewalks.
+                raw_sidewalk_name = (
+                    _clean_bike_route_name(props.get("NAME"), props.get("STREETNAME"), fallback="")
+                    if fac_type == "Sidewalk"
+                    else ""
+                )
                 is_city_sidepath = (
                     fac_type == "Sidewalk"
-                    and (source_trail_type == "detached sidewalk" or source_bat_type == "trail")
+                    and (
+                        source_trail_type == "detached sidewalk"
+                        or source_bat_type == "trail"
+                        or bool(match_featured_bike_route(raw_sidewalk_name))
+                    )
                 )
                 is_crosswalk_connector = (
                     fac_type == "Pedestrian Path"
