@@ -228,7 +228,6 @@ PRIORITY_CORRIDORS = (
     "highlands ranch parkway",
     "south lucerne boulevard",
     "lucent boulevard",
-    "south quebec street",
     "east wildcat reserve parkway",
     "south parker road",
     "east iliff avenue",
@@ -758,24 +757,35 @@ discover_boulder_bike_intersections = discover_front_range_bike_intersections
 # --- Pluggable aerial orthophoto providers ---
 
 _DRAPP2022_INDEX_LOCK = threading.Lock()
-_DRAPP2022_TILE_INDEX: list[tuple[tuple[float, float, float, float], str]] | None = None
+_DRAPP2022_TILE_INDEX_BY_KEY: dict[tuple[str, str], list[tuple[tuple[float, float, float, float], str]]] = {}
 
 
-def _load_drapp2022_tile_index(cache_dir: str) -> list[tuple[tuple[float, float, float, float], str]]:
-    """Load/cache the Colorado OIT DRAPP 2022 GeoTIFF tile footprint index for UNIFIED_SERVICE_BBOX."""
-    global _DRAPP2022_TILE_INDEX
-    if _DRAPP2022_TILE_INDEX is not None:
-        return _DRAPP2022_TILE_INDEX
+def _drapp2022_bbox_key(bbox: tuple[float, float, float, float] = UNIFIED_SERVICE_BBOX) -> str:
+    raw = ",".join(f"{float(v):.6f}" for v in bbox)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+
+
+def _load_drapp2022_tile_index(
+    cache_dir: str,
+    bbox: tuple[float, float, float, float] = UNIFIED_SERVICE_BBOX,
+) -> list[tuple[tuple[float, float, float, float], str]]:
+    """Load/cache the Colorado OIT DRAPP 2022 GeoTIFF tile footprint index keyed by service bbox."""
+    bbox_key = _drapp2022_bbox_key(bbox)
+    mem_key = (os.path.abspath(cache_dir), bbox_key)
+    cached = _DRAPP2022_TILE_INDEX_BY_KEY.get(mem_key)
+    if cached is not None:
+        return cached
     with _DRAPP2022_INDEX_LOCK:
-        if _DRAPP2022_TILE_INDEX is not None:
-            return _DRAPP2022_TILE_INDEX
+        cached = _DRAPP2022_TILE_INDEX_BY_KEY.get(mem_key)
+        if cached is not None:
+            return cached
         os.makedirs(cache_dir, exist_ok=True)
-        idx_path = os.path.join(cache_dir, "drapp2022_tile_index.json")
+        idx_path = os.path.join(cache_dir, f"drapp2022_tile_index_{bbox_key}.json")
         if os.path.isfile(idx_path):
             with open(idx_path, "r", encoding="utf-8") as handle:
                 raw_tiles = json.load(handle)
         else:
-            min_lat, min_lon, max_lat, max_lon = UNIFIED_SERVICE_BBOX
+            min_lat, min_lon, max_lat, max_lon = bbox
             raw_tiles = []
             offset = 0
             page_size = 1000
@@ -822,8 +832,9 @@ def _load_drapp2022_tile_index(cache_dir: str) -> list[tuple[tuple[float, float,
             with open(tmp_path, "w", encoding="utf-8") as handle:
                 json.dump(raw_tiles, handle, separators=(",", ":"))
             os.replace(tmp_path, idx_path)
-        _DRAPP2022_TILE_INDEX = [(tuple(t["bbox"]), t["path"]) for t in raw_tiles]
-        return _DRAPP2022_TILE_INDEX
+        tiles_parsed = [(tuple(t["bbox"]), t["path"]) for t in raw_tiles]
+        _DRAPP2022_TILE_INDEX_BY_KEY[mem_key] = tiles_parsed
+        return tiles_parsed
 
 
 def _fetch_drapp2022_s3_crop(proj: CropProjection, cache_dir: str) -> Image.Image | None:
@@ -958,7 +969,8 @@ def fetch_or_load_cached_aerial(
             else None
         )
         prov_path = os.path.join(cache_dir, f"{slug}__{coord_key}__{provider}.png")
-        blank_path = os.path.join(cache_dir, f"{slug}__{coord_key}__{provider}.blank")
+        blank_suffix = f"{provider}_{_drapp2022_bbox_key()}" if provider == "drapp_2022_3in_s3" else provider
+        blank_path = os.path.join(cache_dir, f"{slug}__{coord_key}__{blank_suffix}.blank")
 
         if os.path.isfile(blank_path):
             continue

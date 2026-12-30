@@ -126,6 +126,54 @@ fn format_bike_route_label_rust(raw: &str) -> Option<String> {
             | "neighborhood trail"
             | "park trail"
             | "greenway"
+            | "boulder multi-use path"
+            | "boulder soft surface trail"
+            | "boulder bike lane"
+            | "broomfield trail"
+            | "broomfield multi-use path"
+            | "broomfield soft surface trail"
+            | "boulder county trail"
+            | "boulder county bikeway"
+            | "boulder county soft surface trail"
+            | "boulder county multi-use path"
+            | "boulder county bikelink"
+            | "erie soft surface trail"
+            | "jeffco soft surface trail"
+            | "jeffco bikeway"
+            | "jeffco open space trail"
+            | "denver bikeway"
+            | "denver park trail"
+            | "denver unpaved trail"
+            | "westminster trail"
+            | "westminster bikeway"
+            | "arvada trail"
+            | "lakewood trail"
+            | "lakewood bikeway"
+            | "wheat ridge trail"
+            | "erie trail"
+            | "adams county trail"
+            | "englewood trail"
+            | "englewood path"
+            | "englewood bike route"
+            | "englewood bikeway"
+            | "englewood street"
+            | "sheridan trail"
+            | "sheridan bikeway"
+            | "littleton trail"
+            | "littleton bikeway"
+            | "littleton street"
+            | "greenwood village trail"
+            | "greenwood village bikeway"
+            | "centennial trail"
+            | "centennial bikeway"
+            | "centennial street"
+            | "ssprd trail"
+            | "south suburban trail"
+            | "arapahoe county trail"
+            | "arapahoe county street"
+            | "douglas county trail"
+            | "highlands ranch trail"
+            | "drcog bikeway"
             | "cotrex trail"
             | "connecting sidewalk"
             | "rt12"
@@ -1116,6 +1164,44 @@ mod tests {
 
         let np = idx.match_named_path(&trail_line, 12.0, 0.7).unwrap();
         assert_eq!(np, "Cherry Creek Trail");
+    }
+
+    #[test]
+    fn test_generic_south_denver_path_does_not_mask_named_trail() {
+        let tmp = std::env::temp_dir().join("test_osm_display_index_generic_mask.json");
+        let sample = serde_json::json!({
+            "elements": [
+                {"type": "node", "id": 1, "lat": 39.6200, "lon": -105.0100},
+                {"type": "node", "id": 2, "lat": 39.6210, "lon": -105.0100},
+                {"type": "node", "id": 3, "lat": 39.6200, "lon": -105.01005},
+                {"type": "node", "id": 4, "lat": 39.6210, "lon": -105.01005},
+                {"type": "way", "id": 200, "nodes": [1, 2], "tags": {
+                    "highway": "path",
+                    "name": "Englewood Trail"
+                }},
+                {"type": "way", "id": 201, "nodes": [3, 4], "tags": {
+                    "highway": "path",
+                    "name": "Mary Carter Greenway"
+                }}
+            ]
+        });
+        let mut f = File::create(&tmp).unwrap();
+        write!(f, "{}", sample).unwrap();
+
+        let idx = OsmDisplayIndex::from_files(&[tmp.to_string_lossy().to_string()]).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!(format_bike_route_label_rust("Englewood Trail").is_none());
+        assert!(format_bike_route_label_rust("South Suburban Trail").is_none());
+        assert!(format_bike_route_label_rust("Englewood Bike Route").is_none());
+        assert_eq!(
+            format_bike_route_label_rust("Mary Carter Greenway").as_deref(),
+            Some("Mary Carter Greenway")
+        );
+
+        let query_line = [[-105.0100, 39.6200], [-105.0100, 39.6210]];
+        let np = idx.match_named_path(&query_line, 12.0, 0.7).unwrap();
+        assert_eq!(np, "Mary Carter Greenway");
     }
 
     #[test]

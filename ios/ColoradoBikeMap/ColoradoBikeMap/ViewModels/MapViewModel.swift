@@ -29,9 +29,9 @@ class MapViewModel {
     var presets: [PresetConfig] = []
     var routingRegions: [RoutingRegion] = []
     var activeRegionId: String = "boulder"
-    var unifiedRoutingEnabled: Bool = false
+    var unifiedRoutingEnabled: Bool = true
     var unifiedGraphId: String = "front_range"
-    var serviceBbox: [Double] = [39.65, -105.30, 40.105, -104.88]
+    var serviceBbox: [Double] = OfflineMapManager.frontRangeServiceBbox
     var mapViewportCenter: CLLocationCoordinate2D?
     var defaultRegionId: String = "boulder"
     private var allRegionPresets: [PresetConfig] = []
@@ -2848,6 +2848,8 @@ class MapViewModel {
 
     private func loadLocalFallbacks() {
         // Fallbacks matching the initial preset items if backend is unreachable on first run
+        self.unifiedRoutingEnabled = true
+        self.serviceBbox = OfflineMapManager.frontRangeServiceBbox
         self.routingRegions = [
             RoutingRegion(
                 id: "boulder",

@@ -297,6 +297,17 @@ struct ColoradoBikeMapTests {
         #expect(OfflineMapManager.userAgent.contains("https://bike.lockdev.com"))
         #expect(OfflineMapManager.minZoom == 8)
         #expect(OfflineMapManager.maxZoom == 14)
+
+        // Legacy packs without coverageRevision (pre-South Denver expansion) must flag an update
+        // even when liveStyleRevision is absent (offline) or matches the downloaded style revision.
+        #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: nil, downloadedStyleRevision: "rev1", liveStyleRevision: nil) == true)
+        #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: nil, downloadedStyleRevision: "rev1", liveStyleRevision: "rev1") == true)
+        #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: "old_cov", downloadedStyleRevision: "rev1", liveStyleRevision: "rev1") == true)
+
+        // Current-coverage packs only flag updates when the live style revision differs
+        #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: OfflineMapManager.coverageRevision, downloadedStyleRevision: "rev1", liveStyleRevision: nil) == false)
+        #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: OfflineMapManager.coverageRevision, downloadedStyleRevision: "rev1", liveStyleRevision: "rev1") == false)
+        #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: OfflineMapManager.coverageRevision, downloadedStyleRevision: "rev1", liveStyleRevision: "rev2") == true)
     }
 
     @Test func routeResponseDecodesLegacyAndElevationPayloadsSafely() throws {
@@ -893,6 +904,12 @@ struct ColoradoBikeMapTests {
         // Corridor coordinate (Davidson Mesa) falls back to nearest named region within service area
         let corridorRegion = vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.970, longitude: -105.175))
         #expect(corridorRegion != nil)
+
+        // South Denver Metro corridor point inside unified serviceBbox but outside every named region box
+        let southCorridor = CLLocationCoordinate2D(latitude: 39.54, longitude: -105.08)
+        #expect(vm.serviceBbox == OfflineMapManager.frontRangeServiceBbox)
+        #expect(vm.isWithinServiceArea(southCorridor) == true)
+        #expect(vm.resolveNamedRegionId(for: southCorridor) != nil)
 
         // Outside Front Range returns nil
         #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 0, longitude: 0)) == nil)

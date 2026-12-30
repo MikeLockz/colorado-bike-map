@@ -43,11 +43,13 @@ final class OfflineMapManager {
 
     static let packName = "Front Range Bike Map"
     static let packContextKey = "front_range_bike_map_v1"
+    static let coverageRevision = "front_range_2026_south_denver_v1"
 
     // UNIFIED_SERVICE_BBOX = (39.52, -105.30, 40.105, -104.80)
+    static let frontRangeServiceBbox: [Double] = [39.52, -105.30, 40.105, -104.80]
     static let frontRangeBounds = MLNCoordinateBounds(
-        sw: CLLocationCoordinate2D(latitude: 39.52, longitude: -105.30),
-        ne: CLLocationCoordinate2D(latitude: 40.105, longitude: -104.80)
+        sw: CLLocationCoordinate2D(latitude: frontRangeServiceBbox[0], longitude: frontRangeServiceBbox[1]),
+        ne: CLLocationCoordinate2D(latitude: frontRangeServiceBbox[2], longitude: frontRangeServiceBbox[3])
     )
     static let minZoom: Double = 8
     static let maxZoom: Double = 14
@@ -89,6 +91,7 @@ final class OfflineMapManager {
     var completedBytes: UInt64 = 0
     var downloadedThemeId: String? = nil
     var downloadedStyleRevision: String? = nil
+    var downloadedCoverageRevision: String? = nil
     var lastUpdatedAt: Date? = nil
 
     private var activePack: MLNOfflinePack?
@@ -99,6 +102,7 @@ final class OfflineMapManager {
         let name: String
         let themeId: String
         let styleRevision: String?
+        let coverageRevision: String?
         let createdAt: Date
     }
 
@@ -123,6 +127,7 @@ final class OfflineMapManager {
             if let ctx = decodeContext(from: pack.context) {
                 downloadedThemeId = ctx.themeId
                 downloadedStyleRevision = ctx.styleRevision
+                downloadedCoverageRevision = ctx.coverageRevision
                 lastUpdatedAt = ctx.createdAt
             }
             syncState(from: pack)
@@ -135,16 +140,34 @@ final class OfflineMapManager {
             completedBytes = 0
             downloadedThemeId = nil
             downloadedStyleRevision = nil
+            downloadedCoverageRevision = nil
             lastUpdatedAt = nil
         }
     }
 
-    func hasUpdateAvailable(liveStyleRevision: String?) -> Bool {
-        guard status == .downloaded,
-              let live = APIService.normalizeStyleRevision(liveStyleRevision) else {
+    static func needsUpdate(
+        downloadedCoverageRevision: String?,
+        downloadedStyleRevision: String?,
+        liveStyleRevision: String?
+    ) -> Bool {
+        if downloadedCoverageRevision != Self.coverageRevision {
+            return true
+        }
+        guard let live = APIService.normalizeStyleRevision(liveStyleRevision) else {
             return false
         }
         return downloadedStyleRevision != live
+    }
+
+    func hasUpdateAvailable(liveStyleRevision: String?) -> Bool {
+        guard status == .downloaded else {
+            return false
+        }
+        return Self.needsUpdate(
+            downloadedCoverageRevision: downloadedCoverageRevision,
+            downloadedStyleRevision: downloadedStyleRevision,
+            liveStyleRevision: liveStyleRevision
+        )
     }
 
     /// Marks MapLibre's ambient cache stale so the next map render revalidates style JSON and tiles
@@ -210,6 +233,7 @@ final class OfflineMapManager {
                 self.completedBytes = 0
                 self.downloadedThemeId = nil
                 self.downloadedStyleRevision = nil
+                self.downloadedCoverageRevision = nil
                 self.lastUpdatedAt = nil
             }
         }
@@ -231,6 +255,7 @@ final class OfflineMapManager {
             name: Self.packName,
             themeId: theme.rawValue,
             styleRevision: normalizedRev,
+            coverageRevision: Self.coverageRevision,
             createdAt: Date()
         )
         guard let contextData = try? JSONEncoder().encode(context) else {
@@ -245,6 +270,7 @@ final class OfflineMapManager {
         completedBytes = 0
         downloadedThemeId = theme.rawValue
         downloadedStyleRevision = normalizedRev
+        downloadedCoverageRevision = Self.coverageRevision
         lastUpdatedAt = context.createdAt
 
         MLNOfflineStorage.shared.addPack(for: region, withContext: contextData) { [weak self] pack, error in

@@ -25,8 +25,8 @@ bucket_name = "colorado-bike-map-tiles"
 
 [vars]
 BASEMAP_TILEJSON_URL = "https://tiles.openfreemap.org/planet"
-ACTIVE_TILE_VERSION = "br-9abd8b6561"
-ACTIVE_PAVEMENT_TILE_VERSION = "rp-5d50eeae15"
+ACTIVE_TILE_VERSION = "br-cd62626b64"
+ACTIVE_PAVEMENT_TILE_VERSION = "rp-123b8ca3ac"
 PUBLIC_ORIGIN = "https://bike.lockdev.com"
 
 # Primary route is declared in OpenTofu (lockdev-infra/cloudflare/bike-edge.tf)

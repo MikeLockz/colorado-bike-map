@@ -1334,10 +1334,12 @@ def _is_hard_surface(raw_surface):
     low = str(raw_surface or "").strip().lower()
     if not low:
         return False
-    return any(
+    if any(
         tok in low
-        for tok in ("concrete", "asphalt", "asphault", "paved", "hard", "boardwalk", "deck", "brick", "chip")
-    )
+        for tok in ("concrete", "asphalt", "asphault", "hard", "boardwalk", "deck", "brick", "chip")
+    ):
+        return True
+    return bool(re.search(r"\bpaved\b", low))
 
 
 # --- City & County of Denver Normalizers (City tier: priority 10 / HIN 12 / Streets 15) ---

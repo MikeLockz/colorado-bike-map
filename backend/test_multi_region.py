@@ -763,13 +763,35 @@ class MultiRegionContractTests(unittest.TestCase):
         self.assertEqual(gv_wide["properties"]["FACILITYTYPE"], "Multi-Use Path")
         self.assertEqual(gv_wide["properties"]["SOURCE_TRAIL_TYPE"], "detached sidewalk")
 
-        # Centennial: 'Asphault' typo handled as hard-surface Multi-Use Path
+        # Centennial: 'Asphault' typo handled as hard-surface Multi-Use Path; 'Unpaved' stays Soft Surface Trail
         _, cen_o = sync_gis_data.normalize_centennial_trail({
             "geometry": geom,
             "properties": {"NAME": "Willow Creek", "Type": "Off-Street", "Surface": "Asphault"},
         })
         self.assertEqual(cen_o["properties"]["FACILITYTYPE"], "Multi-Use Path")
         self.assertEqual(cen_o["properties"]["COMFORT_CLASS"], "hard_surface")
+
+        _, cen_unpaved = sync_gis_data.normalize_centennial_trail({
+            "geometry": geom,
+            "properties": {"NAME": "High Line Canal", "Type": "Off-Street", "Surface": "Unpaved"},
+        })
+        self.assertEqual(cen_unpaved["properties"]["FACILITYTYPE"], "Soft Surface Trail")
+        self.assertEqual(cen_unpaved["properties"]["COMFORT_CLASS"], "soft_surface")
+        self.assertFalse(sync_gis_data._is_hard_surface("Unpaved"))
+        self.assertTrue(sync_gis_data._is_hard_surface("Paved"))
+
+        # Generic South Denver placeholder labels are suppressed from map labels
+        for generic_name in (
+            "Englewood Trail",
+            "Englewood Path",
+            "Englewood Bike Route",
+            "South Suburban Trail",
+            "Littleton Trail",
+            "Centennial Bikeway",
+            "Douglas County Trail",
+        ):
+            self.assertEqual(router._format_bike_route_label(generic_name), "")
+        self.assertEqual(router._format_bike_route_label("Mary Carter Greenway"), "Mary Carter Greenway")
 
         # SSPRD playground joins numeric Park_Name via GIS_ID lookup
         ssprd_pg = sync_gis_data.normalize_ssprd_playground(
