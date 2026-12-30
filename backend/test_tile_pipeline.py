@@ -1938,6 +1938,112 @@ class OsmConflationTests(unittest.TestCase):
         self.assertIn("protected", cats)
         self.assertNotIn("lanes", cats)
 
+    def test_divided_interior_bridge_extends_partial_carriageway_spans(self):
+        # Reproduces Via Appia Way near Larkspur Ct (Louisville):
+        # Two opposing oneway=yes carriageways split by a short 40 m intersection edge pair,
+        # where a single GIS median centerline drifts slightly closer to the WB carriageway at
+        # x=0..65 m and again mid-block at x=280..310 m of a 250 m edge (x=140..390 m).
+        # Bridging across the intersection must extend both partial spans so neither carriageway
+        # develops a ~130 m mid-block gap.
+        osm = _make_osm(
+            {
+                # WB carriageway (east -> west at y=+7 m)
+                1: (390, 7),
+                2: (140, 7),
+                3: (100, 7),
+                4: (0, 7),
+                # EB carriageway (west -> east at y=-7 m)
+                5: (0, -7),
+                6: (100, -7),
+                7: (140, -7),
+                8: (390, -7),
+                # Cross street at x=100 and x=140 to split edges cleanly
+                9: (100, 30),
+                10: (100, -30),
+                11: (140, 30),
+                12: (140, -30),
+            },
+            [
+                (10, [1, 2], {"highway": "tertiary", "oneway": "yes", "cycleway:right": "lane", "name": "Via Appia Way"}),
+                (11, [2, 3], {"highway": "tertiary", "oneway": "yes", "cycleway:right": "lane", "name": "Via Appia Way"}),
+                (12, [3, 4], {"highway": "tertiary", "oneway": "yes", "cycleway:right": "lane", "name": "Via Appia Way"}),
+                (13, [5, 6], {"highway": "tertiary", "oneway": "yes", "cycleway:right": "lane", "name": "Via Appia Way"}),
+                (14, [6, 7], {"highway": "tertiary", "oneway": "yes", "cycleway:right": "lane", "name": "Via Appia Way"}),
+                (15, [7, 8], {"highway": "tertiary", "oneway": "yes", "cycleway:right": "lane", "name": "Via Appia Way"}),
+                (16, [9, 3, 6, 10], {"highway": "residential", "name": "Cross St A"}),
+                (17, [11, 2, 7, 12], {"highway": "residential", "name": "Cross St B"}),
+            ],
+        )
+        # GIS line drifts close to WB (y=+3) at x=0..65 and x=280..310, straddling the median (y=0) in between
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                _make_feature(
+                    [(0, 3), (65, 3), (75, 0), (270, 0), (280, 3), (310, 3), (320, 0), (390, 0)],
+                    route_category="lanes",
+                    facility_type="On-Street Bike Lane",
+                    name="VIA APPIA WY",
+                )
+            ],
+        }
+        out, stats = osm_conflation.run(fc, {"osm_data": osm})
+        self.assertGreaterEqual(stats.get("gis_interior_span_extended", 0), 1)
+        wb_len = 0.0
+        eb_len = 0.0
+        for feat in out["features"]:
+            props = feat["properties"]
+            if props.get("route_category") != "lanes" or not props.get("is_oneway"):
+                continue
+            coords = feat["geometry"]["coordinates"]
+            avg_y = sum((p[1] - LAT0) * M_PER_DEG_LAT for p in coords) / len(coords)
+            if avg_y > 2.0:
+                wb_len += polyline_length_m(coords)
+            elif avg_y < -2.0:
+                eb_len += polyline_length_m(coords)
+        # Both WB and EB carriageways must have near-full 390 m coverage (no ~130 m gap!)
+        self.assertGreater(wb_len, 370.0)
+        self.assertGreater(eb_len, 370.0)
+
+    def test_terminating_paths_trimmed_to_road_curb_cut_preserving_crossings(self):
+        from tile_pipeline.pavement import prepare_curb_snapped_bike_features
+
+        # Vertical N-S road pavement polygon spanning x in [-5, +5] m, y in [-50, +100] m
+        pavement_features = [
+            {
+                "type": "Feature",
+                "properties": {"pave_kind": "corridor"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        _pt(-5, -50),
+                        _pt(5, -50),
+                        _pt(5, 100),
+                        _pt(-5, 100),
+                        _pt(-5, -50),
+                    ]],
+                },
+            }
+        ]
+        # 1. Dead-end trail stub coming from west (x=-30) and terminating on road centerline (x=0) at y=20
+        # 2. Road-crossing trail split into two segments meeting at road centerline (x=0) at y=60 (degree=2)
+        bike_features = [
+            _make_feature([(-30, 20), (0, 20)], route_category="paths", path_subtype="paved", name="Kaylix Stub"),
+            _make_feature([(-30, 60), (0, 60)], route_category="paths", path_subtype="paved", name="Crossing West"),
+            _make_feature([(0, 60), (30, 60)], route_category="paths", path_subtype="paved", name="Crossing East"),
+        ]
+        out_feats, stats = prepare_curb_snapped_bike_features(bike_features, pavement_features)
+        self.assertEqual(stats.get("path_curb_cut_trims"), 1)
+
+        by_name = {f["properties"]["name"]: f["geometry"]["coordinates"] for f in out_feats}
+        # Dead-end stub must be trimmed back to the west curb at x=-5 m (not poking into x=0 m!)
+        stub_end_x = (by_name["Kaylix Stub"][-1][0] - LON0) * M_PER_DEG_LON
+        self.assertAlmostEqual(stub_end_x, -5.0, delta=0.3)
+        # Split road-crossing trail must remain completely intact at x=0 m (no hole in the crossing!)
+        cross_w_end_x = (by_name["Crossing West"][-1][0] - LON0) * M_PER_DEG_LON
+        cross_e_start_x = (by_name["Crossing East"][0][0] - LON0) * M_PER_DEG_LON
+        self.assertAlmostEqual(cross_w_end_x, 0.0, delta=0.2)
+        self.assertAlmostEqual(cross_e_start_x, 0.0, delta=0.2)
+
 
 if __name__ == "__main__":
     unittest.main()
