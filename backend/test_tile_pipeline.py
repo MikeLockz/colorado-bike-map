@@ -1435,6 +1435,239 @@ class OsmConflationTests(unittest.TestCase):
         remaining_arrows = [m["properties"]["arrow_icon"] for m in markings if m["properties"]["mark_kind"] == "turn_arrow"]
         self.assertEqual(remaining_arrows, ["turn_right"])
 
+    def test_single_lane_slip_connector_sharrow_curbward_taper_and_featured_soft_width(self):
+        """1-lane right-turn slip keeps curb snap, shared_lane connectors promote to sharrows, and curb-ward 7m tapers connect."""
+        from tile_pipeline.common import resolve_bike_route_width_m
+        from tile_pipeline.pavement import prepare_curb_snapped_bike_features
+
+        # 1. Featured soft-surface regional trail gets realistic 2.6m width; regular soft trail stays 1.0m
+        self.assertAlmostEqual(
+            resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "soft", "featured_route": "boulder_creek"}),
+            2.60,
+            places=2,
+        )
+        self.assertAlmostEqual(
+            resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "soft", "featured_route": ""}),
+            1.00,
+            places=2,
+        )
+
+        # 2. Single-lane oneway right-turn slip (way 100: lane, way 101: shared_lane) must NOT set
+        #    interior_lane_offset_m, and City Connector on way 101 must promote to a z15+ sharrow.
+        osm = _make_osm(
+            {
+                1: (60, 0),
+                2: (25, 0),
+                3: (0, 0),
+                4: (60, -25),
+                5: (0, -25),
+            },
+            [
+                (
+                    100,
+                    [1, 2],
+                    {
+                        "highway": "tertiary",
+                        "name": "University Avenue",
+                        "oneway": "yes",
+                        "lanes": "1",
+                        "turn:lanes": "right",
+                        "cycleway:right": "lane",
+                    },
+                ),
+                (
+                    101,
+                    [2, 3],
+                    {
+                        "highway": "tertiary",
+                        "name": "University Avenue",
+                        "oneway": "yes",
+                        "lanes": "1",
+                        "turn:lanes": "right",
+                        "cycleway": "shared_lane",
+                    },
+                ),
+                (
+                    102,
+                    [4, 5],
+                    {
+                        "highway": "residential",
+                        "name": "Plain St",
+                    },
+                ),
+            ],
+        )
+        f_lane = _make_feature([(60, 0.5), (25, 0.5)], route_category="lanes", facility_type="On-Street Bike Lane", label_name="University Ave")
+        f_lane["properties"]["source_region"] = "boulder"
+        f_conn_sh = _make_feature([(25, 0.0), (0, 0.0)], route_category="connectors", facility_type="Connector", path_subtype="connector", label_name="")
+        f_conn_sh["properties"]["name"] = "University Ave"
+        f_conn_sh["properties"]["source_region"] = "boulder"
+        f_conn_plain = _make_feature([(60, -25.0), (0, -25.0)], route_category="connectors", facility_type="Connector", path_subtype="connector", label_name="")
+        f_conn_plain["properties"]["source_region"] = "boulder"
+
+        out, stats = osm_conflation.run(
+            {"type": "FeatureCollection", "features": [f_lane, f_conn_sh, f_conn_plain]},
+            {"osm_data": osm},
+        )
+        self.assertEqual(stats.get("connectors_promoted_to_sharrow"), 1)
+        lanes = [f for f in out["features"] if f["properties"].get("route_category") == "lanes"]
+        sharrows = [f for f in out["features"] if f["properties"].get("onroad_subtype") == "sharrow"]
+        connectors = [f for f in out["features"] if f["properties"].get("route_category") == "connectors"]
+        self.assertEqual(len(lanes), 1)
+        self.assertIsNone(lanes[0]["properties"].get("interior_lane_offset_m"))
+        self.assertEqual(len(sharrows), 1)
+        self.assertIs(sharrows[0]["properties"].get("has_parking_right"), False)
+        self.assertEqual(len(connectors), 1)
+
+        # 3. Curb-ward (right-hand) 6.5m sharrow->lane taper fires cleanly, while a leftward 6.5m
+        #    cross-median step is rejected.
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        # Eastbound road along y=0: center_yellow at y=0, south curb at y=-9.5m (wide parking bay)
+        pave_poly = {
+            "type": "Feature",
+            "properties": {"pave_kind": "corridor"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[_ll(-5, -9.5), _ll(85, -9.5), _ll(85, 6.0), _ll(-5, 6.0), _ll(-5, -9.5)]],
+            },
+        }
+        markings = [
+            {
+                "type": "Feature",
+                "properties": {"mark_kind": "center_yellow"},
+                "geometry": {"type": "LineString", "coordinates": [_ll(0, 0), _ll(80, 0)]},
+            }
+        ]
+        # Eastbound sharrow [0..40] (offset ~1.75m south of centerline -> y=-1.75) ->
+        # Eastbound curb-snapped bike lane [40..80] (offset ~8.65m south -> y=-8.65; rightward gap ~6.9m)
+        eb_sharrow = {
+            "type": "Feature",
+            "properties": {
+                "route_category": "designated",
+                "onroad_subtype": "sharrow",
+                "lane_side": "right",
+                "bike_tier": 3,
+                "is_oneway": False,
+            },
+            "geometry": {"type": "LineString", "coordinates": [_ll(0, 0), _ll(40, 0)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        eb_lane = {
+            "type": "Feature",
+            "properties": {
+                "route_category": "lanes",
+                "onroad_subtype": "lane",
+                "lane_side": "right",
+                "bike_tier": 3,
+                "is_oneway": False,
+                "width_m": 1.55,
+            },
+            "geometry": {"type": "LineString", "coordinates": [_ll(40, 0), _ll(80, 0)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        # Opposite test: sharrow at y=-1.75 with a lane 6.9m to its LEFT (y=+5.15) must NOT taper across centerline
+        opp_pave = {
+            "type": "Feature",
+            "properties": {"pave_kind": "corridor"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[_ll(-5, -9.5), _ll(85, -9.5), _ll(85, 6.0), _ll(-5, 6.0), _ll(-5, -9.5)]],
+            },
+        }
+        out_ok, pstats_ok = prepare_curb_snapped_bike_features([eb_sharrow, eb_lane], [pave_poly], marking_features=markings)
+        self.assertEqual(pstats_ok.get("sharrow_lane_tapers"), 1)
+        sh_line = next(f for f in out_ok if f["geometry"]["type"] == "LineString" and f["properties"].get("sharrow_lane"))
+        ln_line = next(f for f in out_ok if f["geometry"]["type"] == "LineString" and f["properties"].get("curb_snapped"))
+        self.assertEqual(sh_line["geometry"]["coordinates"][-1], ln_line["geometry"]["coordinates"][0])
+
+        # Leftward opposing lane (lane_side="left" reversed? No: oneway eastbound with bike lane on LEFT curb at y=+5.15)
+        eb_left_lane = {
+            "type": "Feature",
+            "properties": {
+                "route_category": "lanes",
+                "onroad_subtype": "lane",
+                "lane_side": "left",
+                "bike_tier": 3,
+                "is_oneway": True,
+                "width_m": 1.55,
+            },
+            "geometry": {"type": "LineString", "coordinates": [_ll(40, 0), _ll(80, 0)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        _out_no, pstats_no = prepare_curb_snapped_bike_features([eb_sharrow, eb_left_lane], [opp_pave], marking_features=markings)
+        self.assertEqual(pstats_no.get("sharrow_lane_tapers"), 0)
+
+    def test_city_connector_clips_county_lane_and_county_trails_clip_bikelinks(self):
+        """Lower-priority county lanes are clipped by city on-street connectors; priority-18 trails clip priority-22."""
+        import app as backend_app
+
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        conn_grid = backend_app._BikeRouteSpatialGrid()
+        conn_grid.add_line([_ll(0, 0), _ll(40, 0)])
+
+        candidates = [
+            {
+                "eff_priority": 25,
+                "category": "lanes",
+                "facility_type": "On-Street Bike Lane",
+                "path_subtype": "",
+                "name": "Boulder On-Street Bike Lane",
+                "label_name": "University Ave",
+                "featured_route": "",
+                "featured_tier": "",
+                "featured_color": "",
+                "width_ft": 0.0,
+                "source_region": "boulder_county",
+                "line": [_ll(0, 0.5), _ll(100, 0.5)],
+            },
+            {
+                "eff_priority": 18,
+                "category": "paths",
+                "facility_type": "Soft Surface Trail",
+                "path_subtype": "soft",
+                "name": "Boulder Canyon",
+                "label_name": "Boulder Canyon",
+                "featured_route": "",
+                "featured_tier": "",
+                "featured_color": "",
+                "width_ft": 0.0,
+                "source_region": "boulder_county",
+                "line": [_ll(0, 50), _ll(100, 50)],
+            },
+            {
+                "eff_priority": 22,
+                "category": "paths",
+                "facility_type": "Soft Surface Trail",
+                "path_subtype": "soft",
+                "name": "Boulder County Soft Surface Trail",
+                "label_name": "",
+                "featured_route": "",
+                "featured_tier": "",
+                "featured_color": "",
+                "width_ft": 0.0,
+                "source_region": "boulder_county",
+                "line": [_ll(0, 53), _ll(100, 53)],
+            },
+        ]
+        deduped = backend_app._deduplicate_bike_route_candidates(
+            candidates,
+            backend_app._BikeRouteSpatialGrid(),
+            city_onstreet_connector_grid=conn_grid,
+        )
+        lanes = [d for d in deduped if d["category"] == "lanes"]
+        paths = [d for d in deduped if d["category"] == "paths"]
+        self.assertEqual(len(lanes), 1)
+        # County lane must be clipped off the [0..40m] city connector approach
+        lane_min_x = min((pt[0] - LON0) * M_PER_DEG_LON for pt in lanes[0]["line"])
+        self.assertGreaterEqual(lane_min_x, 38.0, f"County lane leaked over city connector: min_x={lane_min_x}")
+        # Only the priority-18 POS_Trails line should survive (priority-22 BikeLinksWeb clipped)
+        self.assertEqual(len(paths), 1)
+        self.assertEqual(paths[0]["eff_priority"], 18)
+
 
 if __name__ == "__main__":
     unittest.main()

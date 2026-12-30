@@ -536,7 +536,10 @@ def resolve_bike_route_width_m(props: dict, *, osm_width_m: float | None = None)
     elif cat == "lanes" or onroad_sub == "lane":
         default_m, lo_m, hi_m = DEFAULT_BIKE_LANE_WIDTH_M, 1.00, 2.60
     elif cat == "paths" and path_sub == "soft":
-        default_m, lo_m, hi_m = DEFAULT_SOFT_TRAIL_WIDTH_M, 0.75, 1.40
+        if str(props.get("featured_route") or "").strip():
+            default_m, lo_m, hi_m = 2.60, 2.00, 4.00
+        else:
+            default_m, lo_m, hi_m = DEFAULT_SOFT_TRAIL_WIDTH_M, 0.75, 1.40
     elif cat == "paths" and path_sub == "sidepath":
         default_m, lo_m, hi_m = DEFAULT_SIDEPATH_WIDTH_M, 0.65, 1.00
     elif cat == "paths":

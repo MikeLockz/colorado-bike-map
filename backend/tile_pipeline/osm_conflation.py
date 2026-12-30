@@ -351,6 +351,8 @@ class _OsmEdge:
         "osm_width_m",
         "has_right_turn_fwd",
         "has_right_turn_bwd",
+        "has_parking_fwd",
+        "has_parking_bwd",
         "u",
         "v",
         "node_ids",
@@ -381,6 +383,8 @@ class _OsmEdge:
         osm_width_m: float | None = None,
         has_right_turn_fwd: bool = False,
         has_right_turn_bwd: bool = False,
+        has_parking_fwd: bool | None = None,
+        has_parking_bwd: bool | None = None,
     ):
         self.edge_id = edge_id
         self.way_id = way_id
@@ -403,6 +407,8 @@ class _OsmEdge:
         self.osm_width_m = osm_width_m
         self.has_right_turn_fwd = has_right_turn_fwd
         self.has_right_turn_bwd = has_right_turn_bwd
+        self.has_parking_fwd = has_parking_fwd
+        self.has_parking_bwd = has_parking_bwd
         self.u = node_ids[0]
         self.v = node_ids[-1]
         self.node_ids = node_ids
@@ -493,13 +499,53 @@ class _OsmWayGraph:
                     osm_w_m = parse_osm_width_m(tags.get("width"))
                 tl_fwd = str(tags.get("turn:lanes:forward") or (tags.get("turn:lanes") if oneway else "") or "").lower()
                 tl_bwd = str(tags.get("turn:lanes:backward") or "").lower()
-                has_rt_fwd = "right" in tl_fwd.split("|")[-1] if tl_fwd else False
-                has_rt_bwd = "right" in tl_bwd.split("|")[-1] if tl_bwd else False
+                # Require at least 2 lanes in that travel direction so a single-lane channelized
+                # right-turn slip branch (e.g. oneway=yes, lanes=1, turn:lanes=right) is not
+                # treated as an interior bike lane beside a separate right-turn pocket.
+                has_rt_fwd = "|" in tl_fwd and "right" in tl_fwd.split("|")[-1]
+                has_rt_bwd = "|" in tl_bwd and "right" in tl_bwd.split("|")[-1]
+
+                def _parse_parking_side(side_key: str) -> bool | None:
+                    for key in (
+                        f"parking:{side_key}",
+                        f"parking:lane:{side_key}",
+                        "parking:both",
+                        "parking:lane:both",
+                    ):
+                        val = str(tags.get(key) or "").strip().lower()
+                        if not val:
+                            continue
+                        if val in ("no", "none", "separate"):
+                            return False
+                        if val in (
+                            "lane",
+                            "parallel",
+                            "diagonal",
+                            "perpendicular",
+                            "street_side",
+                            "half_on_kerb",
+                            "on_kerb",
+                            "marked",
+                            "yes",
+                        ):
+                            return True
+                    return None
+
+                has_park_fwd = _parse_parking_side("right")
+                has_park_bwd = _parse_parking_side("left")
+                if oneway and str(tags.get("lanes") or "").strip() == "1" and tl_fwd and "|" not in tl_fwd:
+                    # Single-lane channelized turn slip (e.g. turn:lanes=right) has no curbside parking
+                    if has_park_fwd is None:
+                        has_park_fwd = False
+                    if has_park_bwd is None:
+                        has_park_bwd = False
+
                 if ow_raw == "-1":
                     # Normalize reverse oneway so u -> v always matches traffic direction
                     raw_nds = list(reversed(raw_nds))
                     cw_l, cw_r = cw_r, cw_l
                     has_rt_fwd, has_rt_bwd = has_rt_bwd, has_rt_fwd
+                    has_park_fwd, has_park_bwd = has_park_bwd, has_park_fwd
                 layer = _parse_osm_layer(tags)
                 kept_ways.append((
                     wid if wid is not None else len(kept_ways),
@@ -516,6 +562,8 @@ class _OsmWayGraph:
                     osm_w_m,
                     has_rt_fwd,
                     has_rt_bwd,
+                    has_park_fwd,
+                    has_park_bwd,
                     raw_nds,
                 ))
                 self.raw_ways_kept += 1
@@ -525,11 +573,11 @@ class _OsmWayGraph:
             return
 
         node_ref_count: Counter = Counter()
-        for _wid, _wclass, _hw, _fw, _ow, _layer, _cw, _cwl, _cwr, _cwb, _bike, _owm, _rtf, _rtb, nds in kept_ways:
+        for _wid, _wclass, _hw, _fw, _ow, _layer, _cw, _cwl, _cwr, _cwb, _bike, _owm, _rtf, _rtb, _pkf, _pkb, nds in kept_ways:
             for nid in nds:
                 node_ref_count[nid] += 1
 
-        for wid, wclass, hw, fw, oneway, layer, cw, cw_l, cw_r, cw_b, bike_tag, osm_w_m, has_rt_fwd, has_rt_bwd, nds in kept_ways:
+        for wid, wclass, hw, fw, oneway, layer, cw, cw_l, cw_r, cw_b, bike_tag, osm_w_m, has_rt_fwd, has_rt_bwd, has_park_fwd, has_park_bwd, nds in kept_ways:
             n_len = len(nds)
             split_indices = [0]
             for idx in range(1, n_len - 1):
@@ -563,6 +611,8 @@ class _OsmWayGraph:
                     osm_width_m=osm_w_m,
                     has_right_turn_fwd=has_rt_fwd,
                     has_right_turn_bwd=has_rt_bwd,
+                    has_parking_fwd=has_park_fwd,
+                    has_parking_bwd=has_park_bwd,
                 )
                 self.edges.append(edge)
                 self.node_edges[edge.u].append(eid)
@@ -1269,6 +1319,10 @@ def _enrich_onroad_display_props(
     props["lane_side"] = lane_side
     props["road_class"] = edge.road_class
     props["is_oneway"] = bool(edge.oneway)
+    if edge.has_parking_fwd is not None:
+        props["has_parking_right"] = bool(edge.has_parking_fwd)
+    if edge.has_parking_bwd is not None:
+        props["has_parking_left"] = bool(edge.has_parking_bwd)
     # Interior bike lane next to a right-turn car lane (e.g. 13th St SB approaching Spruce):
     # keep it interior to the right-turn pocket instead of snapping to the outer curb.
     if (
@@ -1441,9 +1495,55 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
             stats["preserved_official_loops"] += 1
             continue
         if cat == "connectors":
-            passthrough_features.append(feat)
-            stats["preserved_connectors"] += 1
-            continue
+            # Promote City on-street Connectors that lie on OSM road ways explicitly tagged
+            # with cycleway*=shared_lane (e.g. University Ave approaches at 6th St) into z15+
+            # sharrow routes so intersection transitions connect cleanly to adjacent bike lanes.
+            promoted_sharrow = False
+            fac_raw = str(props.get("FACILITYTYPE") or "").strip()
+            if sub == "connector" and fac_raw in ("Connector", "Connector - On Street"):
+                _sub_c, c_samples = _subdivide_gis_line(coords, sample_step_m=sample_step_m)
+                c_total = sum(s[4] for s in c_samples)
+                if c_total > 0.0:
+                    sh_matched = 0.0
+                    for mlon, mlat, tx, ty, slen in c_samples:
+                        c_res = osm.match_sample(
+                            mlon,
+                            mlat,
+                            tx,
+                            ty,
+                            "road",
+                            12.0,
+                            min_alignment,
+                            expected_layer=_fallback_layer(props),
+                        )
+                        if c_res is not None:
+                            ce = osm.edges[c_res[0]]
+                            if any(
+                                v in _SHARROW_CYCLEWAY_VALUES
+                                for v in (ce.cycleway, ce.cycleway_left, ce.cycleway_right, ce.cycleway_both)
+                            ):
+                                sh_matched += slen
+                    if sh_matched / c_total >= 0.55:
+                        promoted_sharrow = True
+                        feat = copy_feature(feat)
+                        props = feat["properties"]
+                        props["route_category"] = "designated"
+                        props["FACILITYTYPE"] = "Designated Bike Route"
+                        props["path_subtype"] = ""
+                        props["onroad_subtype"] = "sharrow"
+                        props["bike_tier"] = 3
+                        if not props.get("label_name") and props.get("name"):
+                            props["label_name"] = str(props["name"])
+                        feat.setdefault("tippecanoe", {})["minzoom"] = max(
+                            15, int((feat.get("tippecanoe") or {}).get("minzoom", 15))
+                        )
+                        cat = "designated"
+                        sub = ""
+                        stats["connectors_promoted_to_sharrow"] += 1
+            if not promoted_sharrow:
+                passthrough_features.append(feat)
+                stats["preserved_connectors"] += 1
+                continue
 
         if cat in ONSTREET_CATEGORIES:
             way_class = "road"
