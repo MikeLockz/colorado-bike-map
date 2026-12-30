@@ -2098,6 +2098,124 @@ class OsmConflationTests(unittest.TestCase):
         self.assertAlmostEqual(cross_w_end_x, 0.0, delta=0.2)
         self.assertAlmostEqual(cross_e_start_x, 0.0, delta=0.2)
 
+    def test_protected_separate_cycleway_never_matches_pedestrian_sidewalk(self):
+        """A Protected Bike Lane conflated onto a separate highway=cycleway must never stray onto
+        pedestrian footway=sidewalk or footway=crossing edges on the opposite side of the road."""
+        osm = _make_osm(
+            {
+                # Road centerline at y=0 (x=0..120)
+                1: (0, 0),
+                2: (120, 0),
+                # True separate protected cycleway at y=+6 (x=0..100)
+                3: (0, 6),
+                4: (100, 6),
+                # Pedestrian sidewalk at y=-5 (x=0..120) + crosswalk stub at x=120
+                5: (0, -5),
+                6: (100, -5),
+                7: (120, -5),
+                8: (120, 5),
+            },
+            [
+                (10, [1, 2], {"highway": "secondary", "oneway": "yes", "name": "Blake Street"}),
+                (11, [3, 4], {"highway": "cycleway", "oneway": "yes", "name": "Blake Street"}),
+                (12, [5, 6, 7], {"highway": "footway", "footway": "sidewalk"}),
+                (13, [7, 8], {"highway": "footway", "footway": "crossing", "crossing": "traffic_signals"}),
+            ],
+        )
+        # Road-centerline GIS Protected Bike Lane shifted 1 m south of centerline (closer to south sidewalk!)
+        gis_feat = _make_feature(
+            [(0, -1), (118, -1)],
+            route_category="protected",
+            facility_type="Protected Bike Lane",
+            name="Blake St",
+            source_region="drcog",
+        )
+        out, stats = osm_conflation.run({"type": "FeatureCollection", "features": [gis_feat]}, {"osm_data": osm})
+        self.assertEqual(stats.get("protected_matched_separate_cycleway"), 1)
+        prot = [f for f in out["features"] if f["properties"].get("route_category") == "protected"]
+        self.assertEqual(len(prot), 1)
+        self.assertTrue(prot[0]["properties"].get("separate_cycleway"))
+        ys = [(pt[1] - LAT0) * M_PER_DEG_LAT for pt in prot[0]["geometry"]["coordinates"]]
+        self.assertTrue(all(abs(y - 6.0) < 0.5 for y in ys), f"Protected lane strayed off cycleway: ys={ys}")
+
+    def test_drcog_protected_duplicate_suppressed_beside_city_cycleway_sidepath(self):
+        """Regional DRCOG on-road Protected Bike Lane on an untagged road is suppressed when a
+        higher-priority city Sidepath already claims the parallel highway=cycleway."""
+        osm = _make_osm(
+            {
+                # Northbound road carriageway at x=0 (y=0..150), untagged for bikes
+                1: (0, 0),
+                2: (0, 150),
+                # Parallel raised concrete cycleway 9 m east at x=+9 (y=0..150)
+                3: (9, 0),
+                4: (9, 150),
+            },
+            [
+                (10, [1, 2], {"highway": "secondary", "oneway": "yes", "name": "North Broadway"}),
+                (11, [3, 4], {"highway": "cycleway", "oneway": "yes", "foot": "designated", "segregated": "yes"}),
+            ],
+        )
+        city_sidepath = _make_feature(
+            [(9, 0), (9, 150)],
+            route_category="paths",
+            path_subtype="sidepath",
+            facility_type="Sidewalk",
+            name="N Broadway",
+            source_region="denver",
+        )
+        drcog_prot = _make_feature(
+            [(0, 0), (0, 150)],
+            route_category="protected",
+            facility_type="Protected Bike Lane",
+            name="BROADWAY",
+            source_region="drcog",
+        )
+        out, stats = osm_conflation.run(
+            {"type": "FeatureCollection", "features": [city_sidepath, drcog_prot]},
+            {"osm_data": osm},
+        )
+        self.assertGreaterEqual(stats.get("suppressed_parallel_cycleway_lanes", 0), 1)
+        prot = [f for f in out["features"] if f["properties"].get("route_category") == "protected"]
+        paths = [f for f in out["features"] if f["properties"].get("route_category") == "paths"]
+        self.assertEqual(len(prot), 0, "Expected duplicate DRCOG on-road protected lane to be suppressed")
+        self.assertEqual(len(paths), 1, "Expected city sidepath on parallel cycleway to remain")
+
+    def test_split_osm_crosswalks_merge_and_attach_slip_lane_into_throat(self):
+        """Collinear split OSM crosswalk halves (7m + 6m) merge into one 13m leg and attach an
+        adjacent 7.5m slip-lane crosswalk so approaching bike lanes clip cleanly outside."""
+        from tile_pipeline.pavement import _build_aerial_intersection_throats, _clip_line_outside_throats
+
+        def _cw(a, b):
+            return {
+                "type": "Feature",
+                "properties": {"mark_kind": "crosswalk", "width_m": 2.5},
+                "geometry": {"type": "LineString", "coordinates": [_pt(*a), _pt(*b)]},
+            }
+
+        markings = [
+            # North crosswalk across N-S street (20 m)
+            _cw((-10, 12), (10, 12)),
+            # South crosswalk across N-S street (20 m)
+            _cw((-10, -12), (10, -12)),
+            # East crosswalk split into two halves (7.0 m + 6.0 m = 13.0 m)
+            _cw((14, 7), (14, 0)),
+            _cw((14, 0), (14, -6)),
+            # Adjacent channelized slip-lane crosswalk (7.5 m) 6 m north of east crosswalk
+            _cw((14, 13), (14, 20.5)),
+        ]
+        throats = _build_aerial_intersection_throats(markings)
+        self.assertEqual(len(throats), 1)
+        # Bike lane approaching from east at y=+16 (through slip-lane island) to x=0 must clip at x > 15.3 m
+        clipped, did_clip = _clip_line_outside_throats(
+            [_pt(40, 16), _pt(0, 16)],
+            throats,
+            require_bike_throat=False,
+        )
+        self.assertTrue(did_clip)
+        self.assertEqual(len(clipped), 1)
+        min_x = min((p[0] - LON0) * M_PER_DEG_LON for p in clipped[0])
+        self.assertGreater(min_x, 15.2, f"Slip-lane approach bike lane was not clipped outside throat: min_x={min_x}")
+
 
 if __name__ == "__main__":
     unittest.main()
