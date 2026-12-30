@@ -1386,14 +1386,37 @@ def _build_aerial_intersection_throats(
     cw_count_by_inter: dict[str, int] = defaultdict(int)
     has_bike_throat: set[str] = set()
 
+    osm_cws: list[dict] = []
+
     for feat in marking_features:
         props = feat.get("properties") or {}
-        iid = str(props.get("intersection_id") or "").strip()
-        if not iid or not props.get("aerial_source"):
-            continue
         mk = str(props.get("mark_kind") or "").strip()
         geom = feat.get("geometry") or {}
         coords = geom.get("coordinates") or []
+        iid = str(props.get("intersection_id") or "").strip()
+        if not iid or not props.get("aerial_source"):
+            if mk == "crosswalk" and geom.get("type") == "LineString" and len(coords) >= 2:
+                p0 = (float(coords[0][0]), float(coords[0][1]))
+                p1 = (float(coords[-1][0]), float(coords[-1][1]))
+                mx, my = _meters_per_deg(0.5 * (p0[1] + p1[1]))
+                dx_m = (p1[0] - p0[0]) * mx
+                dy_m = (p1[1] - p0[1]) * my
+                length_m = math.hypot(dx_m, dy_m)
+                if length_m >= 8.0:
+                    try:
+                        cw_w = float(props.get("width_m") or 2.5)
+                    except (TypeError, ValueError):
+                        cw_w = 2.5
+                    osm_cws.append({
+                        "p0": p0,
+                        "p1": p1,
+                        "mid": [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])],
+                        "ux": dx_m / length_m,
+                        "uy": dy_m / length_m,
+                        "len_m": length_m,
+                        "width_m": cw_w,
+                    })
+            continue
         if mk in ("bike_crosswalk", "bike_box", "protected_corner_bikeway"):
             has_bike_throat.add(iid)
         elif mk == "crosswalk" and geom.get("type") == "LineString" and len(coords) >= 2:
@@ -1447,6 +1470,98 @@ def _build_aerial_intersection_throats(
             "bbox": (lon0 - pad_lon, lat0 - pad_lat, lon0 + pad_lon, lat0 + pad_lat),
             "has_bike_throat": iid in has_bike_throat,
         })
+
+    # Also cluster major non-aerial (OSM) crosswalks into intersection throat hulls
+    # (e.g. SH 7 & Sheridan Pkwy) when >=2 angled crosswalks (>=8 m, with >=1 leg >=12 m)
+    # meet within 18 m endpoint-to-endpoint outside existing aerial throats.
+    if osm_cws:
+        cand_osm = [cw for cw in osm_cws if not _point_in_any_throat(cw["mid"], throats)]
+        if len(cand_osm) >= 2:
+            cell_deg = 0.0005  # ~55 m
+            grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+            for idx, cw in enumerate(cand_osm):
+                for pt in (cw["p0"], cw["p1"]):
+                    grid[(int(math.floor(pt[0] / cell_deg)), int(math.floor(pt[1] / cell_deg)))].append(idx)
+
+            visited = [False] * len(cand_osm)
+            osm_cluster_idx = 0
+            for start_i in range(len(cand_osm)):
+                if visited[start_i]:
+                    continue
+                visited[start_i] = True
+                cluster = [start_i]
+                queue = [start_i]
+                while queue:
+                    cur_i = queue.pop()
+                    cw_a = cand_osm[cur_i]
+                    mx_a, my_a = _meters_per_deg(cw_a["mid"][1])
+                    seen_cands: set[int] = set()
+                    for pt in (cw_a["p0"], cw_a["p1"]):
+                        cx = int(math.floor(pt[0] / cell_deg))
+                        cy = int(math.floor(pt[1] / cell_deg))
+                        for dx in (-1, 0, 1):
+                            for dy in (-1, 0, 1):
+                                for nb in grid.get((cx + dx, cy + dy), ()):
+                                    if not visited[nb]:
+                                        seen_cands.add(nb)
+                    for nb in seen_cands:
+                        cw_b = cand_osm[nb]
+                        min_ep_d = min(
+                            math.hypot((pa[0] - pb[0]) * mx_a, (pa[1] - pb[1]) * my_a)
+                            for pa in (cw_a["p0"], cw_a["p1"])
+                            for pb in (cw_b["p0"], cw_b["p1"])
+                        )
+                        if min_ep_d <= 18.0:
+                            visited[nb] = True
+                            cluster.append(nb)
+                            queue.append(nb)
+
+                if len(cluster) < 2:
+                    continue
+                if max(cand_osm[k]["len_m"] for k in cluster) < 12.0:
+                    continue
+                has_angled_pair = False
+                for a_pos in range(len(cluster)):
+                    ca = cand_osm[cluster[a_pos]]
+                    for b_pos in range(a_pos + 1, len(cluster)):
+                        cb = cand_osm[cluster[b_pos]]
+                        if abs(ca["ux"] * cb["ux"] + ca["uy"] * cb["uy"]) <= 0.70:
+                            has_angled_pair = True
+                            break
+                    if has_angled_pair:
+                        break
+                if not has_angled_pair:
+                    continue
+                raw_pts = []
+                max_cw_w = 2.5
+                for k in cluster:
+                    cw = cand_osm[k]
+                    raw_pts.append(cw["p0"])
+                    raw_pts.append(cw["p1"])
+                    if cw["width_m"] > max_cw_w:
+                        max_cw_w = cw["width_m"]
+                lon0 = sum(p[0] for p in raw_pts) / len(raw_pts)
+                lat0 = sum(p[1] for p in raw_pts) / len(raw_pts)
+                mx, my = _meters_per_deg(lat0)
+                eff_expand = max(expand_m, 0.5 * max_cw_w + 0.35)
+                planes, max_r = _build_convex_planes(raw_pts, lon0, lat0, mx, my, eff_expand)
+                if len(planes) < 3 or max_r > 55.0:
+                    continue
+                pad_lon = (max_r + eff_expand + 3.0) / mx
+                pad_lat = (max_r + eff_expand + 3.0) / my
+                osm_cluster_idx += 1
+                throats.append({
+                    "id": f"osm_crosswalk_throat_{osm_cluster_idx}",
+                    "lon0": lon0,
+                    "lat0": lat0,
+                    "mx": mx,
+                    "my": my,
+                    "planes": planes,
+                    "sharrow_planes": planes,
+                    "bbox": (lon0 - pad_lon, lat0 - pad_lat, lon0 + pad_lon, lat0 + pad_lat),
+                    "has_bike_throat": False,
+                })
+
     return throats
 
 
@@ -1995,7 +2110,7 @@ def _connect_lanes_to_separate_cycleways(
             continue
 
         # 1. Curb-snapped lane END -> separate_cycleway START (or reversed two-way END)
-        if not _point_in_any_throat(coords[-1], aerial_throats, require_bike_throat=True):
+        if not _point_in_any_throat(coords[-1], aerial_throats, require_bike_throat=False):
             ta = _end_tangent_unit(coords, at_start=False)
             if ta is not None:
                 mx, my = _meters_per_deg(float(coords[-1][1]))
@@ -2029,7 +2144,7 @@ def _connect_lanes_to_separate_cycleways(
                         connected += 1
 
         # 2. Separate_cycleway END -> curb-snapped lane START
-        if slen >= 4.0 and not _point_in_any_throat(coords[0], aerial_throats, require_bike_throat=True):
+        if slen >= 4.0 and not _point_in_any_throat(coords[0], aerial_throats, require_bike_throat=False):
             ta = _end_tangent_unit(coords, at_start=True)
             if ta is not None:
                 mx, my = _meters_per_deg(float(coords[0][1]))
@@ -3161,7 +3276,7 @@ def prepare_curb_snapped_bike_features(
                     c_segs, did_c = _clip_line_outside_throats(
                         [list(pt[:2]) for pt in ln],
                         aerial_throats,
-                        require_bike_throat=True,
+                        require_bike_throat=False,
                         planes_key="planes",
                     )
                     if did_c:
@@ -3327,10 +3442,10 @@ def prepare_curb_snapped_bike_features(
         sharrow_records, snapped_records, aerial_throats=aerial_throats
     )
 
-    # Clip z15+ curb-snapped bike lanes cleanly outside aerial bike-crossing throats (and clip
-    # terminating bike lanes cleanly behind crosswalks even when no green crossride exists,
-    # while keeping continuous through-lanes uninterrupted), then feed/taper approaching lanes
-    # smoothly into aerial green bike_merge_zones instead of drawing on top of them.
+    # Clip all z15+ curb-snapped bike lanes cleanly outside major crosswalk throats (both aerial
+    # and clustered OSM multi-crosswalk intersections so intersection boxes stay clean inside),
+    # then feed/taper approaching lanes smoothly into aerial green bike_merge_zones instead of
+    # drawing on top of them.
     final_snapped: list[dict] = []
     throat_lane_clips = 0
     for rec in snapped_records:
@@ -3339,8 +3454,7 @@ def prepare_curb_snapped_bike_features(
             c_segs, did_c = _clip_line_outside_throats(
                 f["geometry"]["coordinates"],
                 aerial_throats,
-                require_bike_throat=True,
-                clip_terminating=True,
+                require_bike_throat=False,
             )
             if did_c:
                 throat_lane_clips += 1

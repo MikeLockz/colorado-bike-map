@@ -13,7 +13,7 @@ DEFAULT_MAX_ZOOM = 15
 # Ground-scale physical widths (meters) aligned with MUTCD/NACTO standards and DRCOG pavement curbs.
 DEFAULT_BIKE_LANE_WIDTH_M = 1.55
 DEFAULT_PROTECTED_LANE_WIDTH_M = 1.85
-DEFAULT_PAVED_PATH_WIDTH_M = 3.00
+DEFAULT_PAVED_PATH_WIDTH_M = 2.20
 DEFAULT_SIDEPATH_WIDTH_M = 0.85
 DEFAULT_SOFT_TRAIL_WIDTH_M = 1.00
 DEFAULT_CONNECTOR_WIDTH_M = 1.80
@@ -541,13 +541,16 @@ def resolve_bike_route_width_m(props: dict, *, osm_width_m: float | None = None)
         else:
             default_m, lo_m, hi_m = DEFAULT_SOFT_TRAIL_WIDTH_M, 0.75, 1.40
     elif cat == "paths" and path_sub == "sidepath":
-        default_m, lo_m, hi_m = DEFAULT_SIDEPATH_WIDTH_M, 0.65, 1.00
+        if str(props.get("featured_route") or "").strip():
+            default_m, lo_m, hi_m = DEFAULT_PAVED_PATH_WIDTH_M, 1.60, 4.00
+        else:
+            default_m, lo_m, hi_m = DEFAULT_SIDEPATH_WIDTH_M, 0.65, 1.00
     elif cat == "paths":
-        default_m, lo_m, hi_m = DEFAULT_PAVED_PATH_WIDTH_M, 1.80, 5.00
+        default_m, lo_m, hi_m = DEFAULT_PAVED_PATH_WIDTH_M, 1.60, 4.00
     elif cat == "connectors":
         default_m, lo_m, hi_m = DEFAULT_CONNECTOR_WIDTH_M, 1.20, 3.50
     elif cat == "featured":
-        default_m, lo_m, hi_m = DEFAULT_PAVED_PATH_WIDTH_M, 2.00, 5.00
+        default_m, lo_m, hi_m = DEFAULT_PAVED_PATH_WIDTH_M, 1.80, 4.00
     else:
         default_m, lo_m, hi_m = DEFAULT_BIKE_LANE_WIDTH_M, 1.00, 3.00
 
