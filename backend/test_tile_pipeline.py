@@ -1668,6 +1668,276 @@ class OsmConflationTests(unittest.TestCase):
         self.assertEqual(len(paths), 1)
         self.assertEqual(paths[0]["eff_priority"], 18)
 
+    def test_lane_to_protected_smooth_weld_connects_blue_and_purple(self):
+        """Curb-snapped blue `lane` and purple `protected` sharing a centerline node connect seamlessly."""
+        from tile_pipeline.pavement import prepare_curb_snapped_bike_features
+
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        # Narrow carriageway south (curb at x=+4.5) transitioning to wider road north (curb at x=+8.2)
+        pave = [
+            {
+                "type": "Feature",
+                "properties": {"pave_kind": "corridor"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        _ll(-4.5, -10), _ll(4.5, -10), _ll(4.5, 40),
+                        _ll(8.2, 40), _ll(8.2, 95), _ll(-8.2, 95),
+                        _ll(-8.2, 40), _ll(-4.5, 40), _ll(-4.5, -10),
+                    ]],
+                },
+            }
+        ]
+        nb_lane = {
+            "type": "Feature",
+            "properties": {
+                "route_category": "lanes",
+                "onroad_subtype": "lane",
+                "lane_side": "right",
+                "bike_tier": 3,
+                "is_oneway": True,
+                "width_m": 1.55,
+            },
+            "geometry": {"type": "LineString", "coordinates": [_ll(0, 0), _ll(0, 40)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        nb_protected = {
+            "type": "Feature",
+            "properties": {
+                "route_category": "protected",
+                "onroad_subtype": "protected",
+                "lane_side": "right",
+                "bike_tier": 2,
+                "is_oneway": False,
+                "width_m": 1.85,
+            },
+            "geometry": {"type": "LineString", "coordinates": [_ll(0, 40), _ll(0, 85)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+
+        out, stats = prepare_curb_snapped_bike_features([nb_lane, nb_protected], pave)
+        self.assertGreaterEqual(stats["curb_endpoints_welded"], 1)
+        snapped_lane = next(f for f in out if f["properties"].get("onroad_subtype") == "lane" and f["properties"].get("curb_snapped"))
+        snapped_prot = next(f for f in out if f["properties"].get("onroad_subtype") == "protected" and f["properties"].get("curb_snapped"))
+        # Exact shared endpoint with smooth S-curve transition (no gap)
+        self.assertEqual(snapped_lane["geometry"]["coordinates"][-1], snapped_prot["geometry"]["coordinates"][0])
+        self.assertGreater(len(snapped_lane["geometry"]["coordinates"]), 4)
+        self.assertGreater(len(snapped_prot["geometry"]["coordinates"]), 4)
+
+    def test_lane_tapers_into_bike_merge_zone_and_crosswalk_aligns(self):
+        """Approaching blue lane stops at and S-curves into aerial bike_merge_zone instead of overlapping it."""
+        from tile_pipeline.pavement import align_aerial_bike_crosswalks, prepare_curb_snapped_bike_features
+
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        # Wide south leg (y=-60..0) meeting narrow north sharrow leg (y=0..60) at aerial intersection y=0
+        pave = [
+            {
+                "type": "Feature",
+                "properties": {"pave_kind": "corridor"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        _ll(-7.0, -65), _ll(7.0, -65), _ll(7.0, -10),
+                        _ll(18.0, -10), _ll(18.0, 10), _ll(4.5, 10),
+                        _ll(4.5, 65), _ll(-4.5, 65), _ll(-4.5, 10),
+                        _ll(-18.0, 10), _ll(-18.0, -10), _ll(-7.0, -10), _ll(-7.0, -65),
+                    ]],
+                },
+            }
+        ]
+        # Aerial crosswalks + bike_crosswalk + bike_merge_zone on south approach (y=-28..-13, x=4.5)
+        markings = [
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "aerial_source": "test", "intersection_id": "i1", "width_m": 3.0}, "geometry": {"type": "LineString", "coordinates": [_ll(-7, -9), _ll(7, -9)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "aerial_source": "test", "intersection_id": "i1", "width_m": 3.0}, "geometry": {"type": "LineString", "coordinates": [_ll(-5, 9), _ll(5, 9)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "aerial_source": "test", "intersection_id": "i1", "width_m": 3.0}, "geometry": {"type": "LineString", "coordinates": [_ll(-9, -7), _ll(-9, 7)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "aerial_source": "test", "intersection_id": "i1", "width_m": 3.0}, "geometry": {"type": "LineString", "coordinates": [_ll(9, -7), _ll(9, 7)]}},
+            {"type": "Feature", "properties": {"mark_kind": "bike_crosswalk", "aerial_source": "test", "intersection_id": "i1", "width_m": 1.6}, "geometry": {"type": "LineString", "coordinates": [_ll(4.5, -7.2), _ll(2.1, 7.2)]}},
+            {"type": "Feature", "properties": {"mark_kind": "bike_merge_zone", "aerial_source": "test", "intersection_id": "i1", "width_m": 1.6}, "geometry": {"type": "LineString", "coordinates": [_ll(4.5, -13.0), _ll(4.5, -28.0)]}},
+        ]
+        nb_lane = {
+            "type": "Feature",
+            "properties": {"route_category": "lanes", "onroad_subtype": "lane", "lane_side": "right", "bike_tier": 3, "is_oneway": False, "width_m": 1.55},
+            "geometry": {"type": "LineString", "coordinates": [_ll(0, -60), _ll(0, 0)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        nb_sharrow = {
+            "type": "Feature",
+            "properties": {"route_category": "designated", "onroad_subtype": "sharrow", "lane_side": "right", "bike_tier": 4, "is_oneway": False},
+            "geometry": {"type": "LineString", "coordinates": [_ll(0, 0), _ll(0, 60)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+
+        out, stats = prepare_curb_snapped_bike_features([nb_lane, nb_sharrow], pave, marking_features=markings)
+        self.assertEqual(stats["bike_merge_zone_tapers"], 1)
+        snapped_lanes = [f for f in out if f["properties"].get("curb_snapped")]
+        self.assertEqual(len(snapped_lanes), 1)
+        lane_coords = snapped_lanes[0]["geometry"]["coordinates"]
+        # Blue lane ends flush at the upstream entry of the green bike_merge_zone (x=4.5, y=-28.0), never overlapping y=-28..-13
+        end_x = (lane_coords[-1][0] - LON0) * M_PER_DEG_LON
+        end_y = (lane_coords[-1][1] - LAT0) * M_PER_DEG_LAT
+        self.assertAlmostEqual(end_x, 4.5, delta=0.25)
+        self.assertAlmostEqual(end_y, -28.0, delta=0.25)
+
+        # Align green bike_crosswalk: matches bike_merge_zone exit (south) AND sharrow (north) -> S-curve!
+        aligned = align_aerial_bike_crosswalks(markings, out)
+        self.assertEqual(aligned, 1)
+        bcw = next(m for m in markings if m["properties"]["mark_kind"] == "bike_crosswalk")
+        self.assertGreater(len(bcw["geometry"]["coordinates"]), 2, "Expected smooth S-curve bike_crosswalk")
+
+    def test_terminating_lane_and_unconflated_stub_clipped_at_crosswalk_throat(self):
+        """Terminating bike lanes & unconflated stubs stop cleanly behind crosswalks; through-lanes stay continuous."""
+        from tile_pipeline.pavement import prepare_curb_snapped_bike_features
+
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        # Intersection at (0,0) with 4 crosswalks and NO bike_crosswalk
+        markings_plain = [
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "aerial_source": "test", "intersection_id": "p1", "width_m": 3.0}, "geometry": {"type": "LineString", "coordinates": [_ll(-6, -8), _ll(6, -8)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "aerial_source": "test", "intersection_id": "p1", "width_m": 3.0}, "geometry": {"type": "LineString", "coordinates": [_ll(-6, 8), _ll(6, 8)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "aerial_source": "test", "intersection_id": "p1", "width_m": 3.0}, "geometry": {"type": "LineString", "coordinates": [_ll(-8, -6), _ll(-8, 6)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "aerial_source": "test", "intersection_id": "p1", "width_m": 3.0}, "geometry": {"type": "LineString", "coordinates": [_ll(8, -6), _ll(8, 6)]}},
+        ]
+        # East-leg lane terminating at (0,0) where west leg is a sharrow; plus a N-S through-lane
+        east_term_lane = {
+            "type": "Feature",
+            "properties": {"route_category": "lanes", "onroad_subtype": "lane", "lane_side": "right", "bike_tier": 3, "is_oneway": False, "road_class": "minor"},
+            "geometry": {"type": "LineString", "coordinates": [_ll(0, 0), _ll(50, 0)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        west_sharrow = {
+            "type": "Feature",
+            "properties": {"route_category": "designated", "onroad_subtype": "sharrow", "lane_side": "right", "bike_tier": 4, "is_oneway": False},
+            "geometry": {"type": "LineString", "coordinates": [_ll(-50, 0), _ll(0, 0)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        ns_through_lane = {
+            "type": "Feature",
+            "properties": {"route_category": "lanes", "onroad_subtype": "lane", "lane_side": "right", "bike_tier": 3, "is_oneway": False, "road_class": "minor"},
+            "geometry": {"type": "LineString", "coordinates": [_ll(0, -50), _ll(0, 50)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        out, stats = prepare_curb_snapped_bike_features(
+            [east_term_lane, west_sharrow, ns_through_lane], [], marking_features=markings_plain
+        )
+        # Sharrow must NOT taper inside the throat (no bent ear before crosswalk clip)
+        self.assertEqual(stats["sharrow_lane_tapers"], 0)
+        snapped = [f for f in out if f["properties"].get("curb_snapped")]
+        # East terminating lane was clipped outside x=+8 crosswalk (starts >= +9.5 m)
+        ew_lanes = [f for f in snapped if abs(f["geometry"]["coordinates"][-1][0] - f["geometry"]["coordinates"][0][0]) > 0.0002]
+        self.assertEqual(len(ew_lanes), 1)
+        ew_min_x = min((pt[0] - LON0) * M_PER_DEG_LON for pt in ew_lanes[0]["geometry"]["coordinates"])
+        self.assertGreaterEqual(ew_min_x, 9.0, f"Terminating bike lane poked into intersection: min_x={ew_min_x}")
+        # N-S through-lane stayed unbroken (1 continuous piece spanning y=-50..+50)
+        ns_lanes = [f for f in snapped if abs(f["geometry"]["coordinates"][-1][1] - f["geometry"]["coordinates"][0][1]) > 0.0005]
+        self.assertEqual(len(ns_lanes), 1)
+
+        # Unconflated non-curb-snapped stub inside a bike-throat intersection must be removed completely
+        markings_bike = markings_plain + [
+            {"type": "Feature", "properties": {"mark_kind": "bike_crosswalk", "aerial_source": "test", "intersection_id": "p1", "width_m": 1.6}, "geometry": {"type": "LineString", "coordinates": [_ll(2, -7), _ll(2, 7)]}},
+        ]
+        floating_stub = {
+            "type": "Feature",
+            "properties": {"route_category": "lanes", "onroad_subtype": "lane", "lane_side": "center", "bike_tier": 3},
+            "geometry": {"type": "LineString", "coordinates": [_ll(-3, 2), _ll(3, 2)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        out_b, _ = prepare_curb_snapped_bike_features([floating_stub], [], marking_features=markings_bike)
+        self.assertEqual(len(out_b), 0, "Unconflated bike-lane stub inside bike throat should be clipped away")
+
+    def test_curb_snapped_lane_connects_to_collinear_separate_cycleway(self):
+        """A curb-snapped bike lane smoothly S-curves into a collinear separate_cycleway endpoint."""
+        from tile_pipeline.pavement import prepare_curb_snapped_bike_features
+
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        eb_lane = {
+            "type": "Feature",
+            "properties": {"route_category": "lanes", "onroad_subtype": "lane", "lane_side": "right", "bike_tier": 3, "is_oneway": True, "road_class": "minor"},
+            "geometry": {"type": "LineString", "coordinates": [_ll(0, 0), _ll(40, 0)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        sep_cycleway = {
+            "type": "Feature",
+            "properties": {"route_category": "protected", "onroad_subtype": "protected", "lane_side": "center", "separate_cycleway": True, "bike_tier": 2},
+            "geometry": {"type": "LineString", "coordinates": [_ll(42, -5.0), _ll(90, -5.0)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        out, stats = prepare_curb_snapped_bike_features([eb_lane, sep_cycleway], [])
+        self.assertEqual(stats["separate_cycleway_connections"], 1)
+        snapped = next(f for f in out if f["properties"].get("curb_snapped"))
+        sep = next(f for f in out if f["properties"].get("separate_cycleway"))
+        self.assertEqual(snapped["geometry"]["coordinates"][-1], sep["geometry"]["coordinates"][0])
+
+    def test_parallel_separate_cycleway_suppresses_duplicate_trunk_lane(self):
+        """Duplicate on-road `lanes` on an untagged trunk road is suppressed beside a matched separate_cycleway."""
+        from tile_pipeline.osm_conflation import run as run_conflation
+
+        def _ll(xm: float, ym: float) -> list[float]:
+            return [round(LON0 + xm / M_PER_DEG_LON, 6), round(LAT0 + ym / M_PER_DEG_LAT, 6)]
+
+        osm_payload = {
+            "elements": [
+                {"type": "node", "id": 1, "lon": _ll(0, 0)[0], "lat": _ll(0, 0)[1]},
+                {"type": "node", "id": 2, "lon": _ll(100, 0)[0], "lat": _ll(100, 0)[1]},
+                {"type": "node", "id": 3, "lon": _ll(0, -10)[0], "lat": _ll(0, -10)[1]},
+                {"type": "node", "id": 4, "lon": _ll(100, -10)[0], "lat": _ll(100, -10)[1]},
+                {
+                    "type": "way",
+                    "id": 100,
+                    "nodes": [1, 2],
+                    "tags": {"highway": "trunk", "name": "Diagonal Highway", "oneway": "yes", "lanes": "3"},
+                },
+                {
+                    "type": "way",
+                    "id": 200,
+                    "nodes": [3, 4],
+                    "tags": {"highway": "cycleway", "bicycle": "designated", "oneway": "yes"},
+                },
+            ]
+        }
+        gis_fc = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "route_category": "protected",
+                        "FACILITYTYPE": "Protected Bike Lane",
+                        "name": "Diagonal Hwy",
+                        "source_region": "boulder",
+                        "bike_tier": 2,
+                    },
+                    "geometry": {"type": "LineString", "coordinates": [_ll(0, -10), _ll(100, -10)]},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "route_category": "lanes",
+                        "FACILITYTYPE": "Bikeable Shoulder",
+                        "name": "Diagonal Hwy",
+                        "source_region": "boulder",
+                        "bike_tier": 3,
+                    },
+                    "geometry": {"type": "LineString", "coordinates": [_ll(0, 0), _ll(100, 0)]},
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            osm_path = os.path.join(tmpdir, "osm.json")
+            with open(osm_path, "w", encoding="utf-8") as handle:
+                json.dump(osm_payload, handle)
+            out_fc, stats = run_conflation(gis_fc, {"osm_files": [osm_path]})
+        self.assertGreaterEqual(stats.get("suppressed_parallel_cycleway_lanes", 0), 1)
+        cats = [f["properties"].get("route_category") for f in out_fc["features"]]
+        self.assertIn("protected", cats)
+        self.assertNotIn("lanes", cats)
+
 
 if __name__ == "__main__":
     unittest.main()
