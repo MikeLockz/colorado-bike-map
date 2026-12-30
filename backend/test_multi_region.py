@@ -398,6 +398,130 @@ class MultiRegionContractTests(unittest.TestCase):
         self.assertEqual(pg["properties"]["PLAYTYPE"], "Park Playground")
         self.assertEqual(pg["properties"]["PROPNAME"], "Community Park")
 
+    def test_denver_corridor_gis_normalizers_and_priority_tiers(self):
+        geom = {"type": "LineString", "coordinates": [[-105.00, 39.75], [-104.99, 39.75]]}
+        poly = {
+            "type": "Polygon",
+            "coordinates": [[[-105.00, 39.75], [-104.99, 39.75], [-104.99, 39.76], [-105.00, 39.76], [-105.00, 39.75]]],
+        }
+
+        # Denver: Bike Facilities (10) < HIN (12) < Streets (15)
+        den_pbl, den_off = sync_gis_data.normalize_denver_bike_facility({
+            "geometry": geom,
+            "properties": {"STATUS": "Completed", "FACILITY_TYPE_EXISTING": "Protected Bike Lane", "STREET_NAME": "15th St"},
+        })
+        self.assertIsNone(den_off)
+        self.assertEqual(den_pbl["properties"]["FACILITYTYPE"], "Protected Bike Lane")
+        self.assertEqual(den_pbl["properties"]["SOURCE_PRIORITY"], sync_gis_data.SOURCE_PRIORITY_CITY)
+
+        # Existing facility with future-upgrade STATUS='Unfunded' MUST still be kept
+        den_upgrade_pbl, den_upgrade_off = sync_gis_data.normalize_denver_bike_facility({
+            "geometry": geom,
+            "properties": {"STATUS": "Unfunded", "FACILITY_TYPE_EXISTING": "Protected Bike Lane", "STREET_NAME": "Broadway"},
+        })
+        self.assertIsNone(den_upgrade_off)
+        self.assertEqual(den_upgrade_pbl["properties"]["FACILITYTYPE"], "Protected Bike Lane")
+
+        # Purely proposed segment (FACILITY_TYPE_EXISTING='None') MUST be dropped
+        den_planned, den_planned_off = sync_gis_data.normalize_denver_bike_facility({
+            "geometry": geom,
+            "properties": {"STATUS": "60% Design", "FACILITY_TYPE_EXISTING": "None", "STREET_NAME": "Colfax"},
+        })
+        self.assertIsNone(den_planned)
+        self.assertIsNone(den_planned_off)
+
+        den_hin = sync_gis_data.normalize_denver_hin({"geometry": geom, "properties": {"StreetName": "Colfax Ave", "Tier": "1"}})
+        self.assertEqual(den_hin["properties"]["BIKESTRESS"], "High")
+        self.assertEqual(den_hin["properties"]["SOURCE_PRIORITY"], sync_gis_data.SOURCE_PRIORITY_CITY_HIN)
+
+        den_st = sync_gis_data.normalize_denver_street_stress({
+            "geometry": geom,
+            "properties": {"FULLNAME": "E 16th Ave", "VOLCLASS": "LOCAL", "SPEEDLIMIT": 20},
+        })
+        self.assertEqual(den_st["properties"]["BIKESTRESS"], "Low")
+        self.assertEqual(den_st["properties"]["SOURCE_PRIORITY"], sync_gis_data.SOURCE_PRIORITY_CITY_STREET)
+
+        den_trail = sync_gis_data.normalize_denver_park_trail({
+            "geometry": geom,
+            "properties": {"TRAIL_NAME": "Cherry Creek Trail", "TYPE_CLASS": "Regional", "SURFACE_TYPE": "Concrete", "WIDTH_FT": 12},
+        })
+        self.assertEqual(den_trail["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        self.assertEqual(den_trail["properties"]["WIDTH_FT"], 12)
+
+        den_pg = sync_gis_data.normalize_denver_playground({"geometry": poly, "properties": {"OBJECTID": 10, "LOCATION": "City Park"}})
+        self.assertEqual(den_pg["geometry"]["type"], "Point")
+        self.assertEqual(den_pg["properties"]["NAME"], "City Park Playground")
+
+        # Westminster
+        w_lane = sync_gis_data.normalize_westminster_bike_lane({
+            "geometry": geom,
+            "properties": {"Name": "Sheridan", "FacilityType": "Buffer Bike Lanes"},
+        })
+        self.assertEqual(w_lane["properties"]["FACILITYTYPE"], "On-Street Bike Lane")
+        w_trail = sync_gis_data.normalize_westminster_trail({
+            "geometry": geom,
+            "properties": {"TrailName": "Big Dry Creek", "TrailSurface": "Concrete", "Bike": "Yes", "TrailWidth": 10},
+        })
+        self.assertEqual(w_trail["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        w_pg = sync_gis_data.normalize_westminster_playground({"geometry": poly, "properties": {"OBJECTID": 2, "PARK_NAME": "City Park"}})
+        self.assertEqual(w_pg["geometry"]["type"], "Point")
+
+        # Arvada
+        a_s, a_o = sync_gis_data.normalize_arvada_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Ralston Creek", "TYPE": "Off Street - Paved", "SURFACE": "Paved", "STATUS": " "},
+        })
+        self.assertIsNone(a_s)
+        self.assertEqual(a_o["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        a_uc_s, a_uc_o = sync_gis_data.normalize_arvada_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Future", "TYPE": "Off Street - Paved", "SURFACE": "Paved", "STATUS": "UNDER CONSTRUCTION"},
+        })
+        self.assertIsNone(a_uc_s)
+        self.assertIsNone(a_uc_o)
+
+        # Lakewood + Wheat Ridge + Erie
+        lw_lane = sync_gis_data.normalize_lakewood_onstreet({
+            "geometry": geom,
+            "properties": {"RoadName": "W 13th Ave", "BikeFacilityType": "Separated Bike Lane"},
+        })
+        self.assertEqual(lw_lane["properties"]["FACILITYTYPE"], "Protected Bike Lane")
+        wr_trail = sync_gis_data.normalize_wheat_ridge_trail({
+            "geometry": geom,
+            "properties": {"name": "Clear Creek Trail", "surface": "asphalt"},
+        })
+        self.assertEqual(wr_trail["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        e_s, e_o = sync_gis_data.normalize_erie_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Coal Creek Trail", "TRAIL_TYPE_ER": "SPINE", "SURFTYPE": "CRUSHER FINES", "TRAILSTATUS_ER": "Existing"},
+        })
+        self.assertIsNone(e_s)
+        self.assertEqual(e_o["properties"]["FACILITYTYPE"], "Soft Surface Trail")
+
+        # JeffCo + Adams County + DRCOG HIN
+        jc_s, jc_o = sync_gis_data.normalize_jeffco_bike_network({
+            "geometry": geom,
+            "properties": {"STATUS": "EXISTING", "FACILITY_TYPE": "BIKE LANE", "FACILITY_DETAIL": "PROTECTED", "BIKEWAY_NAME": "W 44th"},
+        })
+        self.assertIsNone(jc_o)
+        self.assertEqual(jc_s["properties"]["FACILITYTYPE"], "Protected Bike Lane")
+        self.assertEqual(jc_s["properties"]["SOURCE_PRIORITY"], sync_gis_data.SOURCE_PRIORITY_COUNTY)
+
+        jc_hike = sync_gis_data.normalize_jeffco_open_space_trail({
+            "geometry": geom,
+            "properties": {"TRAIL_NAME": "Hiker Only", "USE_TYPE": "Hike Only"},
+        })
+        self.assertEqual(jc_hike["properties"]["BICYCLES"], "No")
+
+        ad_trail = sync_gis_data.normalize_adams_county_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Clear Creek", "SURFACE": "Concrete", "STATUS": "Existing"},
+        })
+        self.assertEqual(ad_trail["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        drcog_hin = sync_gis_data.normalize_drcog_hin({"geometry": geom, "properties": {"NAME": "Federal Blvd", "CRIT_COR": "Y"}})
+        self.assertEqual(drcog_hin["properties"]["BIKESTRESS"], "High")
+        self.assertEqual(drcog_hin["properties"]["SOURCE_PRIORITY"], sync_gis_data.SOURCE_PRIORITY_REGIONAL_HIN)
+
     def test_autocomplete_viewport_boost_and_spatial_clustering(self):
         records = [
             {"id": "b1", "name": "Community Park", "type": "park", "lat": 40.020, "lng": -105.250, "source": "osm"},
@@ -536,7 +660,18 @@ class MultiRegionContractTests(unittest.TestCase):
         response = self.client.get("/api/config")
         self.assertEqual(response.status_code, 200)
         regions = response.get_json()["regions"]
-        expected_order = ["boulder", "broomfield", "louisville_lafayette", "superior", "erie", "westminster"]
+        expected_order = [
+            "boulder",
+            "broomfield",
+            "louisville_lafayette",
+            "superior",
+            "erie",
+            "westminster",
+            "arvada",
+            "golden",
+            "lakewood",
+            "denver",
+        ]
         for idx, region_id in enumerate(expected_order):
             self.assertIn(region_id, regions)
             self.assertEqual(regions[region_id]["display_order"], idx)
@@ -544,7 +679,7 @@ class MultiRegionContractTests(unittest.TestCase):
         self.assertEqual(router.normalize_persisted_region("boulder"), "boulder")
         self.assertEqual(router.normalize_persisted_region("broomfield"), "broomfield")
         self.assertEqual(router.normalize_persisted_region("front_range"), "front_range")
-        for bookmark in ["louisville_lafayette", "superior", "erie", "westminster", None]:
+        for bookmark in ["louisville_lafayette", "superior", "erie", "westminster", "arvada", "golden", "lakewood", "denver", None]:
             self.assertEqual(router.normalize_persisted_region(bookmark), router.UNIFIED_GRAPH_ID)
 
     def test_simplify_bike_route_line_douglas_peucker_and_rounding(self):

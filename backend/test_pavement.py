@@ -29,7 +29,7 @@ def _rect_poly(x0: float, y0: float, x1: float, y1: float, pave_kind: str = "cor
                 _pt(x0, y0), _pt(x1, y0), _pt(x1, y1), _pt(x0, y1), _pt(x0, y0),
             ]],
         },
-        "tippecanoe": {"layer": "road_pavement", "minzoom": 14, "maxzoom": 15},
+        "tippecanoe": {"layer": "road_pavement", "minzoom": 15, "maxzoom": 15},
     }
 
 
@@ -194,7 +194,7 @@ class TestPavementAndCurbSnapping(unittest.TestCase):
             feats = pavement.load_pavement_features(p)
         self.assertEqual(len(feats), 2)
         self.assertEqual([f["properties"]["pave_kind"] for f in feats], ["corridor", "median_green"])
-        self.assertEqual(feats[0]["tippecanoe"], {"layer": "road_pavement", "minzoom": 14, "maxzoom": 15})
+        self.assertEqual(feats[0]["tippecanoe"], {"layer": "road_pavement", "minzoom": 15, "maxzoom": 15})
 
 
 if __name__ == "__main__":

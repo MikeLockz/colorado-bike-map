@@ -8,6 +8,10 @@
     "bike-routes": {
       "type": "vector",
       "url": "{{BIKE_ROUTES_TILEJSON_URL}}"
+    },
+    "road-pavement": {
+      "type": "vector",
+      "url": "{{ROAD_PAVEMENT_TILEJSON_URL}}"
     }
   },
   "sprite": "{{SPRITE_URL}}",
@@ -1258,7 +1262,7 @@
     {
       "id": "road-pavement-curb",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_pavement",
       "minzoom": 15,
       "filter": [
@@ -1310,7 +1314,7 @@
     {
       "id": "road-pavement-corridor",
       "type": "fill",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_pavement",
       "minzoom": 15,
       "filter": [
@@ -1356,7 +1360,7 @@
     {
       "id": "road-pavement-median-curb",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_pavement",
       "minzoom": 15,
       "filter": [
@@ -1413,7 +1417,7 @@
     {
       "id": "road-pavement-median",
       "type": "fill",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_pavement",
       "minzoom": 15,
       "filter": [
@@ -1459,7 +1463,7 @@
     {
       "id": "road-markings-protected-corner",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1557,7 +1561,7 @@
     {
       "id": "road-markings-protected-island-curb",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1607,7 +1611,7 @@
     {
       "id": "road-markings-protected-island",
       "type": "fill",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1641,7 +1645,7 @@
     {
       "id": "road-markings-bike-merge-zone",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1743,7 +1747,7 @@
     {
       "id": "road-markings-bike-merge-dash",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1800,7 +1804,7 @@
     {
       "id": "road-markings-bike-box",
       "type": "fill",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1834,7 +1838,7 @@
     {
       "id": "road-markings-bike-box-border",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1884,7 +1888,7 @@
     {
       "id": "road-markings-bike-crosswalk",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -1985,7 +1989,7 @@
     {
       "id": "road-markings-crosswalk",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -2086,7 +2090,7 @@
     {
       "id": "road-markings-stop-bar",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16,
       "filter": [
@@ -2183,7 +2187,7 @@
     {
       "id": "road-markings-center-yellow",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16.5,
       "filter": [
@@ -2236,7 +2240,7 @@
     {
       "id": "road-markings-lane-dash",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16.8,
       "filter": [
@@ -2293,7 +2297,7 @@
     {
       "id": "road-markings-lane-solid",
       "type": "line",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16.8,
       "filter": [
@@ -2346,7 +2350,7 @@
     {
       "id": "road-markings-turn-arrow",
       "type": "symbol",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 16.8,
       "filter": [
@@ -2409,7 +2413,7 @@
     {
       "id": "road-markings-bike-box-icon",
       "type": "symbol",
-      "source": "bike-routes",
+      "source": "road-pavement",
       "source-layer": "road_markings",
       "minzoom": 17,
       "filter": [

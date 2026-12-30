@@ -25,33 +25,50 @@ GRAPH_CACHE_DIR = os.path.join(BACKEND_DIR, ".graph_cache")
 # --- Configuration & Defaults ---
 # Moved from app.py to prevent circular imports during CLI/sync usage.
 UNIFIED_GRAPH_ID = "front_range"
-UNIFIED_SERVICE_BBOX = (39.85, -105.30, 40.105, -104.98)
+UNIFIED_SERVICE_BBOX = (39.65, -105.30, 40.105, -104.88)
 
 # Unified graph configuration merges OSM tiles and pluggable municipal/county/regional GIS
 # overlays into a single connected routing graph covering Boulder, Superior, Louisville,
-# Lafayette, Erie, Gunbarrel, Broomfield, Westminster, and surrounding corridors.
+# Lafayette, Erie, Gunbarrel, Broomfield, Westminster, Arvada, Golden, Wheat Ridge,
+# Lakewood, Denver, and surrounding corridors.
 UNIFIED_GRAPH_CONFIG = {
     "id": UNIFIED_GRAPH_ID,
-    "name": "Boulder & Broomfield",
+    "name": "Boulder, Broomfield & Denver",
     "bbox": UNIFIED_SERVICE_BBOX,
-    "center": (39.98, -105.16),
-    "default_zoom": 12,
+    "center": (39.88, -105.09),
+    "default_zoom": 11,
     "capabilities": {"playgrounds": True, "official_routes": True},
     "osm_cache_files": [
         os.path.join(BACKEND_DIR, "boulder_osm_data.json"),
         os.path.join(BACKEND_DIR, "broomfield_osm_data.json"),
         os.path.join(BACKEND_DIR, "front_range_corridor_osm_data.json"),
+        os.path.join(BACKEND_DIR, "denver_corridor_osm_data.json"),
+        os.path.join(BACKEND_DIR, "denver_metro_osm_data.json"),
     ],
     "stress_cache_files": [
         os.path.join(BACKEND_DIR, "boulder_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "broomfield_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "denver_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "westminster_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "arvada_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "lakewood_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "erie_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "boulder_county_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "jeffco_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "adams_county_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "drcog_bike_stress_data.json"),
     ],
     "offstreet_cache_files": [
         os.path.join(BACKEND_DIR, "boulder_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "broomfield_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "denver_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "westminster_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "arvada_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "lakewood_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "erie_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "boulder_county_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "jeffco_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "adams_county_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "drcog_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "cotrex_bike_offstreet_data.json"),
     ],
@@ -61,6 +78,8 @@ UNIFIED_GRAPH_CONFIG = {
     "playgrounds_cache_files": [
         os.path.join(BACKEND_DIR, "boulder_playground_data.json"),
         os.path.join(BACKEND_DIR, "broomfield_playground_data.json"),
+        os.path.join(BACKEND_DIR, "westminster_playground_data.json"),
+        os.path.join(BACKEND_DIR, "denver_playground_data.json"),
     ],
     "place_cache_files": [
         os.path.join(BACKEND_DIR, "boulder_place_osm_data.json"),
@@ -139,6 +158,44 @@ REGIONS = {
         "default_zoom": 13,
         "capabilities": {"playgrounds": True, "official_routes": True},
         "build_priority": 5,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "westminster_playground_data.json"),
+    },
+    "arvada": {
+        "name": "Arvada",
+        "display_order": 6,
+        "bbox": (39.77, -105.19, 39.86, -105.03),
+        "center": (39.810, -105.100),
+        "default_zoom": 13,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 6,
+    },
+    "golden": {
+        "name": "Golden",
+        "display_order": 7,
+        "bbox": (39.71, -105.26, 39.79, -105.15),
+        "center": (39.755, -105.221),
+        "default_zoom": 13,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 7,
+    },
+    "lakewood": {
+        "name": "Lakewood & Wheat Ridge",
+        "display_order": 8,
+        "bbox": (39.66, -105.17, 39.79, -105.04),
+        "center": (39.725, -105.095),
+        "default_zoom": 13,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 8,
+    },
+    "denver": {
+        "name": "Denver",
+        "display_order": 9,
+        "bbox": (39.65, -105.06, 39.80, -104.88),
+        "center": (39.745, -104.990),
+        "default_zoom": 12,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 9,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "denver_playground_data.json"),
     },
 }
 
@@ -225,6 +282,22 @@ SOURCE_FILE_GROUPS = [
 OPTIONAL_SOURCE_BASENAMES = {
     "cotrex_bike_offstreet_data.json",
     "front_range_elevation_grid.bin",
+    "denver_corridor_osm_data.json",
+    "denver_metro_osm_data.json",
+    "denver_bike_stress_data.json",
+    "denver_bike_offstreet_data.json",
+    "westminster_bike_stress_data.json",
+    "westminster_bike_offstreet_data.json",
+    "arvada_bike_stress_data.json",
+    "arvada_bike_offstreet_data.json",
+    "lakewood_bike_stress_data.json",
+    "lakewood_bike_offstreet_data.json",
+    "erie_bike_stress_data.json",
+    "erie_bike_offstreet_data.json",
+    "jeffco_bike_stress_data.json",
+    "jeffco_bike_offstreet_data.json",
+    "adams_county_bike_stress_data.json",
+    "adams_county_bike_offstreet_data.json",
 }
 
 

@@ -22,11 +22,15 @@ function createRegionSandbox(overrides = {}) {
             louisville_lafayette: { name: 'Louisville & Lafayette', display_order: 2, bbox: [39.96, -105.17, 40.02, -105.07], center: [39.985, -105.115] },
             superior: { name: 'Superior', display_order: 3, bbox: [39.915, -105.195, 39.962, -105.125], center: [39.946, -105.162] },
             erie: { name: 'Erie', display_order: 4, bbox: [40.02, -105.095, 40.085, -104.995], center: [40.050, -105.050] },
-            westminster: { name: 'Westminster', display_order: 5, bbox: [39.85, -105.12, 39.91, -104.99], center: [39.885, -105.055] }
+            westminster: { name: 'Westminster', display_order: 5, bbox: [39.85, -105.12, 39.91, -104.99], center: [39.885, -105.055] },
+            arvada: { name: 'Arvada', display_order: 6, bbox: [39.77, -105.19, 39.86, -105.03], center: [39.810, -105.100] },
+            golden: { name: 'Golden', display_order: 7, bbox: [39.71, -105.26, 39.79, -105.15], center: [39.755, -105.221] },
+            lakewood: { name: 'Lakewood & Wheat Ridge', display_order: 8, bbox: [39.66, -105.17, 39.79, -105.04], center: [39.725, -105.095] },
+            denver: { name: 'Denver', display_order: 9, bbox: [39.65, -105.06, 39.80, -104.88], center: [39.745, -104.990] }
         },
         unifiedRoutingEnabled: true,
         unifiedGraphId: 'front_range',
-        serviceBbox: [39.85, -105.30, 40.105, -104.98],
+        serviceBbox: [39.65, -105.30, 40.105, -104.88],
         activeRegionId: 'boulder',
         defaultRegionId: 'boulder',
         AUTO_REGION_OPTION_VALUE: '__auto__',
@@ -71,6 +75,10 @@ test('getRegionForCoords and resolveNamedRegionForCoords prefer most-specific ov
     assert.equal(sandbox.getRegionForCoords(39.952, -105.168), 'superior');
     assert.equal(sandbox.getRegionForCoords(40.025, -105.050), 'erie');
     assert.equal(sandbox.getRegionForCoords(39.895, -105.055), 'westminster');
+    assert.equal(sandbox.getRegionForCoords(39.810, -105.100), 'arvada');
+    assert.equal(sandbox.getRegionForCoords(39.755, -105.221), 'golden');
+    assert.equal(sandbox.getRegionForCoords(39.725, -105.095), 'lakewood');
+    assert.equal(sandbox.getRegionForCoords(39.745, -104.990), 'denver');
 
     // Corridor point resolves to unified graph strictly and nearest named region for UI
     assert.equal(sandbox.getRegionForCoords(39.970, -105.175), 'front_range');

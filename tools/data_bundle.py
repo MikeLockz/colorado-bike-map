@@ -23,6 +23,8 @@ DEFAULT_BACKEND_DIR = os.path.join(REPO_ROOT, "backend")
 DEFAULT_MANIFEST_PATH = os.path.join(DEFAULT_BACKEND_DIR, "data_bundle.json")
 DEFAULT_REPO = "MikeLockz/colorado-bike-map"
 PMTILES_FILENAME = "bike-routes.pmtiles"
+PAVEMENT_PMTILES_FILENAME = "road-pavement.pmtiles"
+PMTILES_FILENAMES = frozenset({PMTILES_FILENAME, PAVEMENT_PMTILES_FILENAME})
 
 BUNDLE_FILENAMES = (
     "bike-routes.pmtiles",
@@ -44,12 +46,32 @@ BUNDLE_FILENAMES = (
     "front_range_corridor_osm_data.json",
 )
 
-# Phase 1 supplemental data files packed automatically when present in backend/.
+# Supplemental data files packed automatically when present in backend/.
 OPTIONAL_BUNDLE_FILENAMES = (
+    "adams_county_bike_offstreet_data.json",
+    "adams_county_bike_stress_data.json",
+    "arvada_bike_offstreet_data.json",
+    "arvada_bike_stress_data.json",
     "cotrex_bike_offstreet_data.json",
+    "denver_bike_offstreet_data.json",
+    "denver_bike_stress_data.json",
+    "denver_corridor_osm_data.json",
+    "denver_metro_osm_data.json",
+    "denver_playground_data.json",
     "drcog_active_corridors.json",
     "drcog_bike_counts.json",
+    "drcog_traffic_signals.json",
+    "erie_bike_offstreet_data.json",
+    "erie_bike_stress_data.json",
     "front_range_elevation_grid.bin",
+    "jeffco_bike_offstreet_data.json",
+    "jeffco_bike_stress_data.json",
+    "lakewood_bike_offstreet_data.json",
+    "lakewood_bike_stress_data.json",
+    "road-pavement.pmtiles",
+    "westminster_bike_offstreet_data.json",
+    "westminster_bike_stress_data.json",
+    "westminster_playground_data.json",
 )
 
 ALL_BUNDLE_FILENAMES = tuple(sorted(set(BUNDLE_FILENAMES) | set(OPTIONAL_BUNDLE_FILENAMES)))
@@ -122,26 +144,30 @@ def load_manifest(manifest_path):
     parsed = urllib.parse.urlparse(manifest["url"])
     if parsed.scheme != "https":
         raise ValueError(f"Data bundle URL must use https: {manifest['url']}")
-    pmtiles = manifest.get("pmtiles")
-    if pmtiles is not None:
-        if not isinstance(pmtiles, dict):
-            raise ValueError("Data bundle manifest 'pmtiles' must be a JSON object")
-        for key in ("tag", "asset", "url", "sha256"):
-            if not pmtiles.get(key) or not isinstance(pmtiles[key], str):
-                raise ValueError(f"Data bundle manifest 'pmtiles' missing required field: {key}")
-        pmtiles_url = urllib.parse.urlparse(pmtiles["url"])
-        if pmtiles_url.scheme != "https":
-            raise ValueError(f"Data bundle PMTiles URL must use https: {pmtiles['url']}")
-        if len(pmtiles["sha256"]) != 64:
-            raise ValueError("Data bundle manifest 'pmtiles.sha256' must be a 64-character hex digest")
-        if "bytes" in pmtiles and (not isinstance(pmtiles["bytes"], int) or pmtiles["bytes"] <= 0):
-            raise ValueError("Data bundle manifest 'pmtiles.bytes' must be a positive integer")
-        files_pmtiles_sha = manifest["files"].get(PMTILES_FILENAME)
-        if files_pmtiles_sha != pmtiles["sha256"]:
-            raise ValueError(
-                f"Data bundle manifest 'pmtiles.sha256' ({pmtiles['sha256']}) does not match "
-                f"files[{PMTILES_FILENAME!r}] ({files_pmtiles_sha})"
-            )
+    for block_key, expected_file in (
+        ("pmtiles", PMTILES_FILENAME),
+        ("road_pavement_pmtiles", PAVEMENT_PMTILES_FILENAME),
+    ):
+        pmtiles = manifest.get(block_key)
+        if pmtiles is not None:
+            if not isinstance(pmtiles, dict):
+                raise ValueError(f"Data bundle manifest {block_key!r} must be a JSON object")
+            for key in ("tag", "asset", "url", "sha256"):
+                if not pmtiles.get(key) or not isinstance(pmtiles[key], str):
+                    raise ValueError(f"Data bundle manifest {block_key!r} missing required field: {key}")
+            pmtiles_url = urllib.parse.urlparse(pmtiles["url"])
+            if pmtiles_url.scheme != "https":
+                raise ValueError(f"Data bundle PMTiles URL must use https: {pmtiles['url']}")
+            if len(pmtiles["sha256"]) != 64:
+                raise ValueError(f"Data bundle manifest '{block_key}.sha256' must be a 64-character hex digest")
+            if "bytes" in pmtiles and (not isinstance(pmtiles["bytes"], int) or pmtiles["bytes"] <= 0):
+                raise ValueError(f"Data bundle manifest '{block_key}.bytes' must be a positive integer")
+            files_pmtiles_sha = manifest["files"].get(expected_file)
+            if files_pmtiles_sha != pmtiles["sha256"]:
+                raise ValueError(
+                    f"Data bundle manifest '{block_key}.sha256' ({pmtiles['sha256']}) does not match "
+                    f"files[{expected_file!r}] ({files_pmtiles_sha})"
+                )
     return manifest
 
 
@@ -321,10 +347,10 @@ def download_file(url, dest_path, timeout=180):
         shutil.copyfileobj(response, out, length=1024 * 1024)
 
 
-def fetch_pmtiles_override(pmtiles_spec, dest_dir, local_pmtiles=None):
-    """Download (or copy) and SHA256-verify a standalone bike-routes.pmtiles override."""
+def fetch_pmtiles_override(pmtiles_spec, dest_dir, local_pmtiles=None, filename=PMTILES_FILENAME):
+    """Download (or copy) and SHA256-verify a standalone PMTiles override."""
     os.makedirs(dest_dir, exist_ok=True)
-    dest_path = os.path.join(dest_dir, PMTILES_FILENAME)
+    dest_path = os.path.join(dest_dir, filename)
     expected_sha = pmtiles_spec["sha256"]
     with tempfile.NamedTemporaryFile("wb", dir=dest_dir, delete=False, suffix=".pmtiles.tmp") as tmp:
         tmp_path = tmp.name
@@ -430,25 +456,39 @@ def cmd_pack(args):
 
 
 def cmd_pack_tiles(args):
-    """Pack a standalone bike-routes.pmtiles override while keeping the base .tar.zst intact."""
+    """Pack a standalone PMTiles override (bike-routes or road-pavement) while keeping the base .tar.zst intact."""
     source_dir = os.path.abspath(args.source_dir)
     manifest_path = os.path.abspath(args.manifest)
     manifest = load_manifest(manifest_path)
 
-    pmtiles_src = os.path.abspath(args.pmtiles or os.path.join(source_dir, PMTILES_FILENAME))
+    target = getattr(args, "target", "bike-routes") or "bike-routes"
+    if target == "road-pavement":
+        target_filename = PAVEMENT_PMTILES_FILENAME
+        manifest_block = "road_pavement_pmtiles"
+        ver_prefix = "rp"
+        tag_prefix = "pavement-tiles"
+        title_label = "Road Pavement Tiles"
+    else:
+        target_filename = PMTILES_FILENAME
+        manifest_block = "pmtiles"
+        ver_prefix = "br"
+        tag_prefix = "bike-tiles"
+        title_label = "Bike Routes Tiles"
+
+    pmtiles_src = os.path.abspath(args.pmtiles or os.path.join(source_dir, target_filename))
     if not os.path.isfile(pmtiles_src):
         raise FileNotFoundError(f"PMTiles source file missing: {pmtiles_src}")
 
     pmtiles_sha256 = sha256_file(pmtiles_src)
     pmtiles_bytes = os.path.getsize(pmtiles_src)
-    tile_version = f"br-{pmtiles_sha256[:10]}"
+    tile_version = f"{ver_prefix}-{pmtiles_sha256[:10]}"
 
     if args.tag:
         tag = args.tag
     elif args.version:
-        tag = f"bike-tiles-{args.version}"
+        tag = f"{tag_prefix}-{args.version}"
     else:
-        tag = f"bike-tiles-{datetime.date.today().isoformat()}-{tile_version}"
+        tag = f"{tag_prefix}-{datetime.date.today().isoformat()}-{tile_version}"
 
     output_path = os.path.abspath(args.output or os.path.join(REPO_ROOT, f"{tag}.pmtiles"))
     asset = os.path.basename(output_path)
@@ -463,8 +503,8 @@ def cmd_pack_tiles(args):
     with open(sha_file_path, "w", encoding="utf-8") as handle:
         handle.write(f"{pmtiles_sha256}  {asset}\n")
 
-    manifest["files"][PMTILES_FILENAME] = pmtiles_sha256
-    manifest["pmtiles"] = {
+    manifest["files"][target_filename] = pmtiles_sha256
+    manifest[manifest_block] = {
         "tag": tag,
         "asset": asset,
         "url": url,
@@ -476,14 +516,14 @@ def cmd_pack_tiles(args):
         handle.write("\n")
 
     print(
-        f"Packed standalone PMTiles -> {output_path} "
+        f"Packed standalone PMTiles ({target_filename}) -> {output_path} "
         f"({pmtiles_bytes / 1048576:.2f} MiB, version={tile_version}, base={manifest['tag']})"
     )
     print(f"SHA256: {pmtiles_sha256}")
     print(f"Manifest updated: {manifest_path}")
     print(
         f"Publish release: gh release create {tag} {output_path} {sha_file_path} "
-        f"--repo {args.repo} --title 'Bike Routes Tiles {tile_version}'"
+        f"--repo {args.repo} --title '{title_label} {tile_version}'"
     )
     return 0
 
@@ -502,8 +542,17 @@ def cmd_verify(args):
 def cmd_fetch(args):
     manifest = load_manifest(args.manifest)
     dest_dir = os.path.abspath(args.dest)
-    pmtiles_override = manifest.get("pmtiles")
-    local_pmtiles = getattr(args, "local_pmtiles", None)
+    overrides = []
+    if manifest.get("pmtiles"):
+        overrides.append((PMTILES_FILENAME, manifest["pmtiles"], getattr(args, "local_pmtiles", None)))
+    if manifest.get("road_pavement_pmtiles"):
+        overrides.append(
+            (
+                PAVEMENT_PMTILES_FILENAME,
+                manifest["road_pavement_pmtiles"],
+                getattr(args, "local_pavement_pmtiles", None),
+            )
+        )
 
     if not args.force:
         ok, _ = verify_directory(dest_dir, manifest)
@@ -511,21 +560,11 @@ def cmd_fetch(args):
             print(f"All {len(manifest['files'])} files for {manifest['tag']} already verified in {dest_dir}.")
             return 0
 
-    if pmtiles_override:
-        base_expected_files = {k: v for k, v in manifest["files"].items() if k != PMTILES_FILENAME}
-        base_ok = False
-        if not args.force:
-            base_ok, _ = verify_directory(dest_dir, {"files": base_expected_files})
-        pmtiles_dest = os.path.join(dest_dir, PMTILES_FILENAME)
-        pmtiles_ok = (
-            not args.force
-            and os.path.isfile(pmtiles_dest)
-            and sha256_file(pmtiles_dest) == pmtiles_override["sha256"]
-        )
-    else:
-        base_expected_files = manifest["files"]
-        base_ok = False
-        pmtiles_ok = True
+    override_names = {fname for fname, _, _ in overrides}
+    base_expected_files = {k: v for k, v in manifest["files"].items() if k not in override_names}
+    base_ok = False
+    if override_names and not args.force:
+        base_ok, _ = verify_directory(dest_dir, {"files": base_expected_files})
 
     if not base_ok:
         with tempfile.TemporaryDirectory(prefix="front-range-bundle-fetch-") as tmpdir:
@@ -547,7 +586,7 @@ def cmd_fetch(args):
 
             tar_path = os.path.join(tmpdir, "bundle.tar")
             _decompress_zst_to_tar(zst_path, tar_path)
-            skip_files = {PMTILES_FILENAME} if pmtiles_override else None
+            skip_files = override_names if override_names else None
             extract_and_verify_tar(tar_path, dest_dir, base_expected_files, skip_files=skip_files)
     else:
         print(
@@ -555,8 +594,15 @@ def cmd_fetch(args):
             "skipping base archive download."
         )
 
-    if pmtiles_override and not pmtiles_ok:
-        fetch_pmtiles_override(pmtiles_override, dest_dir, local_pmtiles=local_pmtiles)
+    for fname, spec, local_override in overrides:
+        pmtiles_dest = os.path.join(dest_dir, fname)
+        pmtiles_ok = (
+            not args.force
+            and os.path.isfile(pmtiles_dest)
+            and sha256_file(pmtiles_dest) == spec["sha256"]
+        )
+        if not pmtiles_ok:
+            fetch_pmtiles_override(spec, dest_dir, local_pmtiles=local_override, filename=fname)
 
     print(f"Fetched and verified {len(manifest['files'])} files into {dest_dir}.")
     return 0
@@ -579,14 +625,20 @@ def main(argv=None):
 
     pack_tiles_p = subparsers.add_parser(
         "pack-tiles",
-        help="Pack a standalone bike-routes.pmtiles override without repacking the base .tar.zst bundle.",
+        help="Pack a standalone PMTiles override (bike-routes or road-pavement) without repacking the base .tar.zst bundle.",
+    )
+    pack_tiles_p.add_argument(
+        "--target",
+        choices=("bike-routes", "road-pavement"),
+        default="bike-routes",
+        help="Which PMTiles archive to pack (default: bike-routes)",
     )
     pack_tiles_p.add_argument("--source-dir", default=DEFAULT_BACKEND_DIR)
-    pack_tiles_p.add_argument("--pmtiles", help="Path to bike-routes.pmtiles (default: <source-dir>/bike-routes.pmtiles)")
+    pack_tiles_p.add_argument("--pmtiles", help="Path to source .pmtiles file (default: <source-dir>/<target>.pmtiles)")
     pack_tiles_p.add_argument("--output", help="Output standalone .pmtiles path (default: <repo>/<tag>.pmtiles)")
     pack_tiles_p.add_argument("--manifest", default=DEFAULT_MANIFEST_PATH)
-    pack_tiles_p.add_argument("--tag", help="Release tag (default: bike-tiles-<version> or bike-tiles-YYYY-MM-DD-br-<sha10>)")
-    pack_tiles_p.add_argument("--version", help="Optional version suffix (e.g. 2026-12-28-v4 -> tag bike-tiles-2026-12-28-v4)")
+    pack_tiles_p.add_argument("--tag", help="Release tag (default: <prefix>-<version> or <prefix>-YYYY-MM-DD-<ver>)")
+    pack_tiles_p.add_argument("--version", help="Optional version suffix (e.g. 2026-12-28-v4)")
     pack_tiles_p.add_argument("--repo", default=DEFAULT_REPO)
     pack_tiles_p.set_defaults(func=cmd_pack_tiles)
 
@@ -599,7 +651,8 @@ def main(argv=None):
     fetch_p.add_argument("--manifest", default=DEFAULT_MANIFEST_PATH)
     fetch_p.add_argument("--dest", default=DEFAULT_BACKEND_DIR)
     fetch_p.add_argument("--local-archive", help="Optional local .tar.zst archive path (still SHA256-verified).")
-    fetch_p.add_argument("--local-pmtiles", help="Optional local standalone .pmtiles override path (still SHA256-verified).")
+    fetch_p.add_argument("--local-pmtiles", help="Optional local standalone bike-routes.pmtiles override path (still SHA256-verified).")
+    fetch_p.add_argument("--local-pavement-pmtiles", help="Optional local standalone road-pavement.pmtiles override path (still SHA256-verified).")
     fetch_p.add_argument("--force", action="store_true", help="Re-extract even if local files already match.")
     fetch_p.set_defaults(func=cmd_fetch)
 

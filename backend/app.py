@@ -33,6 +33,7 @@ app = Flask(__name__)
 from route_preview import render_route_preview_png
 from graph_cache import (
     GRAPH_BUILD_VERSION,
+    OPTIONAL_SOURCE_BASENAMES,
     REGIONS,
     UNIFIED_GRAPH_ID,
     UNIFIED_GRAPH_CONFIG,
@@ -953,13 +954,18 @@ def fetch_osm_data(region_id):
     config = get_region_config(region_id)
     cache_files = iter_configured_source_files(config, "osm_cache_file", "osm_cache_files")
     if config.get("osm_cache_files") is not None:
-        missing = [os.path.basename(path) for path in cache_files if not os.path.exists(path)]
+        missing = [
+            os.path.basename(path)
+            for path in cache_files
+            if not os.path.exists(path) and os.path.basename(path) not in OPTIONAL_SOURCE_BASENAMES
+        ]
         if missing:
             raise FileNotFoundError(
                 f"Missing required OSM tile(s) for {region_id}: {', '.join(missing)}"
             )
-        print(f"Loading and merging {len(cache_files)} OSM cache files for {region_id}...")
-        return _load_merged_osm_files(cache_files)
+        present_files = [path for path in cache_files if os.path.exists(path)]
+        print(f"Loading and merging {len(present_files)} OSM cache files for {region_id}...")
+        return _load_merged_osm_files(present_files)
 
     existing_files = [path for path in cache_files if os.path.exists(path)]
     if existing_files:
@@ -2140,11 +2146,16 @@ def _build_graph_rust(region_id, config, weights):
 
     # Ensure source cache files exist locally (falling back to network fetchers only if missing on single-region configs)
     if config.get("osm_cache_files") is not None:
-        missing_osm = [os.path.basename(p) for p in osm_files if not os.path.exists(p)]
+        missing_osm = [
+            os.path.basename(p)
+            for p in osm_files
+            if not os.path.exists(p) and os.path.basename(p) not in OPTIONAL_SOURCE_BASENAMES
+        ]
         if missing_osm:
             err = FileNotFoundError(f"Missing required OSM tile(s) for {region_id}: {', '.join(missing_osm)}")
             mark_graph_build_error(region_id, err, engine="rust", source="build")
             return None
+        osm_files = [p for p in osm_files if os.path.exists(p)]
     elif osm_files and not os.path.exists(osm_files[0]):
         try:
             fetch_osm_data(region_id)
@@ -3291,6 +3302,54 @@ BIKE_ROUTE_FEATURED_SPECS = (
         "daylight_color": "#0369a1",
         "patterns": ("farmers' high line", "farmers high line", "high line canal"),
     },
+    {
+        "slug": "clear_creek",
+        "label": "Clear Creek Trail",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("clear creek",),
+    },
+    {
+        "slug": "south_platte",
+        "label": "South Platte River Trail",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("south platte", "platte river trail", "s platte"),
+    },
+    {
+        "slug": "cherry_creek",
+        "label": "Cherry Creek Trail",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("cherry creek",),
+    },
+    {
+        "slug": "bear_creek",
+        "label": "Bear Creek Trail",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("bear creek",),
+    },
+    {
+        "slug": "ralston_creek",
+        "label": "Ralston Creek Trail",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("ralston creek",),
+    },
+    {
+        "slug": "sand_creek",
+        "label": "Sand Creek Regional Greenway",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("sand creek",),
+    },
 )
 
 BIKE_ROUTE_FEATURED_BY_SLUG = {spec["slug"]: spec for spec in BIKE_ROUTE_FEATURED_SPECS}
@@ -3334,6 +3393,19 @@ _BIKE_ROUTE_GENERIC_LABELS = {
     "erie multi-use path",
     "erie soft surface trail",
     "jeffco soft surface trail",
+    "jeffco bikeway",
+    "jeffco open space trail",
+    "denver bikeway",
+    "denver park trail",
+    "denver unpaved trail",
+    "westminster trail",
+    "westminster bikeway",
+    "arvada trail",
+    "lakewood trail",
+    "lakewood bikeway",
+    "wheat ridge trail",
+    "erie trail",
+    "adams county trail",
     "drcog bikeway",
     "cotrex trail",
     "access",
@@ -3415,7 +3487,21 @@ def _format_bike_route_label(raw_name):
     if low in _BIKE_ROUTE_GENERIC_LABELS:
         return ""
     if any(low.endswith(suffix) for suffix in (" multi-use path", " soft surface trail", " bike lane")) and any(
-        low.startswith(prefix) for prefix in ("broomfield ", "boulder ", "lafayette ", "louisville ", "westminster ", "arvada ", "superior ", "erie ", "jeffco ")
+        low.startswith(prefix) for prefix in (
+            "broomfield ",
+            "boulder ",
+            "lafayette ",
+            "louisville ",
+            "westminster ",
+            "arvada ",
+            "superior ",
+            "erie ",
+            "jeffco ",
+            "denver ",
+            "lakewood ",
+            "wheat ridge ",
+            "adams county ",
+        )
     ):
         return ""
     if text == text.upper():
@@ -4556,22 +4642,98 @@ class _NamedTrailSpatialGrid:
         return best_label, None
 
 
+class _RustOsmForbiddenAdapter:
+    def __init__(self, rust_idx):
+        self._idx = rust_idx
+        self.forbidden_segs = rust_idx.has_forbidden_segs()
+
+    def is_line_on_forbidden_highway(self, coords, **kwargs):
+        return self._idx.is_line_on_forbidden_highway(coords, **kwargs)
+
+    def filter_lines(self, lines):
+        return self._idx.filter_forbidden_lines(lines)
+
+
+class _RustOsmBikeRouteAdapter:
+    def __init__(self, rust_idx):
+        self._idx = rust_idx
+        self.segs = rust_idx.has_bike_routes()
+
+    def match(self, lat, lon, max_dist_m=30.0):
+        res = self._idx.match_bike_route(lat, lon, max_dist_m)
+        if res is None:
+            return None
+        net, name, rank = res
+        return {"network": net, "name": name, "rank": int(rank)}
+
+
+class _RustOsmNamedPathAdapter:
+    def __init__(self, rust_idx):
+        self._idx = rust_idx
+        self.segs = rust_idx.has_named_paths()
+
+    def match_line(self, coords, max_dist_m=12.0, min_alignment=0.7):
+        raw_name = self._idx.match_named_path(coords, max_dist_m, min_alignment)
+        if not raw_name:
+            return ""
+        return _format_bike_route_label(raw_name)
+
+
+def _create_osm_display_indices(osm_files):
+    """Build all 3 OSM display spatial indices in one Rust pass when available, else Python fallback."""
+    if (
+        use_rust_routing()
+        and _rust_routing is not None
+        and hasattr(_rust_routing, "RustOsmDisplayIndex")
+    ):
+        existing = [p for p in (osm_files or ()) if p and os.path.isfile(p)]
+        rust_idx = _rust_routing.RustOsmDisplayIndex.from_files(existing)
+        return (
+            _RustOsmForbiddenAdapter(rust_idx),
+            _RustOsmBikeRouteAdapter(rust_idx),
+            _RustOsmNamedPathAdapter(rust_idx),
+        )
+    return (
+        _OsmForbiddenHighwaySpatialIndex(osm_files),
+        _OsmBikeRouteSpatialIndex(osm_files),
+        _OsmNamedPathSpatialIndex(osm_files),
+    )
+
+
 class _BikeRouteSpatialGrid:
     """Lightweight uniform lat/lon grid with segment projection for priority-aware polyline deduplication."""
 
     def __init__(self, cell_deg=0.00035):
         self.cell_deg = cell_deg
+        self._rust = (
+            _rust_routing.RustBikeRouteSpatialGrid(float(cell_deg))
+            if (
+                use_rust_routing()
+                and _rust_routing is not None
+                and hasattr(_rust_routing, "RustBikeRouteSpatialGrid")
+            )
+            else None
+        )
         self.inv_cell = 1.0 / cell_deg
-        self.cells = {}
+        self._cells = {}
         self.max_seg_len_m = 0.0
+
+    @property
+    def cells(self):
+        if self._rust is not None:
+            return not self._rust.is_empty()
+        return self._cells
 
     def add_line(self, line, step_m=15.0):
         if not line or len(line) < 2:
             return
+        if self._rust is not None:
+            self._rust.add_line(line, float(step_m))
+            return
         cos_lat = math.cos(math.radians(float(line[0][1])))
         scale_x = 111320.0 * cos_lat
         inv_cell = self.inv_cell
-        cells = self.cells
+        cells = self._cells
         for a, b in zip(line, line[1:]):
             ax, ay = float(a[0]), float(a[1])
             bx, by = float(b[0]), float(b[1])
@@ -4613,7 +4775,18 @@ class _BikeRouteSpatialGrid:
         min_alignment=0.0,
         end_slack_m=None,
     ):
-        if not self.cells:
+        if self._rust is not None:
+            return self._rust.has_point_within(
+                float(lon),
+                float(lat),
+                float(radius_m),
+                float(cos_lat),
+                float(tx) if tx is not None else None,
+                float(ty) if ty is not None else None,
+                float(min_alignment),
+                float(end_slack_m) if end_slack_m is not None else None,
+            )
+        if not self._cells:
             return False
         scale_x = 111320.0 * cos_lat
         slack = float(radius_m) if end_slack_m is None else float(end_slack_m)
@@ -4626,7 +4799,7 @@ class _BikeRouteSpatialGrid:
         cy0 = int(math.floor((lat - r_lat) * inv_cell))
         cy1 = int(math.floor((lat + r_lat) * inv_cell))
         check_align = min_alignment > 0.0 and tx is not None and ty is not None
-        cells = self.cells
+        cells = self._cells
         for cx in range(cx0, cx1 + 1):
             for cy in range(cy0, cy1 + 1):
                 segs = cells.get((cx, cy))
@@ -4665,6 +4838,17 @@ def _clip_line_against_grid(
     """
     if not line or len(line) < 2 or not grid.cells:
         return [line] if line and len(line) >= 2 else []
+    rust_grid = getattr(grid, "_rust", None)
+    if rust_grid is not None:
+        return rust_grid.clip_line(
+            line,
+            float(radius_m),
+            float(sample_step_m),
+            float(min_suppress_m),
+            float(min_keep_m),
+            float(min_alignment),
+            float(end_slack_m),
+        )
 
     cos_lat = math.cos(math.radians(float(line[0][1])))
     scale_x = 111320.0 * cos_lat
@@ -5325,18 +5509,32 @@ def build_bike_routes_geojson(
             print(f"Error compiling off-street routes for {region_id} ({os.path.basename(offstreet_file)}): {e}")
 
     osm_route_files = list(iter_configured_source_files(config, "osm_cache_file", "osm_cache_files"))
-    osm_forbidden_highway_index = _OsmForbiddenHighwaySpatialIndex(osm_route_files)
+    osm_forbidden_highway_index, osm_route_index, osm_named_path_index = _create_osm_display_indices(osm_route_files)
     if osm_forbidden_highway_index.forbidden_segs:
         filtered_candidates = []
         suppressed_highway_count = 0
-        for item in candidates:
-            if (
-                item["category"] in BIKE_ROUTE_ONSTREET_CATEGORIES
-                and osm_forbidden_highway_index.is_line_on_forbidden_highway(item["line"])
-            ):
-                suppressed_highway_count += 1
-                continue
-            filtered_candidates.append(item)
+        if hasattr(osm_forbidden_highway_index, "filter_lines"):
+            onstreet_idxs = [
+                i for i, item in enumerate(candidates)
+                if item["category"] in BIKE_ROUTE_ONSTREET_CATEGORIES
+            ]
+            flags = osm_forbidden_highway_index.filter_lines(
+                [candidates[i]["line"] for i in onstreet_idxs]
+            )
+            suppressed_set = {idx for idx, is_forb in zip(onstreet_idxs, flags) if is_forb}
+            suppressed_highway_count = len(suppressed_set)
+            filtered_candidates = [
+                item for i, item in enumerate(candidates) if i not in suppressed_set
+            ]
+        else:
+            for item in candidates:
+                if (
+                    item["category"] in BIKE_ROUTE_ONSTREET_CATEGORIES
+                    and osm_forbidden_highway_index.is_line_on_forbidden_highway(item["line"])
+                ):
+                    suppressed_highway_count += 1
+                    continue
+                filtered_candidates.append(item)
         if suppressed_highway_count:
             print(
                 f"Filtered {suppressed_highway_count} on-street GIS bike segments overlapping "
@@ -5383,8 +5581,6 @@ def build_bike_routes_geojson(
     except Exception as exc:
         print(f"Skipping calibration tier enrichment for {region_id}: {exc}")
 
-    osm_route_index = _OsmBikeRouteSpatialIndex(osm_route_files)
-    osm_named_path_index = _OsmNamedPathSpatialIndex(osm_route_files)
     verify_signature_spines = bool(osm_route_index.segs) and (
         cal_index is not None and bool(getattr(cal_index, "_corridor_segs", None))
     )
@@ -7080,7 +7276,15 @@ _PLAYGROUND_CITY_TO_REGION = {
     "westminster": "westminster",
     "northglenn": "westminster",
     "thornton": "westminster",
-    "arvada": "westminster",
+    "arvada": "arvada",
+    "golden": "golden",
+    "wheat ridge": "lakewood",
+    "lakewood": "lakewood",
+    "edgewater": "lakewood",
+    "denver": "denver",
+    "englewood": "denver",
+    "sheridan": "denver",
+    "commerce city": "denver",
 }
 
 
@@ -7699,10 +7903,16 @@ FRONT_RANGE_LOCALITY_ZONES = (
     ("Broomfield", (39.914, -105.138, 39.960, -104.980)),
     ("Broomfield", (39.900, -105.138, 39.914, -105.080)),
     ("Broomfield", (39.960, -105.055, 40.015, -104.980)),
-    ("Northglenn", (39.878, -105.015, 39.914, -104.980)),
-    ("Thornton", (39.850, -105.015, 39.878, -104.980)),
-    ("Arvada", (39.850, -105.195, 39.875, -105.125)),
+    ("Northglenn", (39.878, -105.015, 39.914, -104.930)),
     ("Westminster", (39.850, -105.140, 39.914, -105.015)),
+    ("Commerce City", (39.790, -104.960, 39.850, -104.880)),
+    ("Thornton", (39.840, -105.015, 39.960, -104.880)),
+    ("Arvada", (39.775, -105.195, 39.875, -105.035)),
+    ("Golden", (39.710, -105.265, 39.790, -105.155)),
+    ("Wheat Ridge", (39.750, -105.155, 39.790, -105.053)),
+    ("Lakewood", (39.660, -105.170, 39.750, -105.053)),
+    ("Englewood", (39.650, -105.030, 39.675, -104.960)),
+    ("Denver", (39.650, -105.053, 39.800, -104.880)),
 )
 
 FRONT_RANGE_LOCALITY_CENTERS = (
@@ -7717,7 +7927,13 @@ FRONT_RANGE_LOCALITY_CENTERS = (
     ("Westminster", (39.8850, -105.0550)),
     ("Northglenn", (39.8955, -104.9872)),
     ("Thornton", (39.8680, -104.9719)),
-    ("Arvada", (39.8550, -105.1600)),
+    ("Arvada", (39.8028, -105.0875)),
+    ("Golden", (39.7555, -105.2211)),
+    ("Wheat Ridge", (39.7661, -105.0772)),
+    ("Lakewood", (39.7047, -105.0814)),
+    ("Denver", (39.7392, -104.9903)),
+    ("Englewood", (39.6478, -104.9878)),
+    ("Commerce City", (39.8083, -104.9339)),
 )
 
 

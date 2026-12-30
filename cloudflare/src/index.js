@@ -25,27 +25,53 @@ const MVT_CONTENT_TYPE = "application/vnd.mapbox-vector-tile";
 const BIKE_ROUTES_ATTRIBUTION =
   "Official bike network data &copy; City of Boulder, City &amp; County of Broomfield, " +
   "Boulder County, DRCOG";
+const ROAD_PAVEMENT_ATTRIBUTION =
+  "Road pavement &amp; lane markings &copy; DRCOG Regional Planimetrics (2024), OpenStreetMap contributors";
 
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "same-origin",
 };
 
-const VERSION_PATTERN = /^br-[a-f0-9]{10}$/;
+const TILESETS = {
+  "bike-routes": {
+    id: "bike-routes",
+    r2Dir: "bike-routes",
+    envVar: "ACTIVE_TILE_VERSION",
+    versionPattern: /^br-[a-f0-9]{10}$/,
+    name: "Colorado Bike Map Official Bike Routes",
+    description:
+      "Official Front Range multi-use paths, protected bike lanes, bike lanes, and designated bike routes",
+    attribution: BIKE_ROUTES_ATTRIBUTION,
+    defaultCenterZoom: 12,
+  },
+  "road-pavement": {
+    id: "road-pavement",
+    r2Dir: "road-pavement",
+    envVar: "ACTIVE_PAVEMENT_TILE_VERSION",
+    versionPattern: /^rp-[a-f0-9]{10}$/,
+    name: "Colorado Bike Map Road Pavement & Markings",
+    description:
+      "DRCOG 2024 surveyed curb-to-curb road pavement, medians, and high-zoom road markings",
+    attribution: ROAD_PAVEMENT_ATTRIBUTION,
+    defaultCenterZoom: 15,
+  },
+};
+
 const STYLE_PATH_RE = /^\/map-styles\/([a-z0-9_-]+)\.json$/;
-const TILEJSON_PATH_RE = /^\/tiles\/([^/]+)\/bike-routes\/tilejson\.json$/;
-const TILE_PBF_PATH_RE = /^\/tiles\/([^/]+)\/bike-routes\/(\d+)\/(\d+)\/(\d+)\.pbf$/;
+const TILEJSON_PATH_RE = /^\/tiles\/([^/]+)\/(bike-routes|road-pavement)\/tilejson\.json$/;
+const TILE_PBF_PATH_RE = /^\/tiles\/([^/]+)\/(bike-routes|road-pavement)\/(\d+)\/(\d+)\/(\d+)\.pbf$/;
 const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const LAT_LON_PAIR_RE = /^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/;
 const OG_BLOCK_RE = /<!--\s*OG_TAGS_START\s*-->[\s\S]*?<!--\s*OG_TAGS_END\s*-->/;
 
-// In-isolate caches (bounded, per-version archive readers + short TTL active pointer).
+// In-isolate caches (bounded, per-version archive readers + short TTL active pointers).
 const archiveCache = new Map();
-let activePointerCache = { version: null, expiresAt: 0 };
+const activePointerCache = new Map();
 
 export function resetIsolateCaches() {
   archiveCache.clear();
-  activePointerCache = { version: null, expiresAt: 0 };
+  activePointerCache.clear();
 }
 
 function getDefaultCache() {
@@ -96,41 +122,48 @@ export function resolvePublicOrigin(request, env) {
   return `${reqUrl.protocol}//${reqUrl.host}`;
 }
 
-export async function resolveActiveTileVersion(env) {
+export async function resolveActiveTileVersion(env, tilesetId = "bike-routes") {
+  const cfg = TILESETS[tilesetId];
+  if (!cfg) return null;
   const now = Date.now();
-  if (activePointerCache.version && now < activePointerCache.expiresAt) {
-    return activePointerCache.version;
+  const cached = activePointerCache.get(tilesetId);
+  if (cached && now < cached.expiresAt) {
+    return cached.version;
   }
 
-  let version = (env?.ACTIVE_TILE_VERSION || "").trim() || null;
+  let version = (env?.[cfg.envVar] || "").trim() || null;
+  if (version && !cfg.versionPattern.test(version)) {
+    version = null;
+  }
   if (env?.BIKE_TILES) {
     try {
-      const pointerObj = await env.BIKE_TILES.get("bike-routes/active.json");
+      const pointerObj = await env.BIKE_TILES.get(`${cfg.r2Dir}/active.json`);
       if (pointerObj) {
         const parsed = await pointerObj.json();
         const candidate = (parsed?.version || "").trim();
-        if (VERSION_PATTERN.test(candidate)) {
+        if (cfg.versionPattern.test(candidate)) {
           version = candidate;
         }
       }
     } catch {
-      // Fall back to env.ACTIVE_TILE_VERSION if active.json is unreadable.
+      // Fall back to configured env var if active.json is unreadable.
     }
   }
 
-  activePointerCache = {
+  activePointerCache.set(tilesetId, {
     version,
     expiresAt: now + 30_000,
-  };
+  });
   return version;
 }
 
-function getArchiveForVersion(env, version) {
-  if (!env?.BIKE_TILES || !VERSION_PATTERN.test(version)) return null;
-  const key = `bike-routes/${version}.pmtiles`;
+function getArchiveForVersion(env, version, tilesetId = "bike-routes") {
+  const cfg = TILESETS[tilesetId];
+  if (!cfg || !env?.BIKE_TILES || !cfg.versionPattern.test(version)) return null;
+  const key = `${cfg.r2Dir}/${version}.pmtiles`;
   let archive = archiveCache.get(key);
   if (!archive) {
-    if (archiveCache.size > 6) archiveCache.clear();
+    if (archiveCache.size > 12) archiveCache.clear();
     archive = new R2PMTilesArchive(env.BIKE_TILES, key);
     archiveCache.set(key, archive);
   }
@@ -157,9 +190,11 @@ async function handleMapStyle(request, env, ctx, theme) {
   }
 
   const origin = resolvePublicOrigin(request, env);
-  const activeVersion = (await resolveActiveTileVersion(env)) || "unavailable";
+  const activeVersion = (await resolveActiveTileVersion(env, "bike-routes")) || "unavailable";
+  const activePavementVersion = (await resolveActiveTileVersion(env, "road-pavement")) || "unavailable";
   const basemapUrl = (env?.BASEMAP_TILEJSON_URL || "").trim() || DEFAULT_BASEMAP_TILEJSON_URL;
   const bikeRoutesTileJsonUrl = `${origin}/tiles/${activeVersion}/bike-routes/tilejson.json?fmt=mvt`;
+  const roadPavementTileJsonUrl = `${origin}/tiles/${activePavementVersion}/road-pavement/tilejson.json?fmt=mvt`;
 
   const style = structuredClone(template);
   if (style.sources?.openmaptiles) {
@@ -167,6 +202,9 @@ async function handleMapStyle(request, env, ctx, theme) {
   }
   if (style.sources?.["bike-routes"]) {
     style.sources["bike-routes"].url = bikeRoutesTileJsonUrl;
+  }
+  if (style.sources?.["road-pavement"]) {
+    style.sources["road-pavement"].url = roadPavementTileJsonUrl;
   }
   if (style.sprite === "{{SPRITE_URL}}") {
     style.sprite = `${origin}/map-sprites/cbm`;
@@ -181,6 +219,7 @@ async function handleMapStyle(request, env, ctx, theme) {
     Vary: "Host, Accept-Encoding",
     "X-Bike-Edge": "cloudflare-worker",
     "X-Bike-Tile-Version": activeVersion,
+    "X-Road-Pavement-Tile-Version": activePavementVersion,
     ...SECURITY_HEADERS,
   };
 
@@ -193,8 +232,9 @@ async function handleMapStyle(request, env, ctx, theme) {
   return new Response(payload, { status: 200, headers });
 }
 
-async function handleTileJson(request, env, ctx, version) {
-  const archive = getArchiveForVersion(env, version);
+async function handleTileJson(request, env, ctx, version, tilesetId = "bike-routes") {
+  const cfg = TILESETS[tilesetId];
+  const archive = cfg ? getArchiveForVersion(env, version, tilesetId) : null;
   if (!archive) {
     return jsonResponse({ error: "tile_version_not_found", requested: version }, 404, {
       "X-Bike-Edge": "cloudflare-r2",
@@ -210,33 +250,51 @@ async function handleTileJson(request, env, ctx, version) {
 
   const metadata = (await archive.getMetadata()) || {};
   const origin = resolvePublicOrigin(request, env);
-  const vectorLayers = metadata.vector_layers || [
-    {
-      id: "bike_routes",
-      description: "Official Front Range bike network",
-      minzoom: header.minZoom,
-      maxzoom: header.maxZoom,
-      fields: {
-        route_category: "String",
-        FACILITYTYPE: "String",
-        name: "String",
-      },
-    },
-  ];
+  const defaultLayers =
+    tilesetId === "road-pavement"
+      ? [
+          {
+            id: "road_pavement",
+            description: "DRCOG 2024 surveyed road pavement and medians",
+            minzoom: header.minZoom,
+            maxzoom: header.maxZoom,
+            fields: { pave_kind: "String" },
+          },
+          {
+            id: "road_markings",
+            description: "High-zoom lane markings, turn arrows, and intersection markings",
+            minzoom: header.minZoom,
+            maxzoom: header.maxZoom,
+            fields: { mark_kind: "String" },
+          },
+        ]
+      : [
+          {
+            id: "bike_routes",
+            description: "Official Front Range bike network",
+            minzoom: header.minZoom,
+            maxzoom: header.maxZoom,
+            fields: {
+              route_category: "String",
+              FACILITYTYPE: "String",
+              name: "String",
+            },
+          },
+        ];
+  const vectorLayers = metadata.vector_layers || defaultLayers;
 
   const tilejson = {
     tilejson: "3.0.0",
-    name: "Colorado Bike Map Official Bike Routes",
-    description:
-      "Official Front Range multi-use paths, protected bike lanes, bike lanes, and designated bike routes",
+    name: cfg.name,
+    description: cfg.description,
     version,
     scheme: "xyz",
-    tiles: [`${origin}/tiles/${version}/bike-routes/{z}/{x}/{y}.pbf?fmt=mvt`],
+    tiles: [`${origin}/tiles/${version}/${cfg.id}/{z}/{x}/{y}.pbf?fmt=mvt`],
     minzoom: header.minZoom,
     maxzoom: header.maxZoom,
     bounds: [header.minLon, header.minLat, header.maxLon, header.maxLat],
-    center: [header.centerLon, header.centerLat, Math.min(12, header.maxZoom)],
-    attribution: BIKE_ROUTES_ATTRIBUTION,
+    center: [header.centerLon, header.centerLat, Math.min(cfg.defaultCenterZoom, header.maxZoom)],
+    attribution: cfg.attribution,
     vector_layers: vectorLayers,
   };
 
@@ -260,7 +318,7 @@ async function handleTileJson(request, env, ctx, version) {
   return new Response(payload, { status: 200, headers });
 }
 
-async function handleVectorTile(request, env, ctx, version, zStr, xStr, yStr) {
+async function handleVectorTile(request, env, ctx, version, tilesetId, zStr, xStr, yStr) {
   const z = Number.parseInt(zStr, 10);
   const x = Number.parseInt(xStr, 10);
   const y = Number.parseInt(yStr, 10);
@@ -277,7 +335,7 @@ async function handleVectorTile(request, env, ctx, version, zStr, xStr, yStr) {
     });
   }
 
-  const archive = getArchiveForVersion(env, version);
+  const archive = getArchiveForVersion(env, version, tilesetId);
   if (!archive) {
     return jsonResponse({ error: "tile_version_not_found", requested: version }, 404, {
       "X-Bike-Edge": "cloudflare-r2",
@@ -517,13 +575,15 @@ async function handleRootWithSharedPreview(request, env, url) {
 }
 
 async function handleEdgeHealth(request, env) {
-  const activeVersion = await resolveActiveTileVersion(env);
+  const activeVersion = await resolveActiveTileVersion(env, "bike-routes");
+  const activePavementVersion = await resolveActiveTileVersion(env, "road-pavement");
   let r2Available = false;
   let minZoom = null;
   let maxZoom = null;
+  let pavementR2Available = false;
 
   if (activeVersion && env?.BIKE_TILES) {
-    const archive = getArchiveForVersion(env, activeVersion);
+    const archive = getArchiveForVersion(env, activeVersion, "bike-routes");
     const header = archive ? await archive.getHeader() : null;
     if (header) {
       r2Available = true;
@@ -532,13 +592,24 @@ async function handleEdgeHealth(request, env) {
     }
   }
 
-  const status = r2Available ? 200 : 503;
+  if (activePavementVersion && env?.BIKE_TILES) {
+    const paveArchive = getArchiveForVersion(env, activePavementVersion, "road-pavement");
+    const paveHeader = paveArchive ? await paveArchive.getHeader() : null;
+    if (paveHeader) {
+      pavementR2Available = true;
+    }
+  }
+
+  const healthy = r2Available && (!activePavementVersion || pavementR2Available);
+  const status = healthy ? 200 : 503;
   return jsonResponse(
     {
-      status: r2Available ? "ok" : "degraded",
+      status: healthy ? "ok" : "degraded",
       edge: "cloudflare-worker",
       active_version: activeVersion,
       r2_available: r2Available,
+      active_pavement_version: activePavementVersion,
+      pavement_r2_available: pavementR2Available,
       min_zoom: minZoom,
       max_zoom: maxZoom,
       styles: Object.keys(STYLE_TEMPLATES),
@@ -588,7 +659,7 @@ export default {
 
     const tileJsonMatch = path.match(TILEJSON_PATH_RE);
     if (tileJsonMatch) {
-      return handleTileJson(request, env, ctx, tileJsonMatch[1]);
+      return handleTileJson(request, env, ctx, tileJsonMatch[1], tileJsonMatch[2]);
     }
 
     const tilePbfMatch = path.match(TILE_PBF_PATH_RE);
@@ -601,6 +672,7 @@ export default {
         tilePbfMatch[2],
         tilePbfMatch[3],
         tilePbfMatch[4],
+        tilePbfMatch[5],
       );
     }
 

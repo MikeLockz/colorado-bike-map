@@ -326,7 +326,7 @@ class MapTilesEndpointTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             style = resp.get_json()
             self.assertEqual(style["version"], 8)
-            self.assertEqual(set(style["sources"].keys()), {"openmaptiles", "bike-routes"})
+            self.assertEqual(set(style["sources"].keys()), {"openmaptiles", "bike-routes", "road-pavement"})
             self.assertEqual(
                 style["sources"]["openmaptiles"]["url"],
                 "https://tiles.openfreemap.org/planet",
@@ -419,7 +419,7 @@ class MapTilesEndpointTests(unittest.TestCase):
             for pid in pavement_ids:
                 self.assertIn(pid, layer_ids, f"{theme}:{pid}")
                 player = layers[layer_ids.index(pid)]
-                self.assertEqual(player["source"], "bike-routes")
+                self.assertEqual(player["source"], "road-pavement")
                 self.assertEqual(player["source-layer"], "road_pavement")
                 self.assertEqual(player.get("minzoom"), 15)
             self.assertLess(layer_ids.index("road-pavement-curb"), layer_ids.index("road-pavement-corridor"))
@@ -439,7 +439,7 @@ class MapTilesEndpointTests(unittest.TestCase):
             for mid in marking_ids:
                 self.assertIn(mid, layer_ids, f"{theme}:{mid}")
                 mlayer = layers[layer_ids.index(mid)]
-                self.assertEqual(mlayer["source"], "bike-routes")
+                self.assertEqual(mlayer["source"], "road-pavement")
                 self.assertEqual(mlayer["source-layer"], "road_markings")
                 self.assertGreater(layer_ids.index(mid), layer_ids.index("road-pavement-median"))
                 self.assertLess(layer_ids.index(mid), min(bike_line_indices))
@@ -501,6 +501,43 @@ class MapTilesEndpointTests(unittest.TestCase):
         # Unknown theme -> 404
         resp_404 = self.client.get("/map-styles/satellite.json")
         self.assertEqual(resp_404.status_code, 404)
+
+    def test_road_pavement_split_pmtiles_endpoints_and_style_source(self):
+        pave_path = os.path.join(self._tmpdir.name, "road-pavement.pmtiles")
+        pave_tile = b"pavement-mvt-z15"
+        _write_synthetic_pmtiles(pave_path, {(15, 6827, 12435): pave_tile})
+        prev_store = map_tiles._default_pavement_tile_store
+        map_tiles.set_pavement_tile_store_path(pave_path)
+        try:
+            _, pave_ver = map_tiles.get_pavement_tile_store().get_reader_and_version()
+            self.assertTrue(pave_ver.startswith("rp-"))
+
+            style_resp = self.client.get("/map-styles/dark.json")
+            self.assertEqual(style_resp.status_code, 200)
+            self.assertEqual(style_resp.headers.get("X-Road-Pavement-Tile-Version"), pave_ver)
+            style = style_resp.get_json()
+            self.assertIn("road-pavement", style["sources"])
+            self.assertIn(f"/tiles/{pave_ver}/road-pavement/tilejson.json", style["sources"]["road-pavement"]["url"])
+
+            tj_resp = self.client.get(f"/tiles/{pave_ver}/road-pavement/tilejson.json")
+            self.assertEqual(tj_resp.status_code, 200)
+            tj = tj_resp.get_json()
+            self.assertEqual(tj["version"], pave_ver)
+            self.assertIn(f"/tiles/{pave_ver}/road-pavement/{{z}}/{{x}}/{{y}}.pbf", tj["tiles"][0])
+
+            tile_resp = self.client.get(f"/tiles/{pave_ver}/road-pavement/15/6827/12435.pbf")
+            self.assertEqual(tile_resp.status_code, 200)
+            self.assertEqual(tile_resp.headers.get("Content-Encoding"), "gzip")
+            self.assertEqual(gzip.decompress(tile_resp.data), pave_tile)
+
+            miss_resp = self.client.get(f"/tiles/{pave_ver}/road-pavement/15/0/0.pbf")
+            self.assertEqual(miss_resp.status_code, 204)
+
+            bad_ver = self.client.get("/tiles/rp-0000000000/road-pavement/tilejson.json")
+            self.assertEqual(bad_ver.status_code, 404)
+        finally:
+            map_tiles._default_pavement_tile_store.close()
+            map_tiles._default_pavement_tile_store = prev_store
 
     def test_bike_tier_classification_and_tippecanoe_minzoom(self):
         # Tier 1: Featured regional spine / loops + OSM rcn
@@ -2193,6 +2230,7 @@ class RawGisNormalizationTests(unittest.TestCase):
                 "road-markings-bike-box-icon",
             ):
                 self.assertIn(aerial_lid, by_id, f"{theme} missing aerial layer {aerial_lid}")
+                self.assertEqual(by_id[aerial_lid].get("source"), "road-pavement")
                 self.assertEqual(by_id[aerial_lid].get("source-layer"), "road_markings")
 
 

@@ -800,6 +800,26 @@ function fallbackLocalRendering() {
             name: "Westminster",
             display_order: 5,
             bbox: [39.85, -105.12, 39.91, -104.99]
+        },
+        arvada: {
+            name: "Arvada",
+            display_order: 6,
+            bbox: [39.77, -105.19, 39.86, -105.03]
+        },
+        golden: {
+            name: "Golden",
+            display_order: 7,
+            bbox: [39.71, -105.26, 39.79, -105.15]
+        },
+        lakewood: {
+            name: "Lakewood & Wheat Ridge",
+            display_order: 8,
+            bbox: [39.66, -105.17, 39.79, -105.04]
+        },
+        denver: {
+            name: "Denver",
+            display_order: 9,
+            bbox: [39.65, -105.06, 39.80, -104.88]
         }
     };
     defaultRegionId = "boulder";

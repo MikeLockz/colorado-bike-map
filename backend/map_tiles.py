@@ -12,6 +12,7 @@ from pmtiles_reader import PMTilesReader
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 MAP_STYLES_DIR = os.path.join(BACKEND_DIR, "map_styles")
 DEFAULT_PMTILES_PATH = os.path.join(BACKEND_DIR, "bike-routes.pmtiles")
+DEFAULT_PAVEMENT_PMTILES_PATH = os.path.join(BACKEND_DIR, "road-pavement.pmtiles")
 DEFAULT_BASEMAP_TILEJSON_URL = "https://tiles.openfreemap.org/planet"
 
 BIKE_ROUTES_LAYER_IDS = (
@@ -63,15 +64,29 @@ BIKE_ROUTES_ATTRIBUTION = (
     "Boulder County, DRCOG"
 )
 
+ROAD_PAVEMENT_ATTRIBUTION = (
+    "Road pavement &amp; lane markings &copy; DRCOG Regional Planimetrics (2024), OpenStreetMap contributors"
+)
+
 _style_template_cache = {}
 _style_template_lock = threading.Lock()
 
 
 class BikeRoutesTileStore:
-    """Thread-safe holder for the bike-routes.pmtiles reader with graceful missing-file handling."""
+    """Thread-safe holder for a PMTiles v3 reader with graceful missing-file handling."""
 
-    def __init__(self, path=None):
+    def __init__(
+        self,
+        path=None,
+        *,
+        prefix="br",
+        env_var="BIKE_ROUTES_PMTILES_PATH",
+        default_path=DEFAULT_PMTILES_PATH,
+    ):
         self._explicit_path = path
+        self._prefix = prefix
+        self._env_var = env_var
+        self._default_path = default_path
         self._lock = threading.RLock()
         self._reader = None
         self._stat_key = None
@@ -82,7 +97,7 @@ class BikeRoutesTileStore:
     def path(self):
         if self._explicit_path is not None:
             return self._explicit_path
-        return os.environ.get("BIKE_ROUTES_PMTILES_PATH", DEFAULT_PMTILES_PATH)
+        return os.environ.get(self._env_var, self._default_path)
 
     def _close_locked(self):
         if self._reader is not None:
@@ -117,7 +132,7 @@ class BikeRoutesTileStore:
 
             self._reader = reader
             self._stat_key = stat_key
-            self._version = f"br-{reader.sha256[:10]}"
+            self._version = f"{self._prefix}-{reader.sha256[:10]}"
             self._last_error = None
             return self._reader, self._version
 
@@ -132,6 +147,11 @@ class BikeRoutesTileStore:
 
 
 _default_tile_store = BikeRoutesTileStore()
+_default_pavement_tile_store = BikeRoutesTileStore(
+    prefix="rp",
+    env_var="ROAD_PAVEMENT_PMTILES_PATH",
+    default_path=DEFAULT_PAVEMENT_PMTILES_PATH,
+)
 
 
 def get_tile_store():
@@ -139,11 +159,28 @@ def get_tile_store():
 
 
 def set_tile_store_path(path):
-    """Override the PMTiles path (useful in tests)."""
+    """Override the bike-routes PMTiles path (useful in tests)."""
     global _default_tile_store
     _default_tile_store.close()
     _default_tile_store = BikeRoutesTileStore(path=path)
     return _default_tile_store
+
+
+def get_pavement_tile_store():
+    return _default_pavement_tile_store
+
+
+def set_pavement_tile_store_path(path):
+    """Override the road-pavement PMTiles path (useful in tests)."""
+    global _default_pavement_tile_store
+    _default_pavement_tile_store.close()
+    _default_pavement_tile_store = BikeRoutesTileStore(
+        path=path,
+        prefix="rp",
+        env_var="ROAD_PAVEMENT_PMTILES_PATH",
+        default_path=DEFAULT_PAVEMENT_PMTILES_PATH,
+    )
+    return _default_pavement_tile_store
 
 
 def get_basemap_tilejson_url():
@@ -202,7 +239,7 @@ def _load_style_template(theme_id):
         return parsed
 
 
-def render_style_json(theme_id, base_url, tile_store=None):
+def render_style_json(theme_id, base_url, tile_store=None, pavement_tile_store=None):
     """Build a canonical MapLibre style document with absolute source URLs."""
     template = _load_style_template(theme_id)
     if template is None:
@@ -211,27 +248,36 @@ def render_style_json(theme_id, base_url, tile_store=None):
     _, version = store.get_reader_and_version()
     tile_version = version or "unavailable"
 
+    pave_store = pavement_tile_store or get_pavement_tile_store()
+    _, pave_version = pave_store.get_reader_and_version()
+    pavement_tile_version = pave_version or "unavailable"
+
     style = copy.deepcopy(template)
     basemap_url = get_basemap_tilejson_url()
     bike_routes_tilejson_url = f"{base_url}/tiles/{tile_version}/bike-routes/tilejson.json"
+    road_pavement_tilejson_url = f"{base_url}/tiles/{pavement_tile_version}/road-pavement/tilejson.json"
 
     sources = style.get("sources") or {}
     if "openmaptiles" in sources:
         sources["openmaptiles"]["url"] = basemap_url
     if "bike-routes" in sources:
         sources["bike-routes"]["url"] = bike_routes_tilejson_url
+    if "road-pavement" in sources:
+        sources["road-pavement"]["url"] = road_pavement_tilejson_url
     style["sources"] = sources
     if style.get("sprite") == "{{SPRITE_URL}}":
         style["sprite"] = f"{base_url}/map-sprites/cbm"
     return style
 
 
-def get_map_config_metadata(req=None, tile_store=None):
+def get_map_config_metadata(req=None, tile_store=None, pavement_tile_store=None):
     """Return map_styles and tile_versions metadata for GET /api/config."""
     req = req or request
     store = tile_store or get_tile_store()
+    pave_store = pavement_tile_store or get_pavement_tile_store()
     base_url = resolve_public_base_url(req)
     _, version = store.get_reader_and_version()
+    _, pave_version = pave_store.get_reader_and_version()
 
     themes = [
         {
@@ -255,16 +301,21 @@ def get_map_config_metadata(req=None, tile_store=None):
             "bike_routes_tilejson_url": (
                 f"{base_url}/tiles/{version}/bike-routes/tilejson.json" if version else None
             ),
+            "road_pavement": pave_version,
+            "road_pavement_available": pave_version is not None,
+            "road_pavement_tilejson_url": (
+                f"{base_url}/tiles/{pave_version}/road-pavement/tilejson.json" if pave_version else None
+            ),
         },
     }
 
 
-def _unavailable_response(store):
+def _unavailable_response(store, *, error_code="bike_routes_tiles_unavailable", default_msg="bike-routes.pmtiles is not available"):
     return (
         jsonify(
             {
-                "error": "bike_routes_tiles_unavailable",
-                "message": store.last_error or "bike-routes.pmtiles is not available",
+                "error": error_code,
+                "message": store.last_error or default_msg,
             }
         ),
         503,
@@ -280,8 +331,10 @@ def create_map_tiles_blueprint():
             return jsonify({"error": "unknown_map_style", "theme": theme}), 404
         base_url = resolve_public_base_url(request)
         store = get_tile_store()
+        pave_store = get_pavement_tile_store()
         _, version = store.get_reader_and_version()
-        style = render_style_json(theme, base_url, tile_store=store)
+        _, pave_version = pave_store.get_reader_and_version()
+        style = render_style_json(theme, base_url, tile_store=store, pavement_tile_store=pave_store)
         if style is None:
             return jsonify({"error": "style_template_missing", "theme": theme}), 500
 
@@ -292,6 +345,7 @@ def create_map_tiles_blueprint():
             "Cache-Control": STYLE_CACHE_CONTROL,
             "Vary": "Host, X-Forwarded-Proto, Accept-Encoding",
             "X-Bike-Tile-Version": version or "unavailable",
+            "X-Road-Pavement-Tile-Version": pave_version or "unavailable",
         }
         if _etag_matches(request.headers.get("If-None-Match"), etag):
             return Response(status=304, headers=headers)
@@ -392,6 +446,98 @@ def create_map_tiles_blueprint():
         reader, active_version = store.get_reader_and_version()
         if reader is None or active_version is None:
             return _unavailable_response(store)
+        if version != active_version:
+            return jsonify({"error": "tile_version_not_found", "requested": version}), 404
+        if z < 0 or z > 22:
+            return jsonify({"error": "invalid_tile_coordinates"}), 404
+        dim = 1 << z
+        if x < 0 or y < 0 or x >= dim or y >= dim:
+            return jsonify({"error": "invalid_tile_coordinates"}), 404
+
+        etag = f'"{active_version}-{z}-{x}-{y}"'
+        base_headers = {
+            "ETag": etag,
+            "Cache-Control": IMMUTABLE_TILE_CACHE_CONTROL,
+        }
+        if _etag_matches(request.headers.get("If-None-Match"), etag):
+            return Response(status=304, headers=base_headers)
+
+        tile_bytes = reader.get_tile_gzipped(z, x, y)
+        if tile_bytes is None:
+            return Response(status=204, headers=base_headers)
+
+        headers = {
+            **base_headers,
+            "Content-Encoding": "gzip",
+        }
+        return Response(tile_bytes, mimetype=MVT_CONTENT_TYPE, headers=headers)
+
+    @bp.route("/tiles/<version>/road-pavement/tilejson.json", methods=["GET"])
+    def get_road_pavement_tilejson(version):
+        store = get_pavement_tile_store()
+        reader, active_version = store.get_reader_and_version()
+        if reader is None or active_version is None:
+            return _unavailable_response(
+                store,
+                error_code="road_pavement_tiles_unavailable",
+                default_msg="road-pavement.pmtiles is not available",
+            )
+        if version != active_version:
+            return jsonify({"error": "tile_version_not_found", "requested": version}), 404
+
+        base_url = resolve_public_base_url(request)
+        header = reader.header
+        vector_layers = reader.metadata.get("vector_layers") or [
+            {
+                "id": "road_pavement",
+                "description": "DRCOG 2024 surveyed road pavement and medians",
+                "minzoom": header.min_zoom,
+                "maxzoom": header.max_zoom,
+                "fields": {"pave_kind": "String"},
+            },
+            {
+                "id": "road_markings",
+                "description": "High-zoom lane markings, turn arrows, and intersection markings",
+                "minzoom": header.min_zoom,
+                "maxzoom": header.max_zoom,
+                "fields": {"mark_kind": "String"},
+            },
+        ]
+        tilejson = {
+            "tilejson": "3.0.0",
+            "name": "Colorado Bike Map Road Pavement & Markings",
+            "description": "DRCOG 2024 surveyed curb-to-curb road pavement, medians, and high-zoom road markings",
+            "version": active_version,
+            "scheme": "xyz",
+            "tiles": [f"{base_url}/tiles/{active_version}/road-pavement/{{z}}/{{x}}/{{y}}.pbf"],
+            "minzoom": header.min_zoom,
+            "maxzoom": header.max_zoom,
+            "bounds": [header.min_lon, header.min_lat, header.max_lon, header.max_lat],
+            "center": [header.center_lon, header.center_lat, min(15, header.max_zoom)],
+            "attribution": ROAD_PAVEMENT_ATTRIBUTION,
+            "vector_layers": vector_layers,
+        }
+        payload = json.dumps(tilejson, separators=(",", ":"))
+        etag = f'"{hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]}"'
+        headers = {
+            "ETag": etag,
+            "Cache-Control": IMMUTABLE_TILE_CACHE_CONTROL,
+            "Vary": "Host, X-Forwarded-Proto, Accept-Encoding",
+        }
+        if _etag_matches(request.headers.get("If-None-Match"), etag):
+            return Response(status=304, headers=headers)
+        return Response(payload, mimetype="application/json", headers=headers)
+
+    @bp.route("/tiles/<version>/road-pavement/<int:z>/<int:x>/<int:y>.pbf", methods=["GET"])
+    def get_road_pavement_tile(version, z, x, y):
+        store = get_pavement_tile_store()
+        reader, active_version = store.get_reader_and_version()
+        if reader is None or active_version is None:
+            return _unavailable_response(
+                store,
+                error_code="road_pavement_tiles_unavailable",
+                default_msg="road-pavement.pmtiles is not available",
+            )
         if version != active_version:
             return jsonify({"error": "tile_version_not_found", "requested": version}), 404
         if z < 0 or z > 22:

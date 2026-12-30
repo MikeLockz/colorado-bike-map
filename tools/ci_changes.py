@@ -76,6 +76,7 @@ ROUTING_PREFIXES = (
 _COMPOSE_RE = re.compile(r"compose.*\.yml$")
 _REQUIREMENTS_RE = re.compile(r"^requirements.*\.txt$")
 _ZERO_SHA = "0" * 40
+PMTILES_BUNDLE_FILENAMES = frozenset({"bike-routes.pmtiles", "road-pavement.pmtiles"})
 
 
 def normalize_repo_path(path: str) -> str:
@@ -155,7 +156,7 @@ def compute_graph_key(repo_root: Path = REPO_ROOT) -> str:
             parsed = json.loads(raw.decode("utf-8"))
             files = parsed.get("files") if isinstance(parsed, dict) else None
             if isinstance(files, dict):
-                non_pmtiles = {k: v for k, v in files.items() if k != "bike-routes.pmtiles"}
+                non_pmtiles = {k: v for k, v in files.items() if k not in PMTILES_BUNDLE_FILENAMES}
                 canonical = json.dumps(non_pmtiles, sort_keys=True, separators=(",", ":")).encode("utf-8")
                 digest.update(canonical)
             else:
@@ -211,8 +212,8 @@ def data_bundle_non_pmtiles_changed(base_sha: str, head_ref: str = "HEAD", *, re
         return True
     if not isinstance(old_files, dict) or not isinstance(new_files, dict):
         return True
-    old_non_pmtiles = {k: v for k, v in old_files.items() if k != "bike-routes.pmtiles"}
-    new_non_pmtiles = {k: v for k, v in new_files.items() if k != "bike-routes.pmtiles"}
+    old_non_pmtiles = {k: v for k, v in old_files.items() if k not in PMTILES_BUNDLE_FILENAMES}
+    new_non_pmtiles = {k: v for k, v in new_files.items() if k not in PMTILES_BUNDLE_FILENAMES}
     return old_non_pmtiles != new_non_pmtiles
 
 
