@@ -1726,11 +1726,91 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                     bridge_ids = osm.find_osm_path_within(
                         e_left, e_right, max_dist_m=max(max_bridge_gap_m, min(110.0, 1.5 * rlen + 15.0))
                     )
+                    # Determine whether e_left / e_right have uncovered partial tails leading into
+                    # the bridge endpoints (e.g. a divided-boulevard median run that only grazed the
+                    # middle of a 250 m one-way carriageway edge before crossing a short intersection).
+                    uncov_l: tuple[float, float] | None = None
+                    uncov_r: tuple[float, float] | None = None
+                    bridge_total_span = 0.0
+                    if bridge_ids is not None and len(bridge_ids) > 0:
+                        b_first = osm.edges[bridge_ids[0]]
+                        b_last = osm.edges[bridge_ids[-1]]
+
+                        def _join_s(edge: _OsmEdge, nbr: _OsmEdge, ref_pt: list[float]) -> float | None:
+                            shared = {edge.u, edge.v} & {nbr.u, nbr.v}
+                            if not shared:
+                                return None
+                            if len(shared) == 1:
+                                nid = next(iter(shared))
+                                return 0.0 if nid == edge.u else edge.length_m
+                            d_u = point_distance_m(ref_pt[0], ref_pt[1], edge.coords[0][0], edge.coords[0][1])
+                            d_v = point_distance_m(ref_pt[0], ref_pt[1], edge.coords[-1][0], edge.coords[-1][1])
+                            return 0.0 if d_u <= d_v else edge.length_m
+
+                        s_join_l = _join_s(e_left, b_first, sub_pts[i0])
+                        s_join_r = _join_s(e_right, b_last, sub_pts[i1])
+                        s0_l, s1_l = run_osm_bounds[r_idx - 1]
+                        s0_r, s1_r = run_osm_bounds[r_idx + 1]
+                        if s_join_l == 0.0 and s0_l > 0.5:
+                            uncov_l = (0.0, s0_l)
+                        elif s_join_l == e_left.length_m and (e_left.length_m - s1_l) > 0.5:
+                            uncov_l = (s1_l, e_left.length_m)
+                        if s_join_r == 0.0 and s0_r > 0.5:
+                            uncov_r = (0.0, s0_r)
+                        elif s_join_r == e_right.length_m and (e_right.length_m - s1_r) > 0.5:
+                            uncov_r = (s1_r, e_right.length_m)
+                        bridge_total_span = (
+                            sum(osm.edges[beid].length_m for beid in bridge_ids)
+                            + ((uncov_l[1] - uncov_l[0]) if uncov_l else 0.0)
+                            + ((uncov_r[1] - uncov_r[0]) if uncov_r else 0.0)
+                        )
+
                     # If e_left == e_right or they share a node (bridge_ids == []) yet the GIS line
                     # took a long unmatched interior excursion (>= eff_min_fb), keep that excursion
                     # intact as a fallback instead of silently dropping it!
+                    # Likewise, if the uncovered OSM path along e_left -> bridge -> e_right is far
+                    # longer than the GIS run (or the GIS run departed from the OSM corridor), keep
+                    # the GIS run as a fallback rather than fabricating an unrelated road span.
                     preserve_excursion = bridge_ids is None or (len(bridge_ids) == 0 and rlen >= eff_min_fb)
+                    if not preserve_excursion and (uncov_l or uncov_r):
+                        span_limit = max(max_bridge_gap_m, 1.5 * rlen + 30.0)
+                        if bridge_total_span > span_limit:
+                            preserve_excursion = True
+                        else:
+                            # Confirm the unmatched run's midpoint actually tracks e_left / bridge /
+                            # e_right (or straddles a divided-boulevard pair) rather than looping off-road.
+                            mid_s = samples[(i0 + i1) // 2]
+                            mid_ok = False
+                            for cand_e in [e_left, e_right] + [osm.edges[beid] for beid in bridge_ids]:
+                                d_m, _s_m, _cl, _ct = project_point_onto_polyline(
+                                    cand_e.coords, cand_e.cum_lens, mid_s[0], mid_s[1]
+                                )
+                                if d_m <= max_dist_m + 10.0:
+                                    mid_ok = True
+                                    break
+                            if not mid_ok and way_class == "road":
+                                mid_ok = (
+                                    osm.match_divided_pair(
+                                        mid_s[0],
+                                        mid_s[1],
+                                        mid_s[2],
+                                        mid_s[3],
+                                        max_dist_m=road_radius_m,
+                                        min_alignment=min_alignment,
+                                        expected_layer=feat_layer,
+                                    )
+                                    is not None
+                                )
+                            if not mid_ok:
+                                preserve_excursion = True
+
                     if not preserve_excursion:
+                        if uncov_l is not None:
+                            edge_claims[e_left.edge_id].append((uncov_l[0], uncov_l[1], props, gis_total_len))
+                            stats["gis_interior_span_extended"] += 1
+                        if uncov_r is not None:
+                            edge_claims[e_right.edge_id].append((uncov_r[0], uncov_r[1], props, gis_total_len))
+                            stats["gis_interior_span_extended"] += 1
                         for beid in bridge_ids:
                             bedge = osm.edges[beid]
                             edge_claims[beid].append((0.0, bedge.length_m, props, gis_total_len))

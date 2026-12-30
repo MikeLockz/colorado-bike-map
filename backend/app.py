@@ -4301,7 +4301,7 @@ def grouped_bike_route_geojson(features):
 
 
 BIKE_ROUTE_ONSTREET_CATEGORIES = {"lanes", "protected", "designated"}
-BIKE_ROUTE_EXCLUDED_CITY_PATH_TYPES = {"Sidewalk", "Pedestrian Path"}
+BIKE_ROUTE_EXCLUDED_CITY_PATH_TYPES = {"Sidewalk", "Pedestrian Path", "Plaza Path"}
 BIKE_ROUTE_DEDUPE_PATHS_RADIUS_M = 6.0
 BIKE_ROUTE_DEDUPE_REGIONAL_PATHS_RADIUS_M = 6.5
 BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT = 0.72

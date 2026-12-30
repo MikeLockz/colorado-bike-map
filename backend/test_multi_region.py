@@ -826,6 +826,11 @@ class MultiRegionContractTests(unittest.TestCase):
                             "properties": {"FACILITYTYPE": "Sidewalk", "NAME": "Detached Sidewalk", "SOURCE_PRIORITY": 10},
                             "geometry": {"type": "LineString", "coordinates": [[-105.0360, 39.97815], [-105.0330, 39.97815]]},
                         },
+                        {
+                            "type": "Feature",
+                            "properties": {"FACILITYTYPE": "Plaza Path", "NAME": "Park Shelter Plaza", "SOURCE_PRIORITY": 10},
+                            "geometry": {"type": "LineString", "coordinates": [[-105.0360, 39.97798], [-105.0330, 39.97798]]},
+                        },
                     ],
                 }, f)
 
@@ -840,7 +845,8 @@ class MultiRegionContractTests(unittest.TestCase):
                     }],
                 }, f)
 
-            # DRCOG offstreet: sidewalk leak (1m from city sidewalk) + distinct park trail (30m south)
+            # DRCOG offstreet: sidewalk leak (1m from city sidewalk) + plaza leak (1m from city plaza path)
+            # + distinct park trail (30m south)
             with open(drcog_offstreet, "w") as f:
                 json.dump({
                     "type": "FeatureCollection",
@@ -849,6 +855,11 @@ class MultiRegionContractTests(unittest.TestCase):
                             "type": "Feature",
                             "properties": {"FACILITYTYPE": "Multi-Use Path", "NAME": "Leaked Sidewalk", "SOURCE_PRIORITY": 30},
                             "geometry": {"type": "LineString", "coordinates": [[-105.0360, 39.97816], [-105.0330, 39.97816]]},
+                        },
+                        {
+                            "type": "Feature",
+                            "properties": {"FACILITYTYPE": "Multi-Use Path", "NAME": "DRCOG Bikeway", "SOURCE_PRIORITY": 30},
+                            "geometry": {"type": "LineString", "coordinates": [[-105.0360, 39.97799], [-105.0330, 39.97799]]},
                         },
                         {
                             "type": "Feature",
