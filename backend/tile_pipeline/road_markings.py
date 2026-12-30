@@ -828,8 +828,9 @@ def build_road_markings_features(
 
     road_candidates: list[tuple[dict, list[int], list[list[float]]]] = []
     road_bboxes: list[tuple[float, float, float, float]] = []
-    crosswalk_candidates: list[tuple[list[list[float]], bool]] = []
+    crosswalk_candidates: list[tuple[list[list[float]], bool, bool]] = []
     crossing_way_node_ids: set[int] = set()
+    cycleway_connector_crossings_suppressed = 0
 
     for w in ways:
         tags = w.get("tags") or {}
@@ -846,10 +847,16 @@ def build_road_markings_features(
         is_crossing = fw_tag == "crossing" or cw_tag == "crossing" or pth_tag == "crossing"
         if is_crossing:
             crossing_way_node_ids.update(nds)
+            # Suppress OSM cycleway-to-intersection-center routing connectors (e.g. diagonal
+            # cycleway=crossing ways terminating directly at a multi-road intersection node).
+            if cw_tag == "crossing" and fw_tag != "crossing" and (nds[0] in intersections or nds[-1] in intersections):
+                cycleway_connector_crossings_suppressed += 1
+                continue
             c_tag = str(tags.get("crossing") or "").strip().lower()
             c_mark = str(tags.get("crossing:markings") or "").strip().lower()
             way_unmarked = c_tag == "unmarked" or c_mark == "no"
             way_marked = c_tag in _MARKED_CROSSING_VALUES or (bool(c_mark) and c_mark != "no")
+            is_foot_allowed = str(tags.get("foot") or "").strip().lower() not in ("no", "prohibited", "private")
 
             node_marked = False
             node_unmarked = False
@@ -896,7 +903,7 @@ def build_road_markings_features(
             )
             if is_marked_cw:
                 coords = [[round(nodes[n][0], 6), round(nodes[n][1], 6)] for n in nds]
-                crosswalk_candidates.append((coords, is_bike_cw))
+                crosswalk_candidates.append((coords, is_bike_cw, is_foot_allowed))
             continue
 
         if hw not in _MARKED_HIGHWAYS:
@@ -947,7 +954,7 @@ def build_road_markings_features(
         road_bboxes.append((pt[0] - 0.0003, pt[1] - 0.0003, pt[0] + 0.0003, pt[1] + 0.0003))
 
     # Include crosswalk & aerial crosswalk bboxes so DRCOG curbs are indexed for curb-clipping
-    for cw_coords, _is_bike_cw in crosswalk_candidates:
+    for cw_coords, _is_bike_cw, _is_foot_allowed in crosswalk_candidates:
         if len(cw_coords) >= 2:
             lons = [pt[0] for pt in cw_coords]
             lats = [pt[1] for pt in cw_coords]
@@ -1377,12 +1384,65 @@ def build_road_markings_features(
 
     features: list[dict] = []
     counts = defaultdict(int)
+    if cycleway_connector_crossings_suppressed:
+        counts["cycleway_connector_crossings_suppressed"] = cycleway_connector_crossings_suppressed
+
+    # Build OSM marked crosswalks (and green bike-crossing stripes when bike-designated) first
+    # so both aerial AND major OSM crosswalk throat hulls clip car lane lines cleanly outside
+    # intersection crosswalks.
+    osm_cw_features: list[dict] = []
+    for cw_coords, is_bike_cw, is_foot_allowed in crosswalk_candidates:
+        if len(cw_coords) < 2:
+            continue
+        mid_lon = 0.5 * (cw_coords[0][0] + cw_coords[-1][0])
+        mid_lat = 0.5 * (cw_coords[0][1] + cw_coords[-1][1])
+        if _inside_aerial_zone(mid_lon, mid_lat):
+            counts["osm_crosswalk_suppressed_by_aerial"] += 1
+            continue
+        mx, my = _meters_per_deg(cw_coords[0][1])
+        clen = sum(
+            math.hypot((cw_coords[i + 1][0] - cw_coords[i][0]) * mx, (cw_coords[i + 1][1] - cw_coords[i][1]) * my)
+            for i in range(len(cw_coords) - 1)
+        )
+        if 2.5 <= clen <= 45.0:
+            clipped_cws = _clip_crosswalk_to_pavement_curbs(cw_coords, curb_grid, curb_inset_m=0.18, min_span_m=2.0)
+            for piece in clipped_cws:
+                if is_foot_allowed:
+                    osm_cw_features.append(_emit_marking(piece, "crosswalk", layer_name, width_m=DEFAULT_CROSSWALK_WIDTH_M))
+                    counts["crosswalk"] += 1
+                if is_bike_cw:
+                    osm_cw_features.append(_emit_marking(piece, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
+                    counts["bike_crosswalk"] += 1
+
+    # Synthesize perpendicular curb-to-curb zebra crosswalks for standalone marked/zebra OSM nodes
+    for _nid, (nlon, nlat), (tx, ty, hw), is_bike_node in standalone_crossing_nodes:
+        if _inside_aerial_zone(nlon, nlat):
+            counts["osm_crosswalk_suppressed_by_aerial"] += 1
+            continue
+        mx, my = _meters_per_deg(nlat)
+        fallback_half = 5.5 if hw in ("primary", "secondary") else (4.5 if hw == "tertiary" else 3.8)
+        hit_r = _raycast_curb_distance(0.0, 0.0, tx, ty, ty, -tx, nlon, nlat, mx, my, curb_grid)
+        hit_l = _raycast_curb_distance(0.0, 0.0, tx, ty, -ty, tx, nlon, nlat, mx, my, curb_grid)
+        half_r = max(2.2, min(11.0, (hit_r - 0.3) if hit_r is not None else fallback_half))
+        half_l = max(2.2, min(11.0, (hit_l - 0.3) if hit_l is not None else fallback_half))
+        nx, ny = ty, -tx
+        p_left = [round(nlon - nx * half_l / mx, 6), round(nlat - ny * half_l / my, 6)]
+        p_right = [round(nlon + nx * half_r / mx, 6), round(nlat + ny * half_r / my, 6)]
+        cw_coords = [p_left, p_right]
+        clipped_cws = _clip_crosswalk_to_pavement_curbs(cw_coords, curb_grid, curb_inset_m=0.18, min_span_m=2.0)
+        for piece in clipped_cws:
+            osm_cw_features.append(_emit_marking(piece, "crosswalk", layer_name, width_m=DEFAULT_CROSSWALK_WIDTH_M))
+            counts["crosswalk"] += 1
+            counts["crosswalk_node_synthesized"] += 1
+            if is_bike_node:
+                osm_cw_features.append(_emit_marking(piece, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
+                counts["bike_crosswalk"] += 1
 
     # Build convex intersection throats (crosswalks + stop bars + 0.75 m buffer) from aerial
-    # markings so car lane lines (lane_dash, lane_solid, center_yellow) stop cleanly right at
-    # solid white stop bars and NEVER draw inside the intersection box.
+    # AND major OSM crosswalks so car lane lines (lane_dash, lane_solid, center_yellow) stop
+    # cleanly right before crosswalks / stop bars and NEVER draw inside the intersection box.
     aerial_clip_throats = _build_aerial_intersection_throats(
-        aerial_raw_features,
+        aerial_raw_features + osm_cw_features,
         expand_m=1.0,
         sharrow_stop_bar_expand_m=0.75,
     )
@@ -1616,53 +1676,8 @@ def build_road_markings_features(
                     features.append(_emit_marking(piece, "lane_dash", layer_name))
                     counts["lane_dash_tapers"] += 1
 
-    # Emit marked crosswalk centerlines (and green bike-crossing stripes when bike-designated),
-    # clipping strictly inside DRCOG road pavement curbs and suppressing duplicates inside aerial zones.
-    for cw_coords, is_bike_cw in crosswalk_candidates:
-        if len(cw_coords) < 2:
-            continue
-        mid_lon = 0.5 * (cw_coords[0][0] + cw_coords[-1][0])
-        mid_lat = 0.5 * (cw_coords[0][1] + cw_coords[-1][1])
-        if _inside_aerial_zone(mid_lon, mid_lat):
-            counts["osm_crosswalk_suppressed_by_aerial"] += 1
-            continue
-        mx, my = _meters_per_deg(cw_coords[0][1])
-        clen = sum(
-            math.hypot((cw_coords[i + 1][0] - cw_coords[i][0]) * mx, (cw_coords[i + 1][1] - cw_coords[i][1]) * my)
-            for i in range(len(cw_coords) - 1)
-        )
-        if 2.5 <= clen <= 45.0:
-            clipped_cws = _clip_crosswalk_to_pavement_curbs(cw_coords, curb_grid, curb_inset_m=0.18, min_span_m=2.0)
-            for piece in clipped_cws:
-                features.append(_emit_marking(piece, "crosswalk", layer_name, width_m=DEFAULT_CROSSWALK_WIDTH_M))
-                counts["crosswalk"] += 1
-                if is_bike_cw:
-                    features.append(_emit_marking(piece, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
-                    counts["bike_crosswalk"] += 1
-
-    # Synthesize perpendicular curb-to-curb zebra crosswalks for standalone marked/zebra OSM nodes
-    for _nid, (nlon, nlat), (tx, ty, hw), is_bike_node in standalone_crossing_nodes:
-        if _inside_aerial_zone(nlon, nlat):
-            counts["osm_crosswalk_suppressed_by_aerial"] += 1
-            continue
-        mx, my = _meters_per_deg(nlat)
-        fallback_half = 5.5 if hw in ("primary", "secondary") else (4.5 if hw == "tertiary" else 3.8)
-        hit_r = _raycast_curb_distance(0.0, 0.0, tx, ty, ty, -tx, nlon, nlat, mx, my, curb_grid)
-        hit_l = _raycast_curb_distance(0.0, 0.0, tx, ty, -ty, tx, nlon, nlat, mx, my, curb_grid)
-        half_r = max(2.2, min(11.0, (hit_r - 0.3) if hit_r is not None else fallback_half))
-        half_l = max(2.2, min(11.0, (hit_l - 0.3) if hit_l is not None else fallback_half))
-        nx, ny = ty, -tx
-        p_left = [round(nlon - nx * half_l / mx, 6), round(nlat - ny * half_l / my, 6)]
-        p_right = [round(nlon + nx * half_r / mx, 6), round(nlat + ny * half_r / my, 6)]
-        cw_coords = [p_left, p_right]
-        clipped_cws = _clip_crosswalk_to_pavement_curbs(cw_coords, curb_grid, curb_inset_m=0.18, min_span_m=2.0)
-        for piece in clipped_cws:
-            features.append(_emit_marking(piece, "crosswalk", layer_name, width_m=DEFAULT_CROSSWALK_WIDTH_M))
-            counts["crosswalk"] += 1
-            counts["crosswalk_node_synthesized"] += 1
-            if is_bike_node:
-                features.append(_emit_marking(piece, "bike_crosswalk", layer_name, width_m=DEFAULT_BIKE_CROSSWALK_WIDTH_M))
-                counts["bike_crosswalk"] += 1
+    # Append OSM marked crosswalks & standalone crossing-node crosswalks built before Pass 3
+    features.extend(osm_cw_features)
 
     # Emit parametric aerial-reconstructed intersection markings (clipping crosswalks flush inside curbs)
     for raw_f in aerial_raw_features:
@@ -1714,6 +1729,7 @@ def build_road_markings_features(
         "crosswalk": counts["crosswalk"],
         "bike_crosswalk": counts["bike_crosswalk"],
         "crosswalk_node_synthesized": counts["crosswalk_node_synthesized"],
+        "cycleway_connector_crossings_suppressed": counts["cycleway_connector_crossings_suppressed"],
         "aerial_intersections": len(aerial_zones),
         "aerial_features": len(aerial_raw_features),
         "aerial_stop_bar": counts["aerial_stop_bar"],

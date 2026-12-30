@@ -553,6 +553,78 @@ class TestRoadMarkings(unittest.TestCase):
             f"Found intersecting crosswalks in aerial_markings.json: {crossing_intersections[:10]}",
         )
 
+    def test_foot_no_cycleway_crossings_and_osm_throat_clipping(self):
+        """Suppress cycleway=crossing routing connectors into intersection centers,
+        emit bike-only (no zebra crosswalk) for foot=no crossrides, and clip center_yellow
+        outside major OSM crosswalk throats (including split crosswalk halves)."""
+        osm = {
+            "elements": [
+                # N-S arterial and E-W street meeting at center node 1 (0, 0)
+                _node(1, 0, 0),
+                _node(2, 0, 70),
+                _node(3, 0, -70),
+                _node(4, -70, 0),
+                _node(5, 70, 0),
+                # East crosswalk split at road centerline node 6 (15, 0) into 7m + 6m halves
+                _node(6, 15, 0),
+                _node(7, 15, 7),
+                _node(8, 15, -6),
+                # North crosswalk across N-S arterial at y=15 (16 m)
+                _node(9, -8, 15),
+                _node(10, 8, 15),
+                # West crosswalk across E-W street at x=-15 (13 m)
+                _node(11, -15, 7),
+                _node(12, -15, -6),
+                # Diagonal foot=no cycleway=crossing connector into intersection center node 1
+                _node(13, -15, 5),
+                # Genuine curb-to-curb foot=no bike-only crossride at x=45
+                _node(14, 45, 6),
+                _node(15, 45, -6),
+                _way(100, [3, 1, 2], {"highway": "secondary", "lanes": "4", "name": "North Broadway"}),
+                _way(101, [4, 1, 6, 5], {"highway": "tertiary", "lanes": "2", "name": "Blake Street"}),
+                # Split east crosswalk halves (7 m and 6 m)
+                _way(200, [7, 6], {"highway": "footway", "footway": "crossing", "crossing": "traffic_signals", "crossing:markings": "zebra", "bicycle": "designated"}),
+                _way(201, [6, 8], {"highway": "footway", "footway": "crossing", "crossing": "traffic_signals", "crossing:markings": "zebra"}),
+                # North and west crosswalks
+                _way(202, [9, 10], {"highway": "footway", "footway": "crossing", "crossing": "traffic_signals", "crossing:markings": "zebra"}),
+                _way(203, [11, 12], {"highway": "footway", "footway": "crossing", "crossing": "traffic_signals", "crossing:markings": "zebra"}),
+                # Diagonal routing connector terminating at intersection center node 1
+                _way(204, [13, 1], {"highway": "cycleway", "cycleway": "crossing", "foot": "no", "crossing": "traffic_signals", "crossing:markings": "zebra"}),
+                # Mid-block curb-to-curb bike-only crossride (foot=no)
+                _way(205, [14, 15], {"highway": "cycleway", "cycleway": "crossing", "foot": "no", "crossing": "traffic_signals", "crossing:markings": "zebra"}),
+            ]
+        }
+        feats, stats = road_markings.build_road_markings_features([], osm_data=osm)
+        self.assertEqual(stats.get("cycleway_connector_crossings_suppressed"), 1)
+
+        cws = [f for f in feats if f["properties"]["mark_kind"] == "crosswalk"]
+        bike_cws = [f for f in feats if f["properties"]["mark_kind"] == "bike_crosswalk"]
+        # Way 204 must NOT appear in either crosswalk or bike_crosswalk
+        for f in cws + bike_cws:
+            xs = [(p[0] - LON0) * M_PER_DEG_LON for p in f["geometry"]["coordinates"]]
+            ys = [(p[1] - LAT0) * M_PER_DEG_LAT for p in f["geometry"]["coordinates"]]
+            self.assertFalse(
+                any(abs(x) < 1.0 and abs(y) < 1.0 for x, y in zip(xs, ys)),
+                f"Diagonal intersection-center connector leaked into markings: {f}",
+            )
+        # Mid-block foot=no crossride at x=45 must emit bike_crosswalk ONLY (never pedestrian crosswalk)
+        cws_at_45 = [f for f in cws if all(abs((p[0] - LON0) * M_PER_DEG_LON - 45.0) < 1.0 for p in f["geometry"]["coordinates"])]
+        bike_at_45 = [f for f in bike_cws if all(abs((p[0] - LON0) * M_PER_DEG_LON - 45.0) < 1.0 for p in f["geometry"]["coordinates"])]
+        self.assertEqual(len(cws_at_45), 0)
+        self.assertEqual(len(bike_at_45), 1)
+
+        # Blake Street center_yellow on east leg must be clipped cleanly outside the merged east crosswalk (x > 16 m)
+        east_yellows = [
+            f for f in feats
+            if f["properties"]["mark_kind"] == "center_yellow"
+            and all(abs((p[1] - LAT0) * M_PER_DEG_LAT) < 2.0 for p in f["geometry"]["coordinates"])
+            and max((p[0] - LON0) * M_PER_DEG_LON for p in f["geometry"]["coordinates"]) > 20.0
+        ]
+        self.assertTrue(east_yellows, "Expected east-leg Blake St center_yellow lines")
+        for f in east_yellows:
+            min_x = min((p[0] - LON0) * M_PER_DEG_LON for p in f["geometry"]["coordinates"])
+            self.assertGreater(min_x, 15.8, f"center_yellow bled across east crosswalk: min_x={min_x}")
+
 
 if __name__ == "__main__":
     unittest.main()

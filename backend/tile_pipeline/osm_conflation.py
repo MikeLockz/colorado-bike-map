@@ -781,6 +781,8 @@ class _OsmWayGraph:
         prev_hop2: set[int] | None = None,
         claimed_edges: set[int] | None = None,
         featured_claimed_edges: set[int] | None = None,
+        cycleway_only: bool = False,
+        skip_parallel_road_guard: bool = False,
     ) -> tuple[int, float, float] | None:
         """Find best bearing-aligned OSM edge for a sample point -> (edge_id, s_along, dist_m)."""
         grid = self.grids[way_class]
@@ -818,6 +820,8 @@ class _OsmWayGraph:
                     t_clamped = max(0.0, min(1.0, along / seg_len)) if seg_len > 1e-6 else 0.0
                     e = edges[eid]
                     if way_class == "offstreet":
+                        if cycleway_only and e.highway != "cycleway":
+                            continue
                         # Plain residential/courtyard footways & sidewalks are narrow curb-level ways:
                         # a 10-22 m lateral jump onto one almost always latches onto an unrelated walkway
                         # or opposite-side sidewalk rather than the GIS path's true OSM counterpart.
@@ -826,7 +830,7 @@ class _OsmWayGraph:
                             if perp > footway_max_perp:
                                 continue
                         # Never match an off-street path across a parallel OSM road onto the opposite sidewalk
-                        if perp > 3.5:
+                        if not skip_parallel_road_guard and perp > 3.5:
                             clon = x1 + t_clamped * (x2 - x1)
                             clat = y1 + t_clamped * (y2 - y1)
                             if self.crosses_parallel_road(lon, lat, clon, clat, tx, ty, e.layer):
@@ -1595,10 +1599,12 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         gis_total_len = sum(s[4] for s in samples)
         feat_layer = _fallback_layer(props)
 
-        # Physically separated protected/contraflow bike lanes (e.g. 13th St in Boulder) often
-        # have their own dedicated OSM highway=cycleway way separated by a raised/green median.
-        # Conflate onto that exact cycleway geometry instead of pulling them across the median
-        # onto the parallel car roadway!
+        # Physically separated protected/contraflow bike lanes (e.g. 13th St in Boulder,
+        # Blake St in Denver) often have their own dedicated OSM highway=cycleway separated
+        # by a raised/green median. Conflate strictly onto highway=cycleway (never straying
+        # onto adjacent pedestrian sidewalks/crosswalks), allowing road-centerline GIS lines
+        # to snap across the road centerline to the parallel cycleway.
+        use_cycleway_only = False
         if cat == "protected" and way_class == "road" and gis_total_len > 0.0:
             cw_matched_len = 0.0
             for mlon, mlat, tx, ty, slen in samples:
@@ -1608,16 +1614,19 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                     tx,
                     ty,
                     "offstreet",
-                    6.5,
+                    8.0,
                     min_alignment,
                     path_subtype="paved",
                     expected_layer=feat_layer,
+                    cycleway_only=True,
+                    skip_parallel_road_guard=True,
                 )
                 if cw_res is not None and osm.edges[cw_res[0]].highway == "cycleway":
                     cw_matched_len += slen
             if cw_matched_len / gis_total_len >= 0.55:
                 way_class = "offstreet"
-                max_dist_m = offstreet_radius_m
+                max_dist_m = 14.0
+                use_cycleway_only = True
                 stats["protected_matched_separate_cycleway"] += 1
 
         feat_slug = str(props.get("featured_route") or "").strip()
@@ -1645,6 +1654,8 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 prev_hop2=prev_h2,
                 claimed_edges=claimed_set,
                 featured_claimed_edges=feat_claimed_set,
+                cycleway_only=use_cycleway_only,
+                skip_parallel_road_guard=use_cycleway_only,
             )
             matches[idx] = res
             if res is not None and res[0] != prev_eid:
@@ -2743,6 +2754,8 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         pty: float,
         road_oneway: bool,
         max_dist_m: float = 18.0,
+        *,
+        allow_city_cycleway_path: bool = False,
     ) -> bool:
         if not off_grid_sep:
             return False
@@ -2755,9 +2768,19 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 for x1, y1, x2, y2, ctx, cty, _cs, cslen, cand_id in off_grid_sep.get((cx_p + dgx, cy_p + dgy), ()):
                     if cand_id not in spans_by_edge:
                         continue
-                    if not any(s["props"].get("separate_cycleway") for s in spans_by_edge[cand_id]):
-                        continue
                     ce = osm.edges[cand_id]
+                    has_sep = any(s["props"].get("separate_cycleway") for s in spans_by_edge[cand_id])
+                    has_city_cw = (
+                        allow_city_cycleway_path
+                        and ce.highway == "cycleway"
+                        and any(
+                            str(s["props"].get("route_category") or "") == "paths"
+                            and str(s["props"].get("source_region") or "").strip().lower() not in ("", "drcog")
+                            for s in spans_by_edge[cand_id]
+                        )
+                    )
+                    if not (has_sep or has_city_cw):
+                        continue
                     dot = ptx * ctx + pty * cty
                     if road_oneway and ce.oneway:
                         if dot < 0.70:
@@ -2778,9 +2801,17 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
     def _span_paralleled_by_separate_cycleway(edge: _OsmEdge, sp: dict) -> bool:
         if not off_grid_sep:
             return False
-        if edge.way_class != "road" or edge.highway not in ("primary", "trunk"):
+        if edge.way_class != "road":
             return False
-        if str(sp["props"].get("route_category") or "") != "lanes":
+        sp_cat = str(sp["props"].get("route_category") or "")
+        sp_src = str(sp["props"].get("source_region") or "").strip().lower()
+        is_trunk_lane_dup = edge.highway in ("primary", "trunk") and sp_cat == "lanes"
+        is_drcog_prot_dup = (
+            edge.highway in ("primary", "trunk", "secondary", "tertiary")
+            and sp_cat == "protected"
+            and sp_src == "drcog"
+        )
+        if not (is_trunk_lane_dup or is_drcog_prot_dup):
             return False
         if any(
             v in ("lane", "track", "buffered_lane", "opposite_lane", "opposite_track", "shoulder")
@@ -2816,7 +2847,14 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                     if sd > 1e-6:
                         ptx, pty = sdx / sd, sdy / sd
                     break
-            if _pt_paralleled_by_separate_cycleway(plon, plat, ptx, pty, edge.oneway):
+            if _pt_paralleled_by_separate_cycleway(
+                plon,
+                plat,
+                ptx,
+                pty,
+                edge.oneway,
+                allow_city_cycleway_path=is_drcog_prot_dup,
+            ):
                 hits += 1
         return hits >= (1 if len(fracs) == 1 else 2)
 

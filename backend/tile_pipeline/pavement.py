@@ -1458,7 +1458,7 @@ def _build_aerial_intersection_throats(
     cw_count_by_inter: dict[str, int] = defaultdict(int)
     has_bike_throat: set[str] = set()
 
-    osm_cws: list[dict] = []
+    raw_osm_cws: list[dict] = []
 
     for feat in marking_features:
         props = feat.get("properties") or {}
@@ -1474,12 +1474,12 @@ def _build_aerial_intersection_throats(
                 dx_m = (p1[0] - p0[0]) * mx
                 dy_m = (p1[1] - p0[1]) * my
                 length_m = math.hypot(dx_m, dy_m)
-                if length_m >= 8.0:
+                if length_m >= 2.0:
                     try:
                         cw_w = float(props.get("width_m") or 2.5)
                     except (TypeError, ValueError):
                         cw_w = 2.5
-                    osm_cws.append({
+                    raw_osm_cws.append({
                         "p0": p0,
                         "p1": p1,
                         "mid": [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])],
@@ -1551,11 +1551,92 @@ def _build_aerial_intersection_throats(
             "has_bike_throat": iid in has_bike_throat,
         })
 
+    # Merge collinear split OSM crosswalk halves (e.g. crosswalks split at a road centerline
+    # node into two 5-7.9 m ways) so their full span enters throat clustering, while also
+    # preserving short slip-lane crosswalks (4.5-8 m) to attach onto adjacent major clusters.
+    osm_cws: list[dict] = []
+    short_osm_cws: list[dict] = []
+    if raw_osm_cws:
+        merged_cws = [dict(cw) for cw in raw_osm_cws]
+        ep_cell_deg = 0.00015  # ~16 m
+        changed = True
+        while changed:
+            changed = False
+            ep_grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+            for idx, cw in enumerate(merged_cws):
+                if cw is None:
+                    continue
+                for pt in (cw["p0"], cw["p1"]):
+                    ep_grid[(int(math.floor(pt[0] / ep_cell_deg)), int(math.floor(pt[1] / ep_cell_deg)))].append(idx)
+            for i in range(len(merged_cws)):
+                ca = merged_cws[i]
+                if ca is None:
+                    continue
+                mx_a, my_a = _meters_per_deg(ca["mid"][1])
+                cands_j: set[int] = set()
+                for pt in (ca["p0"], ca["p1"]):
+                    cx = int(math.floor(pt[0] / ep_cell_deg))
+                    cy = int(math.floor(pt[1] / ep_cell_deg))
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            for nb in ep_grid.get((cx + dx, cy + dy), ()):
+                                if nb > i and merged_cws[nb] is not None:
+                                    cands_j.add(nb)
+                best_merge = None
+                for j in cands_j:
+                    cb = merged_cws[j]
+                    if cb is None:
+                        continue
+                    if abs(ca["ux"] * cb["ux"] + ca["uy"] * cb["uy"]) < 0.85:
+                        continue
+                    # Check all 4 endpoint-pairings to find a shared vertex within 1.5 m
+                    # where the outer endpoints extend head-to-tail (combined span > max individual)
+                    for pa_shared, pa_far in ((ca["p0"], ca["p1"]), (ca["p1"], ca["p0"])):
+                        for pb_shared, pb_far in ((cb["p0"], cb["p1"]), (cb["p1"], cb["p0"])):
+                            d_sh = math.hypot((pa_shared[0] - pb_shared[0]) * mx_a, (pa_shared[1] - pb_shared[1]) * my_a)
+                            if d_sh > 1.5:
+                                continue
+                            ndx = (pb_far[0] - pa_far[0]) * mx_a
+                            ndy = (pb_far[1] - pa_far[1]) * my_a
+                            nlen = math.hypot(ndx, ndy)
+                            if nlen >= max(ca["len_m"], cb["len_m"]) + 1.0 and nlen <= 48.0:
+                                if best_merge is None or d_sh < best_merge[0]:
+                                    best_merge = (d_sh, j, pa_far, pb_far, ndx / nlen, ndy / nlen, nlen)
+                if best_merge is not None:
+                    _dsh, j, np0, np1, nux, nuy, nlen = best_merge
+                    cb = merged_cws[j]
+                    merged_cws[i] = {
+                        "p0": np0,
+                        "p1": np1,
+                        "mid": [0.5 * (np0[0] + np1[0]), 0.5 * (np0[1] + np1[1])],
+                        "ux": nux,
+                        "uy": nuy,
+                        "len_m": nlen,
+                        "width_m": max(ca["width_m"], cb["width_m"]),
+                    }
+                    merged_cws[j] = None
+                    changed = True
+
+        for cw in merged_cws:
+            if cw is None:
+                continue
+            if cw["len_m"] >= 8.0:
+                osm_cws.append(cw)
+            elif cw["len_m"] >= 4.5:
+                short_osm_cws.append(cw)
+
     # Also cluster major non-aerial (OSM) crosswalks into intersection throat hulls
-    # (e.g. SH 7 & Sheridan Pkwy) when >=2 angled crosswalks (>=8 m, with >=1 leg >=12 m)
-    # meet within 18 m endpoint-to-endpoint outside existing aerial throats.
+    # (e.g. SH 7 & Sheridan Pkwy, N Broadway & Blake St) when >=2 angled crosswalks (>=8 m,
+    # with >=1 leg >=12 m) meet within 18 m endpoint-to-endpoint outside existing aerial throats.
     if osm_cws:
         cand_osm = [cw for cw in osm_cws if not _point_in_any_throat(cw["mid"], throats)]
+        cand_short = [cw for cw in short_osm_cws if not _point_in_any_throat(cw["mid"], throats)]
+        short_grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+        if cand_short:
+            scell = 0.0005
+            for s_idx, scw in enumerate(cand_short):
+                for pt in (scw["p0"], scw["p1"]):
+                    short_grid[(int(math.floor(pt[0] / scell)), int(math.floor(pt[1] / scell)))].append(s_idx)
         if len(cand_osm) >= 2:
             cell_deg = 0.0005  # ~55 m
             grid: dict[tuple[int, int], list[int]] = defaultdict(list)
@@ -1628,6 +1709,36 @@ def _build_aerial_intersection_throats(
                     raw_pts.append(cw["p1"])
                     if cw["width_m"] > max_cw_w:
                         max_cw_w = cw["width_m"]
+                # Attach adjacent channelized slip-lane crosswalks (4.5-8 m) within 12 m
+                # of any cluster crosswalk endpoint so porkchop-island approaches clip cleanly.
+                if cand_short:
+                    cluster_eps = [pt for k in cluster for pt in (cand_osm[k]["p0"], cand_osm[k]["p1"])]
+                    seen_s: set[int] = set()
+                    for pt in cluster_eps:
+                        cx_s = int(math.floor(pt[0] / 0.0005))
+                        cy_s = int(math.floor(pt[1] / 0.0005))
+                        for dx in (-1, 0, 1):
+                            for dy in (-1, 0, 1):
+                                for s_idx in short_grid.get((cx_s + dx, cy_s + dy), ()):
+                                    if s_idx in seen_s:
+                                        continue
+                                    seen_s.add(s_idx)
+                                    scw = cand_short[s_idx]
+                                    if math.hypot(
+                                        (scw["mid"][0] - seed_mid[0]) * mx_seed,
+                                        (scw["mid"][1] - seed_mid[1]) * my_seed,
+                                    ) > 42.0:
+                                        continue
+                                    min_sd = min(
+                                        math.hypot((pa[0] - pb[0]) * mx_seed, (pa[1] - pb[1]) * my_seed)
+                                        for pa in cluster_eps
+                                        for pb in (scw["p0"], scw["p1"])
+                                    )
+                                    if min_sd <= 12.0:
+                                        raw_pts.append(scw["p0"])
+                                        raw_pts.append(scw["p1"])
+                                        if scw["width_m"] > max_cw_w:
+                                            max_cw_w = scw["width_m"]
                 if len(cluster) == 2:
                     l_corner = _complete_l_intersection_corner(
                         [(cand_osm[cluster[0]]["p0"], cand_osm[cluster[0]]["p1"]),
@@ -3451,9 +3562,11 @@ def prepare_curb_snapped_bike_features(
             tip = dict(feat.get("tippecanoe") or {})
             is_sep_cycleway = bool(props.get("separate_cycleway"))
             sub_low = str(props.get("onroad_subtype") or "").strip().lower()
-            is_onroad_lane = sub_low in ("lane", "protected", "quiet_route") or (
-                str(props.get("route_category") or "").strip().lower() == "designated"
-                and sub_low != "sharrow"
+            cat_low = str(props.get("route_category") or "").strip().lower()
+            is_onroad_lane = (
+                sub_low in ("lane", "protected", "quiet_route")
+                or cat_low in ("protected", "lanes")
+                or (cat_low == "designated" and sub_low != "sharrow")
             )
             if (
                 aerial_throats
