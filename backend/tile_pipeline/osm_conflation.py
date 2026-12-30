@@ -2603,6 +2603,111 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         else:
             del spans_by_edge[eid]
 
+    # 4c-ii. Suppress duplicate/phantom on-road `lanes` spans on major primary/trunk carriageways
+    #        that lack explicit OSM cycleway tags when a parallel matched `separate_cycleway`
+    #        (`protected`) already runs alongside within ~18 m (e.g. Diagonal Hwy / SH 119 where
+    #        county Bikeable Shoulder claims otherwise paint duplicate blue lanes beside the
+    #        physically separated purple protected cycleways).
+    off_grid_sep = osm.grids["offstreet"]
+
+    def _pt_paralleled_by_separate_cycleway(
+        plon: float,
+        plat: float,
+        ptx: float,
+        pty: float,
+        road_oneway: bool,
+        max_dist_m: float = 18.0,
+    ) -> bool:
+        if not off_grid_sep:
+            return False
+        mx_p = scale_x(plat)
+        my_p = 110540.0
+        cx_p = int(math.floor(plon * osm.inv_cell))
+        cy_p = int(math.floor(plat * osm.inv_cell))
+        for dgx in (-1, 0, 1):
+            for dgy in (-1, 0, 1):
+                for x1, y1, x2, y2, ctx, cty, _cs, cslen, cand_id in off_grid_sep.get((cx_p + dgx, cy_p + dgy), ()):
+                    if cand_id not in spans_by_edge:
+                        continue
+                    if not any(s["props"].get("separate_cycleway") for s in spans_by_edge[cand_id]):
+                        continue
+                    ce = osm.edges[cand_id]
+                    dot = ptx * ctx + pty * cty
+                    if road_oneway and ce.oneway:
+                        if dot < 0.70:
+                            continue
+                    else:
+                        if abs(dot) < 0.75:
+                            continue
+                    ax = (x1 - plon) * mx_p
+                    ay = (y1 - plat) * my_p
+                    dx = (x2 - x1) * mx_p
+                    dy = (y2 - y1) * my_p
+                    l2 = dx * dx + dy * dy
+                    t = 0.0 if l2 <= 1e-6 else max(0.0, min(1.0, -(ax * dx + ay * dy) / l2))
+                    if math.hypot(ax + t * dx, ay + t * dy) <= max_dist_m:
+                        return True
+        return False
+
+    def _span_paralleled_by_separate_cycleway(edge: _OsmEdge, sp: dict) -> bool:
+        if not off_grid_sep:
+            return False
+        if edge.way_class != "road" or edge.highway not in ("primary", "trunk"):
+            return False
+        if str(sp["props"].get("route_category") or "") != "lanes":
+            return False
+        if any(
+            v in ("lane", "track", "buffered_lane", "opposite_lane", "opposite_track", "shoulder")
+            for v in (edge.cycleway, edge.cycleway_left, edge.cycleway_right, edge.cycleway_both)
+        ):
+            return False
+        sub_coords = (
+            edge.coords
+            if sp["full_edge"]
+            else slice_polyline_by_distance(edge.coords, edge.cum_lens, sp["s0"], sp["s1"])
+        )
+        if len(sub_coords) < 2:
+            return False
+        sub_cum = polyline_cumulative_lengths(sub_coords)
+        sub_len = sub_cum[-1]
+        fracs = (0.5,) if sub_len < 20.0 else (0.25, 0.5, 0.75)
+        hits = 0
+        for fr in fracs:
+            target_s = sub_len * fr
+            plon, plat = sub_coords[0][0], sub_coords[0][1]
+            ptx, pty = 1.0, 0.0
+            for idx_s in range(len(sub_coords) - 1):
+                if sub_cum[idx_s + 1] >= target_s - 1e-6 or idx_s == len(sub_coords) - 2:
+                    seg_span = sub_cum[idx_s + 1] - sub_cum[idx_s]
+                    u = 0.0 if seg_span <= 1e-6 else max(0.0, min(1.0, (target_s - sub_cum[idx_s]) / seg_span))
+                    a_p, b_p = sub_coords[idx_s], sub_coords[idx_s + 1]
+                    plon = a_p[0] + (b_p[0] - a_p[0]) * u
+                    plat = a_p[1] + (b_p[1] - a_p[1]) * u
+                    mx_s = scale_x(plat)
+                    sdx = (b_p[0] - a_p[0]) * mx_s
+                    sdy = (b_p[1] - a_p[1]) * 110540.0
+                    sd = math.hypot(sdx, sdy)
+                    if sd > 1e-6:
+                        ptx, pty = sdx / sd, sdy / sd
+                    break
+            if _pt_paralleled_by_separate_cycleway(plon, plat, ptx, pty, edge.oneway):
+                hits += 1
+        return hits >= (1 if len(fracs) == 1 else 2)
+
+    if off_grid_sep:
+        for eid in list(spans_by_edge.keys()):
+            edge = osm.edges[eid]
+            kept_lanes = []
+            for sp in spans_by_edge[eid]:
+                if _span_paralleled_by_separate_cycleway(edge, sp):
+                    stats["suppressed_parallel_cycleway_lanes"] += 1
+                    continue
+                kept_lanes.append(sp)
+            if kept_lanes:
+                spans_by_edge[eid] = kept_lanes
+            else:
+                del spans_by_edge[eid]
+
     # Rebuild node_matched_ends after whisker pruning
     node_matched_ends = defaultdict(list)
     for eid, sps in spans_by_edge.items():
@@ -3425,6 +3530,9 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         for eid in sorted(div_spans_by_edge.keys()):
             e = osm.edges[eid]
             for sp in div_spans_by_edge[eid]:
+                if _span_paralleled_by_separate_cycleway(e, sp):
+                    stats["suppressed_parallel_cycleway_lanes"] += 1
+                    continue
                 sp_len = sp["s1"] - sp["s0"]
                 if (
                     not sp["bridged"]

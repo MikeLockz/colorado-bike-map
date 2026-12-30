@@ -167,8 +167,9 @@ class TestPavementAndCurbSnapping(unittest.TestCase):
         out, stats = pavement.prepare_curb_snapped_bike_features([ov_only, sharrow, outside], [])
         self.assertEqual(stats["curb_snapped_features"], 1)
         self.assertEqual(stats["curb_snapped_fallback"], 1)
-        # Overview-only & sharrow are untouched
-        self.assertEqual(len(out), 4)  # ov_only + sharrow + outside(z12-14) + outside(z15+ fallback)
+        # Overview-only passes through; z12-14 & z15+ centered sharrow + ribbon polygon; outside(z12-14) + outside(z15+ fallback)
+        self.assertEqual(len(out), 6)
+        self.assertEqual(stats["sharrow_polygon_features"], 1)
 
     def test_load_pavement_features_normalizes_drcog_type_and_surface(self):
         sample = {
