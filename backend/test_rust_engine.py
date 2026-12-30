@@ -951,6 +951,54 @@ class RustRoutingEngineTests(unittest.TestCase):
         self.assertIn(1, r_ntags)
         self.assertEqual([w["id"] for w in r_ways], [10])
 
+    def test_pavement_streaming_index_and_geojson_writer(self):
+        pave_p = os.path.join(self.tmpdir.name, "pavement_sample.json")
+        out_p = os.path.join(self.tmpdir.name, "pavement_out.geojson")
+        _write_json(
+            pave_p,
+            {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {"Type": "Corridor", "Surface": "Paved"},
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[
+                                [-105.270, 40.015],
+                                [-105.269, 40.015],
+                                [-105.269, 40.016],
+                                [-105.270, 40.016],
+                                [-105.270, 40.015],
+                            ]],
+                        },
+                    },
+                    {
+                        "type": "Feature",
+                        "properties": {"Type": "Median", "Surface": "Unpaved"},
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[
+                                [-105.268, 40.015],
+                                [-105.267, 40.015],
+                                [-105.267, 40.016],
+                                [-105.268, 40.016],
+                                [-105.268, 40.015],
+                            ]],
+                        },
+                    },
+                ],
+            },
+        )
+        idx = router._rust_routing.RustPavementCurbIndex.from_pavement_file(pave_p)
+        self.assertEqual(idx.polygon_count(), 2)
+        self.assertGreater(idx.segment_count(), 0)
+        written = router._rust_routing.rust_write_pavement_geojson_from_file(pave_p, out_p)
+        self.assertEqual(written, 2)
+        with open(out_p, "r", encoding="utf-8") as handle:
+            out_fc = json.load(handle)
+        self.assertEqual([f["properties"]["pave_kind"] for f in out_fc["features"]], ["corridor", "median_green"])
+
 
 class GolfPathAndPresetRegressionTests(unittest.TestCase):
     def test_python_classifier_blocks_golf_paths_and_allows_golf_club_drive(self):

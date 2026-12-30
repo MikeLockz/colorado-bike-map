@@ -5,11 +5,16 @@ use std::time::Instant;
 
 fn main() {
     let base = "../../backend";
-    let osm = vec![
-        format!("{}/boulder_osm_data.json", base),
-        format!("{}/broomfield_osm_data.json", base),
-        format!("{}/front_range_corridor_osm_data.json", base),
-    ];
+    let unified_pbf = format!("{}/front_range.osm.pbf", base);
+    let osm = if std::path::Path::new(&unified_pbf).exists() {
+        vec![unified_pbf]
+    } else {
+        vec![
+            format!("{}/boulder_osm_data.json", base),
+            format!("{}/broomfield_osm_data.json", base),
+            format!("{}/front_range_corridor_osm_data.json", base),
+        ]
+    };
     let stress = vec![
         format!("{}/boulder_bike_stress_data.json", base),
         format!("{}/broomfield_bike_stress_data.json", base),

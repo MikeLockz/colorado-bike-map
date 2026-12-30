@@ -322,17 +322,52 @@ class SpatialIndex:
         return out
 
 
+def _import_bike_routing_core():
+    """Import compiled Rust PyO3 extension (auto-discovering repo venv site-packages for abi3)."""
+    try:
+        import bike_routing_core  # type: ignore
+        return bike_routing_core
+    except ImportError:
+        import glob as _glob
+        for sp in sorted(_glob.glob(os.path.join(REPO_ROOT, "venv", "lib", "python*", "site-packages"))):
+            if sp not in sys.path:
+                sys.path.insert(0, sp)
+        try:
+            import bike_routing_core  # type: ignore
+            return bike_routing_core
+        except ImportError:
+            return None
+
+
 def load_merged_osm_network(
     osm_paths: list[str],
     bbox: tuple[float, float, float, float] = UNIFIED_SERVICE_BBOX,
 ) -> tuple[dict[int, tuple[float, float]], list[dict]]:
-    """Load and deduplicate OSM nodes (as (lat, lon)) and ways across all cached Front Range files."""
+    """Load and deduplicate OSM nodes (as (lat, lon)) and ways across cached Front Range files.
+
+    Prefers the compiled Rust `rust_load_filtered_osm_files` loader so native `.osm.pbf`
+    and `.json` sources stream fast with minimal memory.
+    """
     min_lat, min_lon, max_lat, max_lon = bbox
-    nodes: dict[int, tuple[float, float]] = {}
+    existing_paths = [p for p in osm_paths if p and os.path.isfile(p)]
+    if existing_paths:
+        rust_mod = _import_bike_routing_core()
+        if rust_mod is not None and hasattr(rust_mod, "rust_load_filtered_osm_files"):
+            raw_nodes, _nt, raw_ways = rust_mod.rust_load_filtered_osm_files(existing_paths, False)
+            nodes: dict[int, tuple[float, float]] = {}
+            for nid, (lon, lat) in raw_nodes.items():
+                if min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
+                    nodes[int(nid)] = (float(lat), float(lon))
+            return nodes, raw_ways
+
+    nodes = {}
     ways_by_id: dict[int, dict] = {}
-    for path in osm_paths:
-        if not os.path.isfile(path):
-            continue
+    for path in existing_paths:
+        if path.lower().endswith(".pbf"):
+            raise RuntimeError(
+                f"Cannot parse {path} without compiled bike_routing_core extension; "
+                "build Rust core (`cargo build --release --features python`) first."
+            )
         with open(path, "r", encoding="utf-8") as handle:
             osm = json.load(handle)
         for el in osm.get("elements", []):

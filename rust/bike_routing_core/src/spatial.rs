@@ -11,29 +11,59 @@ pub const PEDESTRIAN_ONLY_TYPES: &[&str] = &[
     "Plaza Path",
 ];
 
-#[derive(Debug, Clone)]
+struct StrPool {
+    map: FxHashMap<String, u32>,
+    items: Vec<String>,
+}
+
+impl StrPool {
+    fn new() -> Self {
+        Self {
+            map: FxHashMap::default(),
+            items: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = self.items.len() as u32;
+        self.items.push(s.to_string());
+        self.map.insert(s.to_string(), id);
+        id
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> &str {
+        &self.items[id as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct StressSegment {
     pub lat1: f64,
     pub lon1: f64,
     pub lat2: f64,
     pub lon2: f64,
-    pub bearing: f64,
+    pub bearing: f32,
     pub priority: i32,
-    pub stress: String,
-    pub facility: String,
+    pub stress_id: u32,
+    pub facility_id: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct OffstreetSegment {
     pub lat1: f64,
     pub lon1: f64,
     pub lat2: f64,
     pub lon2: f64,
-    pub bearing: f64,
+    pub bearing: f32,
     pub priority: i32,
-    pub facility: String,
-    pub bicycles: String,
-    pub ebike: String,
+    pub facility_id: u32,
+    pub bicycles_id: u32,
+    pub ebike_id: u32,
+    pub is_ped_only: bool,
 }
 
 #[inline]
@@ -56,6 +86,7 @@ pub struct StressSpatialIndex {
     cell_size: f64,
     segments: Vec<StressSegment>,
     grid: FxHashMap<(i32, i32), Vec<u32>>,
+    strings: StrPool,
 }
 
 impl StressSpatialIndex {
@@ -64,6 +95,7 @@ impl StressSpatialIndex {
             cell_size,
             segments: Vec::new(),
             grid: FxHashMap::default(),
+            strings: StrPool::new(),
         }
     }
 
@@ -74,8 +106,8 @@ impl StressSpatialIndex {
         lat2: f64,
         lon2: f64,
         priority: i32,
-        stress: String,
-        facility: String,
+        stress: &str,
+        facility: &str,
     ) {
         if !valid_segment(lat1, lon1, lat2, lon2) {
             return;
@@ -91,7 +123,9 @@ impl StressSpatialIndex {
             return;
         }
 
-        let bearing = get_segment_bearing(lat1, lon1, lat2, lon2);
+        let bearing = get_segment_bearing(lat1, lon1, lat2, lon2) as f32;
+        let stress_id = self.strings.intern(stress);
+        let facility_id = self.strings.intern(facility);
         let seg_idx = self.segments.len() as u32;
         self.segments.push(StressSegment {
             lat1,
@@ -100,8 +134,8 @@ impl StressSpatialIndex {
             lon2,
             bearing,
             priority,
-            stress,
-            facility,
+            stress_id,
+            facility_id,
         });
 
         for x in sx..=ex {
@@ -143,7 +177,7 @@ impl StressSpatialIndex {
                         checked.push(seg_idx);
 
                         let seg = &self.segments[seg_idx as usize];
-                        if bearing_difference_undirected(osm_bearing, seg.bearing) > 30.0 {
+                        if bearing_difference_undirected(osm_bearing, seg.bearing as f64) > 30.0 {
                             continue;
                         }
                         let dist = point_to_segment_distance(
@@ -152,22 +186,24 @@ impl StressSpatialIndex {
                         if dist > 15.0 {
                             continue;
                         }
-                        if seg.stress != "None"
+                        let seg_stress = self.strings.get(seg.stress_id);
+                        if seg_stress != "None"
                             && (seg.priority < best_stress_prio
                                 || (seg.priority == best_stress_prio && dist < best_stress_dist))
                         {
                             best_stress_prio = seg.priority;
                             best_stress_dist = dist;
-                            best_stress = seg.stress.as_str();
+                            best_stress = seg_stress;
                         }
-                        if seg.facility != "None"
+                        let seg_facility = self.strings.get(seg.facility_id);
+                        if seg_facility != "None"
                             && (seg.priority < best_facility_prio
                                 || (seg.priority == best_facility_prio
                                     && dist < best_facility_dist))
                         {
                             best_facility_prio = seg.priority;
                             best_facility_dist = dist;
-                            best_facility = seg.facility.as_str();
+                            best_facility = seg_facility;
                         }
                     }
                 }
@@ -199,7 +235,7 @@ impl StressSpatialIndex {
                         }
                         checked.push(seg_idx);
                         let seg = &self.segments[seg_idx as usize];
-                        let (rank, letter) = match seg.facility.as_str() {
+                        let (rank, letter) = match self.strings.get(seg.facility_id) {
                             "Crossing Enhanced - Type E" => (5, "E"),
                             "Crossing Enhanced - Type D" => (4, "D"),
                             "Crossing Enhanced - Type B" => (3, "B"),
@@ -246,14 +282,14 @@ impl StressSpatialIndex {
                 if let Some(bucket) = self.grid.get(&(cx + dx, cy + dy)) {
                     for &seg_idx in bucket {
                         let seg = &self.segments[seg_idx as usize];
-                        if seg.facility != target_facility {
+                        if self.strings.get(seg.facility_id) != target_facility {
                             continue;
                         }
                         if checked.contains(&seg_idx) {
                             continue;
                         }
                         checked.push(seg_idx);
-                        if bearing_difference_undirected(osm_bearing, seg.bearing)
+                        if bearing_difference_undirected(osm_bearing, seg.bearing as f64)
                             > bearing_tolerance
                         {
                             continue;
@@ -276,6 +312,7 @@ pub struct OffstreetSpatialIndex {
     cell_size: f64,
     segments: Vec<OffstreetSegment>,
     grid: FxHashMap<(i32, i32), Vec<u32>>,
+    strings: StrPool,
 }
 
 impl OffstreetSpatialIndex {
@@ -284,6 +321,7 @@ impl OffstreetSpatialIndex {
             cell_size,
             segments: Vec::new(),
             grid: FxHashMap::default(),
+            strings: StrPool::new(),
         }
     }
 
@@ -294,9 +332,9 @@ impl OffstreetSpatialIndex {
         lat2: f64,
         lon2: f64,
         priority: i32,
-        facility: String,
-        bicycles: String,
-        ebike: String,
+        facility: &str,
+        bicycles: &str,
+        ebike: &str,
     ) {
         if !valid_segment(lat1, lon1, lat2, lon2) {
             return;
@@ -312,7 +350,11 @@ impl OffstreetSpatialIndex {
             return;
         }
 
-        let bearing = get_segment_bearing(lat1, lon1, lat2, lon2);
+        let bearing = get_segment_bearing(lat1, lon1, lat2, lon2) as f32;
+        let is_ped_only = PEDESTRIAN_ONLY_TYPES.contains(&facility);
+        let facility_id = self.strings.intern(facility);
+        let bicycles_id = self.strings.intern(bicycles);
+        let ebike_id = self.strings.intern(ebike);
         let seg_idx = self.segments.len() as u32;
         self.segments.push(OffstreetSegment {
             lat1,
@@ -321,9 +363,10 @@ impl OffstreetSpatialIndex {
             lon2,
             bearing,
             priority,
-            facility,
-            bicycles,
-            ebike,
+            facility_id,
+            bicycles_id,
+            ebike_id,
+            is_ped_only,
         });
 
         for x in sx..=ex {
@@ -361,7 +404,7 @@ impl OffstreetSpatialIndex {
                         checked.push(seg_idx);
 
                         let seg = &self.segments[seg_idx as usize];
-                        if bearing_difference_undirected(osm_bearing, seg.bearing) > 30.0 {
+                        if bearing_difference_undirected(osm_bearing, seg.bearing as f64) > 30.0 {
                             continue;
                         }
                         let dist = point_to_segment_distance(
@@ -370,11 +413,7 @@ impl OffstreetSpatialIndex {
                         if dist > 15.0 {
                             continue;
                         }
-                        let is_ped_only: u8 = if PEDESTRIAN_ONLY_TYPES.contains(&seg.facility.as_str()) {
-                            1
-                        } else {
-                            0
-                        };
+                        let is_ped_only: u8 = if seg.is_ped_only { 1 } else { 0 };
                         if is_ped_only < best_is_ped_only
                             || (is_ped_only == best_is_ped_only
                                 && (seg.priority < best_prio
@@ -391,29 +430,33 @@ impl OffstreetSpatialIndex {
         }
 
         if let Some(seg) = best_seg {
-            let fac = seg.facility.as_str();
-            if PEDESTRIAN_ONLY_TYPES.contains(&fac) {
+            let fac = self.strings.get(seg.facility_id);
+            if seg.is_ped_only {
                 return (fac, "Yes", "Yes");
             }
-            return (fac, seg.bicycles.as_str(), seg.ebike.as_str());
+            return (
+                fac,
+                self.strings.get(seg.bicycles_id),
+                self.strings.get(seg.ebike_id),
+            );
         }
         ("None", "Yes", "Yes")
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct RoadwaySegment {
     pub lat1: f64,
     pub lon1: f64,
     pub lat2: f64,
     pub lon2: f64,
-    pub bearing: f64,
+    pub bearing: f32,
     pub speed_mph: u8,
     pub is_major: bool,
     pub is_high_stress_arterial: bool,
     pub layer: i32,
-    pub corridor: String,
-    pub display_name: String,
+    pub corridor_id: u32,
+    pub display_name_id: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -427,6 +470,7 @@ pub struct RoadwaySpatialIndex {
     cell_size: f64,
     segments: Vec<RoadwaySegment>,
     grid: FxHashMap<(i32, i32), Vec<u32>>,
+    strings: StrPool,
 }
 
 impl RoadwaySpatialIndex {
@@ -435,6 +479,7 @@ impl RoadwaySpatialIndex {
             cell_size,
             segments: Vec::new(),
             grid: FxHashMap::default(),
+            strings: StrPool::new(),
         }
     }
 
@@ -449,8 +494,8 @@ impl RoadwaySpatialIndex {
         is_major: bool,
         is_high_stress_arterial: bool,
         layer: i32,
-        corridor: String,
-        display_name: String,
+        corridor: &str,
+        display_name: &str,
     ) {
         if !valid_segment(lat1, lon1, lat2, lon2) {
             return;
@@ -466,7 +511,9 @@ impl RoadwaySpatialIndex {
             return;
         }
 
-        let bearing = get_segment_bearing(lat1, lon1, lat2, lon2);
+        let bearing = get_segment_bearing(lat1, lon1, lat2, lon2) as f32;
+        let corridor_id = self.strings.intern(corridor);
+        let display_name_id = self.strings.intern(display_name);
         let seg_idx = self.segments.len() as u32;
         self.segments.push(RoadwaySegment {
             lat1,
@@ -478,8 +525,8 @@ impl RoadwaySpatialIndex {
             is_major,
             is_high_stress_arterial,
             layer,
-            corridor,
-            display_name,
+            corridor_id,
+            display_name_id,
         });
 
         for x in sx..=ex {
@@ -521,7 +568,7 @@ impl RoadwaySpatialIndex {
                         if seg.layer != edge_layer {
                             continue;
                         }
-                        if bearing_difference_undirected(osm_bearing, seg.bearing) > 30.0 {
+                        if bearing_difference_undirected(osm_bearing, seg.bearing as f64) > 30.0 {
                             continue;
                         }
                         let dist = point_to_segment_distance(
@@ -600,27 +647,28 @@ impl RoadwaySpatialIndex {
         // Deduplicate distinct major corridors:
         // First collect corridors directly at the crossing (<= 18m), then check for a second
         // distinct intersecting major corridor within 42m (different normalized name or >= 35 deg angle).
-        let mut corridors: Vec<(String, f64, String)> = Vec::new();
-        fn add_corridor_if_new(
-            corridors: &mut Vec<(String, f64, String)>,
-            max_speed: &mut u8,
-            seg: &RoadwaySegment,
-        ) {
-            let key = seg.corridor.clone();
-            let already = corridors.iter().any(|(existing_key, existing_bearing, _)| {
+        let mut corridors: Vec<(u32, f64, u32)> = Vec::new();
+        let strings = &self.strings;
+        let add_corridor_if_new = |corridors: &mut Vec<(u32, f64, u32)>,
+                                   max_speed: &mut u8,
+                                   seg: &RoadwaySegment| {
+            let key = strings.get(seg.corridor_id);
+            let seg_bearing = seg.bearing as f64;
+            let already = corridors.iter().any(|&(existing_id, existing_bearing, _)| {
+                let existing_key = strings.get(existing_id);
                 if !key.is_empty() && !existing_key.is_empty() {
-                    key == *existing_key
+                    key == existing_key
                 } else {
-                    bearing_difference_undirected(seg.bearing, *existing_bearing) < 35.0
+                    bearing_difference_undirected(seg_bearing, existing_bearing) < 35.0
                 }
             });
             if !already {
-                corridors.push((key, seg.bearing, seg.display_name.clone()));
+                corridors.push((seg.corridor_id, seg_bearing, seg.display_name_id));
             }
             if seg.speed_mph > *max_speed {
                 *max_speed = seg.speed_mph;
             }
-        }
+        };
 
         close_major_hits.sort_by(|a, b| a.1.total_cmp(&b.1));
         for (seg, _) in &close_major_hits {
@@ -632,14 +680,17 @@ impl RoadwaySpatialIndex {
             if corridors.len() >= 2 {
                 break;
             }
+            let seg_corridor = strings.get(seg.corridor_id);
+            let seg_bearing = seg.bearing as f64;
             // Require intersecting geometry or a distinct named corridor when using the wider 42m radius
-            let is_distinct_cross = corridors.iter().all(|(existing_key, existing_bearing, _)| {
-                let diff_name = !seg.corridor.is_empty()
+            let is_distinct_cross = corridors.iter().all(|&(existing_id, existing_bearing, _)| {
+                let existing_key = strings.get(existing_id);
+                let diff_name = !seg_corridor.is_empty()
                     && !existing_key.is_empty()
-                    && seg.corridor != *existing_key;
-                let cross_angle = bearing_difference_undirected(seg.bearing, *existing_bearing) >= 35.0;
+                    && seg_corridor != existing_key;
+                let cross_angle = bearing_difference_undirected(seg_bearing, existing_bearing) >= 35.0;
                 (diff_name && cross_angle)
-                    || ((seg.corridor.is_empty() || existing_key.is_empty()) && cross_angle)
+                    || ((seg_corridor.is_empty() || existing_key.is_empty()) && cross_angle)
             });
             if is_distinct_cross {
                 add_corridor_if_new(&mut corridors, &mut max_speed, seg);
@@ -649,7 +700,7 @@ impl RoadwaySpatialIndex {
         let major_road_count = (corridors.len().min(2)) as u8;
         let mut road_names: Vec<String> = corridors
             .into_iter()
-            .map(|(_, _, display)| display)
+            .map(|(_, _, display_id)| strings.get(display_id).to_string())
             .filter(|n| !n.is_empty() && n != "Unnamed Path")
             .collect();
         road_names.sort();

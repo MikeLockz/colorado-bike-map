@@ -95,6 +95,9 @@ _TAPER_HALF_M = 8.0
 
 
 def default_osm_paths(backend_dir: str = BACKEND_DIR) -> list[str]:
+    unified_pbf = os.path.join(backend_dir, "front_range.osm.pbf")
+    if os.path.isfile(unified_pbf):
+        return [unified_pbf]
     paths: list[str] = []
     for name in _DEFAULT_OSM_GLOBS:
         p = os.path.join(backend_dir, name)

@@ -8,6 +8,7 @@ pub mod minzoom_accel;
 pub mod minzoom_solver;
 pub mod osm_display_index;
 pub mod osm_pipeline_loader;
+pub mod osm_source;
 pub mod pavement_index;
 pub mod router;
 pub mod spatial;

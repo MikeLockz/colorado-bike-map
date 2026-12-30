@@ -1,42 +1,17 @@
+use crate::osm_source::{load_osm_files, OsmLoadOptions};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::Deserialize;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
 
-#[derive(Deserialize)]
-struct OsmFile {
-    #[serde(default)]
-    elements: Vec<OsmElement>,
-}
-
-#[derive(Deserialize)]
-struct OsmElement {
-    #[serde(rename = "type")]
-    el_type: String,
-    id: i64,
-    lat: Option<f64>,
-    lon: Option<f64>,
-    #[serde(default)]
-    nodes: Vec<i64>,
-    #[serde(default)]
-    tags: HashMap<String, serde_json::Value>,
-}
-
-fn tag_str<'a>(tags: &'a HashMap<String, serde_json::Value>, key: &str) -> Option<&'a str> {
-    match tags.get(key) {
-        Some(serde_json::Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
+fn tag_str<'a>(tags: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    tags.get(key).and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
         }
-        _ => None,
-    }
+    })
 }
 
 fn pt_to_seg_m(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
@@ -357,206 +332,194 @@ impl OsmDisplayIndex {
         let mut route_meta_intern: FxHashMap<(String, String), u32> = FxHashMap::default();
         let mut path_name_intern: FxHashMap<String, u32> = FxHashMap::default();
 
-        for path in osm_files {
-            if path.is_empty() || !Path::new(path).is_file() {
+        let ds = load_osm_files(
+            osm_files,
+            OsmLoadOptions {
+                include_node_tags: false,
+                include_standalone_tagged_nodes: false,
+                require_all_files: false,
+            },
+        )?;
+
+        for el in &ds.ways {
+            if el.nodes.len() < 2 {
                 continue;
             }
-            let file = match File::open(path) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-            let parsed: OsmFile = match serde_json::from_reader(BufReader::new(file)) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
 
-            let mut nodes: FxHashMap<i64, (f64, f64)> = FxHashMap::default();
-            for el in &parsed.elements {
-                if el.el_type == "node" {
-                    if let (Some(lat), Some(lon)) = (el.lat, el.lon) {
-                        nodes.insert(el.id, (lon, lat));
+            // 1. Forbidden highway / bikeable road spatial index
+            let hw_raw = tag_str(&el.tags, "highway").map(|s| s.to_ascii_lowercase());
+            if let Some(ref hw) = hw_raw {
+                if seen_forb_ways.insert(el.id) {
+                    let toll = tag_str(&el.tags, "toll")
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let bike = tag_str(&el.tags, "bicycle")
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let is_forb = is_forbidden_hw(hw)
+                        || matches!(toll.as_str(), "yes" | "lane")
+                        || (is_trunk_hw(hw) && bike == "no");
+                    let is_road = !is_forb && is_bikeable_road_hw(hw) && bike != "no";
+                    if is_forb || is_road {
+                        let coords: Vec<(f64, f64)> = el
+                            .nodes
+                            .iter()
+                            .filter_map(|nid| ds.node_coords.get(nid).map(|&(lat, lon)| (lon, lat)))
+                            .collect();
+                        if coords.len() >= 2 {
+                            for pair in coords.windows(2) {
+                                let (x1, y1) = pair[0];
+                                let (x2, y2) = pair[1];
+                                let cos_lat = ((y1 + y2) * 0.5).to_radians().cos();
+                                let dx = (x2 - x1) * 111_320.0 * cos_lat;
+                                let dy = (y2 - y1) * 110_540.0;
+                                let dist = dx.hypot(dy);
+                                if dist < 1e-3 {
+                                    continue;
+                                }
+                                if is_forb {
+                                    index_oriented(
+                                        &mut idx.forbidden_segs,
+                                        &mut idx.forbidden_grid,
+                                        idx.forb_cell_size,
+                                        x1,
+                                        y1,
+                                        x2,
+                                        y2,
+                                        dx / dist,
+                                        dy / dist,
+                                    );
+                                } else {
+                                    index_oriented(
+                                        &mut idx.road_segs,
+                                        &mut idx.road_grid,
+                                        idx.forb_cell_size,
+                                        x1,
+                                        y1,
+                                        x2,
+                                        y2,
+                                        dx / dist,
+                                        dy / dist,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            for el in &parsed.elements {
-                if el.el_type != "way" || el.nodes.len() < 2 {
-                    continue;
+            // 2. Signed OSM bike route relation index
+            if let Some(net_raw) = tag_str(&el.tags, "bike_route_network") {
+                let net = net_raw.to_ascii_lowercase();
+                let rank = bike_route_rank(&net);
+                if rank > 0 {
+                    let name = tag_str(&el.tags, "bike_route_name")
+                        .unwrap_or("")
+                        .to_string();
+                    let meta_idx = *route_meta_intern
+                        .entry((net.clone(), name.clone()))
+                        .or_insert_with(|| {
+                            let id = idx.route_metas.len() as u32;
+                            idx.route_metas.push(BikeRouteMeta {
+                                network: net,
+                                name,
+                                rank,
+                            });
+                            id
+                        });
+                    let coords: Vec<(f64, f64)> = el
+                        .nodes
+                        .iter()
+                        .filter_map(|nid| ds.node_coords.get(nid).map(|&(lat, lon)| (lon, lat)))
+                        .collect();
+                    for pair in coords.windows(2) {
+                        let (lon1, lat1) = pair[0];
+                        let (lon2, lat2) = pair[1];
+                        let seg_idx = idx.route_segs.len() as u32;
+                        idx.route_segs.push(BikeRouteSeg {
+                            lat1,
+                            lon1,
+                            lat2,
+                            lon2,
+                            meta_idx,
+                        });
+                        let c1 = cell_of(lat1.min(lat2), lon1.min(lon2), idx.route_cell_size);
+                        let c2 = cell_of(lat1.max(lat2), lon1.max(lon2), idx.route_cell_size);
+                        if (c2.0 - c1.0) > 25 || (c2.1 - c1.1) > 25 {
+                            continue;
+                        }
+                        for cx in c1.0..=c2.0 {
+                            for cy in c1.1..=c2.1 {
+                                idx.route_grid.entry((cx, cy)).or_default().push(seg_idx);
+                            }
+                        }
+                    }
                 }
+            }
 
-                // 1. Forbidden highway / bikeable road spatial index
-                let hw_raw = tag_str(&el.tags, "highway").map(|s| s.to_ascii_lowercase());
-                if let Some(ref hw) = hw_raw {
-                    if seen_forb_ways.insert(el.id) {
-                        let toll = tag_str(&el.tags, "toll")
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        let bike = tag_str(&el.tags, "bicycle")
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        let is_forb = is_forbidden_hw(hw)
-                            || matches!(toll.as_str(), "yes" | "lane")
-                            || (is_trunk_hw(hw) && bike == "no");
-                        let is_road = !is_forb && is_bikeable_road_hw(hw) && bike != "no";
-                        if is_forb || is_road {
-                            let coords: Vec<(f64, f64)> = el
-                                .nodes
-                                .iter()
-                                .filter_map(|nid| nodes.get(nid).copied())
-                                .collect();
-                            if coords.len() >= 2 {
+            // 3. Named OSM multi-use path index
+            if let Some(ref hw) = hw_raw {
+                if is_named_path_hw(hw) {
+                    let footway = tag_str(&el.tags, "footway")
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let has_crossing = tag_str(&el.tags, "crossing").is_some();
+                    if !matches!(footway.as_str(), "crossing" | "sidewalk") && !has_crossing {
+                        if let Some(raw_name) = tag_str(&el.tags, "name") {
+                            if let Some(norm_name) = format_bike_route_label_rust(raw_name) {
+                                let name_idx = *path_name_intern
+                                    .entry(norm_name.clone())
+                                    .or_insert_with(|| {
+                                        let id = idx.path_names.len() as u32;
+                                        idx.path_names.push(norm_name);
+                                        id
+                                    });
+                                let coords: Vec<(f64, f64)> = el
+                                    .nodes
+                                    .iter()
+                                    .filter_map(|nid| {
+                                        ds.node_coords.get(nid).map(|&(lat, lon)| (lon, lat))
+                                    })
+                                    .collect();
                                 for pair in coords.windows(2) {
-                                    let (x1, y1) = pair[0];
-                                    let (x2, y2) = pair[1];
-                                    let cos_lat = ((y1 + y2) * 0.5).to_radians().cos();
-                                    let dx = (x2 - x1) * 111_320.0 * cos_lat;
-                                    let dy = (y2 - y1) * 110_540.0;
+                                    let (lon1, lat1) = pair[0];
+                                    let (lon2, lat2) = pair[1];
+                                    let cos_lat = ((lat1 + lat2) * 0.5).to_radians().cos();
+                                    let dx = (lon2 - lon1) * 111_320.0 * cos_lat;
+                                    let dy = (lat2 - lat1) * 110_540.0;
                                     let dist = dx.hypot(dy);
                                     if dist < 1e-3 {
                                         continue;
                                     }
-                                    if is_forb {
-                                        index_oriented(
-                                            &mut idx.forbidden_segs,
-                                            &mut idx.forbidden_grid,
-                                            idx.forb_cell_size,
-                                            x1,
-                                            y1,
-                                            x2,
-                                            y2,
-                                            dx / dist,
-                                            dy / dist,
-                                        );
-                                    } else {
-                                        index_oriented(
-                                            &mut idx.road_segs,
-                                            &mut idx.road_grid,
-                                            idx.forb_cell_size,
-                                            x1,
-                                            y1,
-                                            x2,
-                                            y2,
-                                            dx / dist,
-                                            dy / dist,
-                                        );
+                                    let seg_idx = idx.path_segs.len() as u32;
+                                    idx.path_segs.push(NamedPathSeg {
+                                        lat1,
+                                        lon1,
+                                        lat2,
+                                        lon2,
+                                        tx: dx / dist,
+                                        ty: dy / dist,
+                                        name_idx,
+                                    });
+                                    let c1 = cell_of(
+                                        lat1.min(lat2),
+                                        lon1.min(lon2),
+                                        idx.path_cell_size,
+                                    );
+                                    let c2 = cell_of(
+                                        lat1.max(lat2),
+                                        lon1.max(lon2),
+                                        idx.path_cell_size,
+                                    );
+                                    if (c2.0 - c1.0) > 25 || (c2.1 - c1.1) > 25 {
+                                        continue;
                                     }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 2. Signed OSM bike route relation index
-                if let Some(net_raw) = tag_str(&el.tags, "bike_route_network") {
-                    let net = net_raw.to_ascii_lowercase();
-                    let rank = bike_route_rank(&net);
-                    if rank > 0 {
-                        let name = tag_str(&el.tags, "bike_route_name")
-                            .unwrap_or("")
-                            .to_string();
-                        let meta_idx = *route_meta_intern
-                            .entry((net.clone(), name.clone()))
-                            .or_insert_with(|| {
-                                let id = idx.route_metas.len() as u32;
-                                idx.route_metas.push(BikeRouteMeta {
-                                    network: net,
-                                    name,
-                                    rank,
-                                });
-                                id
-                            });
-                        let coords: Vec<(f64, f64)> = el
-                            .nodes
-                            .iter()
-                            .filter_map(|nid| nodes.get(nid).copied())
-                            .collect();
-                        for pair in coords.windows(2) {
-                            let (lon1, lat1) = pair[0];
-                            let (lon2, lat2) = pair[1];
-                            let seg_idx = idx.route_segs.len() as u32;
-                            idx.route_segs.push(BikeRouteSeg {
-                                lat1,
-                                lon1,
-                                lat2,
-                                lon2,
-                                meta_idx,
-                            });
-                            let c1 = cell_of(lat1.min(lat2), lon1.min(lon2), idx.route_cell_size);
-                            let c2 = cell_of(lat1.max(lat2), lon1.max(lon2), idx.route_cell_size);
-                            if (c2.0 - c1.0) > 25 || (c2.1 - c1.1) > 25 {
-                                continue;
-                            }
-                            for cx in c1.0..=c2.0 {
-                                for cy in c1.1..=c2.1 {
-                                    idx.route_grid.entry((cx, cy)).or_default().push(seg_idx);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Named OSM multi-use path index
-                if let Some(ref hw) = hw_raw {
-                    if is_named_path_hw(hw) {
-                        let footway = tag_str(&el.tags, "footway")
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        let has_crossing = tag_str(&el.tags, "crossing").is_some();
-                        if !matches!(footway.as_str(), "crossing" | "sidewalk") && !has_crossing {
-                            if let Some(raw_name) = tag_str(&el.tags, "name") {
-                                if let Some(norm_name) = format_bike_route_label_rust(raw_name) {
-                                    let name_idx = *path_name_intern
-                                        .entry(norm_name.clone())
-                                        .or_insert_with(|| {
-                                            let id = idx.path_names.len() as u32;
-                                            idx.path_names.push(norm_name);
-                                            id
-                                        });
-                                    let coords: Vec<(f64, f64)> = el
-                                        .nodes
-                                        .iter()
-                                        .filter_map(|nid| nodes.get(nid).copied())
-                                        .collect();
-                                    for pair in coords.windows(2) {
-                                        let (lon1, lat1) = pair[0];
-                                        let (lon2, lat2) = pair[1];
-                                        let cos_lat = ((lat1 + lat2) * 0.5).to_radians().cos();
-                                        let dx = (lon2 - lon1) * 111_320.0 * cos_lat;
-                                        let dy = (lat2 - lat1) * 110_540.0;
-                                        let dist = dx.hypot(dy);
-                                        if dist < 1e-3 {
-                                            continue;
-                                        }
-                                        let seg_idx = idx.path_segs.len() as u32;
-                                        idx.path_segs.push(NamedPathSeg {
-                                            lat1,
-                                            lon1,
-                                            lat2,
-                                            lon2,
-                                            tx: dx / dist,
-                                            ty: dy / dist,
-                                            name_idx,
-                                        });
-                                        let c1 = cell_of(
-                                            lat1.min(lat2),
-                                            lon1.min(lon2),
-                                            idx.path_cell_size,
-                                        );
-                                        let c2 = cell_of(
-                                            lat1.max(lat2),
-                                            lon1.max(lon2),
-                                            idx.path_cell_size,
-                                        );
-                                        if (c2.0 - c1.0) > 25 || (c2.1 - c1.1) > 25 {
-                                            continue;
-                                        }
-                                        for cx in c1.0..=c2.0 {
-                                            for cy in c1.1..=c2.1 {
-                                                idx.path_grid
-                                                    .entry((cx, cy))
-                                                    .or_default()
-                                                    .push(seg_idx);
-                                            }
+                                    for cx in c1.0..=c2.0 {
+                                        for cy in c1.1..=c2.1 {
+                                            idx.path_grid
+                                                .entry((cx, cy))
+                                                .or_default()
+                                                .push(seg_idx);
                                         }
                                     }
                                 }
@@ -565,7 +528,6 @@ impl OsmDisplayIndex {
                     }
                 }
             }
-            // `nodes` and `parsed` drop here before the next file is opened.
         }
 
         Ok(idx)
@@ -1098,6 +1060,7 @@ impl BikeRouteSpatialGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
 
     #[test]

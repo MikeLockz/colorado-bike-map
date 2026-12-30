@@ -274,6 +274,9 @@ def _resolve_default_osm_files(region_id: str | None) -> list[str]:
         pass
 
     backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    unified_pbf = os.path.join(backend_dir, "front_range.osm.pbf")
+    if os.path.isfile(unified_pbf):
+        return [unified_pbf]
     defaults = [
         os.path.join(backend_dir, "boulder_osm_data.json"),
         os.path.join(backend_dir, "broomfield_osm_data.json"),
