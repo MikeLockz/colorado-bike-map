@@ -748,7 +748,7 @@ class MultiRegionContractTests(unittest.TestCase):
         })
         self.assertEqual(sh_s2["properties"]["FACILITYTYPE"], "Designated Bike Route")
 
-        # Greenwood Village: Removed skipped; Wide Sidewalk -> detached sidewalk Multi-Use Path
+        # Greenwood Village: Removed skipped; Wide Sidewalk -> detached sidewalk Sidewalk (sidepath display + MUP routing)
         self.assertEqual(
             sync_gis_data.normalize_greenwood_village_trail({
                 "geometry": geom,
@@ -760,8 +760,16 @@ class MultiRegionContractTests(unittest.TestCase):
             "geometry": geom,
             "properties": {"NAME": "Orchard Path", "TRAIL_TYPE": "Wide Sidewalk", "SURFACE_TYPE": "Concrete", "FEATURE_STATUS": "Existing"},
         })
-        self.assertEqual(gv_wide["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        self.assertEqual(gv_wide["properties"]["FACILITYTYPE"], "Sidewalk")
         self.assertEqual(gv_wide["properties"]["SOURCE_TRAIL_TYPE"], "detached sidewalk")
+
+        # Typographic apostrophe in Farmers’ High Line Canal stays matched to farmers_highline
+        self.assertEqual(router.match_featured_bike_route("Farmers\u2019 High Line Canal Trail")["slug"], "farmers_highline")
+        self.assertEqual(router.match_featured_bike_route("High Line Canal Trail")["slug"], "high_line_canal")
+
+        # County playground file outside Highlands Ranch bbox is not mislabeled Highlands Ranch
+        self.assertIsNone(router._infer_playground_region(39.40, -104.86, source_region="highlands_ranch"))
+        self.assertEqual(router._infer_playground_region(39.55, -104.97, source_region="highlands_ranch"), "highlands_ranch")
 
         # Centennial: 'Asphault' typo handled as hard-surface Multi-Use Path; 'Unpaved' stays Soft Surface Trail
         _, cen_o = sync_gis_data.normalize_centennial_trail({

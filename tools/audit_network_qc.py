@@ -434,7 +434,8 @@ class UnionFind:
 
 def classify_region(lat: float, lon: float) -> tuple[str, str]:
     """Return (coarse_region, subregion) where coarse_region is boulder|broomfield|corridor."""
-    # Check specific corridor/metro municipalities first where bboxes overlap slightly
+    # Match overlapping corridor/metro bboxes by smallest area (consistent with backend/web/iOS clients)
+    corridor_matches: list[tuple[float, str]] = []
     for sub in (
         "superior",
         "louisville_lafayette",
@@ -452,7 +453,11 @@ def classify_region(lat: float, lon: float) -> tuple[str, str]:
     ):
         s, w, n, e = REGION_BBOXES[sub]
         if s <= lat <= n and w <= lon <= e:
-            return ("corridor", sub)
+            area = abs(n - s) * abs(e - w)
+            corridor_matches.append((area, sub))
+    if corridor_matches:
+        corridor_matches.sort()
+        return ("corridor", corridor_matches[0][1])
     bs, bw, bn, be = REGION_BBOXES["boulder"]
     if bs <= lat <= bn and bw <= lon <= be:
         return ("boulder", "boulder")

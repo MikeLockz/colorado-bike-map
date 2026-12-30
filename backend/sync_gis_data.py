@@ -2532,7 +2532,7 @@ def normalize_greenwood_village_trail(feature):
             "id": feature.get("id"),
             "geometry": geom,
             "properties": {
-                "FACILITYTYPE": "Multi-Use Path",
+                "FACILITYTYPE": "Sidewalk",
                 "BICYCLES": "Yes",
                 "EBIKE": "Yes",
                 "NAME": name,

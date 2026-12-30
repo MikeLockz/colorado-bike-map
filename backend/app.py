@@ -3728,7 +3728,13 @@ _BIKE_ROUTE_FEATURED_EXCLUDED_TOKENS = (
 
 def match_featured_bike_route(name):
     """Match a trail/route name to a curated featured loop or signature regional trail spec."""
-    low = " ".join(str(name or "").strip().lower().split())
+    normalized = str(name or "").translate(str.maketrans({
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u02bc": "'",
+        "\u2032": "'",
+    }))
+    low = " ".join(normalized.strip().lower().split())
     if not low or low in _BIKE_ROUTE_GENERIC_LABELS or low.startswith("unnamed "):
         return None
     if any(tok in low for tok in _BIKE_ROUTE_FEATURED_EXCLUDED_TOKENS):
@@ -7409,7 +7415,12 @@ _PLAYGROUND_CITY_TO_REGION = {
 def _infer_playground_region(lat, lon, tags=None, source_region=None):
     """Map a playground coordinate/source to its named Front Range region ID."""
     if source_region and source_region in REGIONS:
-        return source_region
+        bbox = REGIONS[source_region].get("bbox")
+        if not bbox or len(bbox) != 4:
+            return source_region
+        south, west, north, east = bbox
+        if south <= lat <= north and west <= lon <= east:
+            return source_region
 
     city = infer_front_range_city(lat, lon, tags=tags)
     if city:
