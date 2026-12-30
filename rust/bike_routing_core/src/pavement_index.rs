@@ -32,6 +32,9 @@ struct CurbSeg {
 pub struct PavementCurbIndex {
     segs: Vec<CurbSeg>,
     grid: FxHashMap<(i32, i32), Vec<u32>>,
+    road_y_bands: FxHashMap<i32, Vec<CurbSeg>>,
+    road_outer_segs: Vec<(f64, f64, f64, f64)>,
+    road_curb_grid: FxHashMap<(i32, i32), Vec<u32>>,
     polygon_count: usize,
 }
 
@@ -190,7 +193,11 @@ impl PavementCurbIndex {
             }
         }
 
-        Self::finalize(raw_segs, edge_poly_state, polygon_count)
+        let mut road_raw: Vec<(CurbSeg, ((i64, i64), (i64, i64)))> = Vec::with_capacity(raw_segs.len());
+        for &(seg, canon) in &raw_segs {
+            road_raw.push((seg, canon));
+        }
+        Self::finalize(raw_segs, edge_poly_state.clone(), road_raw, edge_poly_state, polygon_count)
     }
 
     pub fn from_pavement_file(path: &str) -> Result<Self, String> {
@@ -201,6 +208,8 @@ impl PavementCurbIndex {
 
         let mut raw_segs: Vec<(CurbSeg, ((i64, i64), (i64, i64)))> = Vec::new();
         let mut edge_poly_state: FxHashMap<((i64, i64), (i64, i64)), i32> = FxHashMap::default();
+        let mut road_raw: Vec<(CurbSeg, ((i64, i64), (i64, i64)))> = Vec::new();
+        let mut road_edge_poly_state: FxHashMap<((i64, i64), (i64, i64)), i32> = FxHashMap::default();
         let mut polygon_count: usize = 0;
 
         for feat in &fc.features {
@@ -216,9 +225,7 @@ impl PavementCurbIndex {
             let poly_idx = polygon_count as i32;
             polygon_count += 1;
 
-            if pave_kind != "corridor" && pave_kind != "corridor_unpaved" {
-                continue;
-            }
+            let is_corridor = pave_kind == "corridor" || pave_kind == "corridor_unpaved";
 
             let mut process_ring = |ring: &[[f64; 2]], is_hole: bool| {
                 if ring.len() < 3 {
@@ -239,7 +246,14 @@ impl PavementCurbIndex {
                         continue;
                     }
                     let canon = canon_edge_key(x1, y1, x2, y2);
-                    edge_poly_state
+                    let seg = CurbSeg {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        poly_idx,
+                    };
+                    road_edge_poly_state
                         .entry(canon)
                         .and_modify(|state| {
                             if *state != poly_idx {
@@ -247,16 +261,19 @@ impl PavementCurbIndex {
                             }
                         })
                         .or_insert(poly_idx);
-                    raw_segs.push((
-                        CurbSeg {
-                            x1,
-                            y1,
-                            x2,
-                            y2,
-                            poly_idx,
-                        },
-                        canon,
-                    ));
+                    road_raw.push((seg, canon));
+
+                    if is_corridor {
+                        edge_poly_state
+                            .entry(canon)
+                            .and_modify(|state| {
+                                if *state != poly_idx {
+                                    *state = i32::MIN;
+                                }
+                            })
+                            .or_insert(poly_idx);
+                        raw_segs.push((seg, canon));
+                    }
                 }
             };
 
@@ -277,12 +294,20 @@ impl PavementCurbIndex {
             }
         }
 
-        Ok(Self::finalize(raw_segs, edge_poly_state, polygon_count))
+        Ok(Self::finalize(
+            raw_segs,
+            edge_poly_state,
+            road_raw,
+            road_edge_poly_state,
+            polygon_count,
+        ))
     }
 
     fn finalize(
         raw_segs: Vec<(CurbSeg, ((i64, i64), (i64, i64)))>,
         edge_poly_state: FxHashMap<((i64, i64), (i64, i64)), i32>,
+        road_raw: Vec<(CurbSeg, ((i64, i64), (i64, i64)))>,
+        road_edge_poly_state: FxHashMap<((i64, i64), (i64, i64)), i32>,
         polygon_count: usize,
     ) -> Self {
         let mut segs: Vec<CurbSeg> = Vec::with_capacity(raw_segs.len());
@@ -307,11 +332,88 @@ impl PavementCurbIndex {
             }
         }
 
+        let mut road_y_bands: FxHashMap<i32, Vec<CurbSeg>> = FxHashMap::default();
+        let mut road_outer_segs: Vec<(f64, f64, f64, f64)> = Vec::new();
+        let mut road_curb_grid: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
+
+        for (seg, canon) in road_raw {
+            if seg.y1 != seg.y2 {
+                let (yb0, yb1) = cell_range(seg.y1.min(seg.y2), seg.y1.max(seg.y2), FINE_CELL_DEG);
+                for yb in yb0..=yb1 {
+                    road_y_bands.entry(yb).or_default().push(seg);
+                }
+            }
+            if road_edge_poly_state.get(&canon).copied() == Some(i32::MIN) {
+                continue;
+            }
+            let r_idx = road_outer_segs.len() as u32;
+            road_outer_segs.push((seg.x1, seg.y1, seg.x2, seg.y2));
+            let (gx0, gx1) = cell_range(seg.x1.min(seg.x2), seg.x1.max(seg.x2), FINE_CELL_DEG);
+            let (gy0, gy1) = cell_range(seg.y1.min(seg.y2), seg.y1.max(seg.y2), FINE_CELL_DEG);
+            for gx in gx0..=gx1 {
+                for gy in gy0..=gy1 {
+                    road_curb_grid.entry((gx, gy)).or_default().push(r_idx);
+                }
+            }
+        }
+
         Self {
             segs,
             grid,
+            road_y_bands,
+            road_outer_segs,
+            road_curb_grid,
             polygon_count,
         }
+    }
+
+    pub fn points_inside_road_pavement(&self, pts: &[(f64, f64)]) -> Vec<bool> {
+        pts.par_iter()
+            .map(|&(px, py)| {
+                let yb = (py / FINE_CELL_DEG).floor() as i32;
+                let Some(edges) = self.road_y_bands.get(&yb) else {
+                    return false;
+                };
+                let mut inside_polys: FxHashSet<i32> = FxHashSet::default();
+                for s in edges {
+                    let max_x = s.x1.max(s.x2);
+                    if px <= max_x && ((s.y1 > py) != (s.y2 > py)) {
+                        let ix = (s.x2 - s.x1) * (py - s.y1) / (s.y2 - s.y1) + s.x1;
+                        if px < ix {
+                            if !inside_polys.remove(&s.poly_idx) {
+                                inside_polys.insert(s.poly_idx);
+                            }
+                        }
+                    }
+                }
+                !inside_polys.is_empty()
+            })
+            .collect()
+    }
+
+    pub fn road_outer_curbs_in_bbox(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Vec<(f64, f64, f64, f64)> {
+        let (gx0, gx1) = cell_range(min_x, max_x, FINE_CELL_DEG);
+        let (gy0, gy1) = cell_range(min_y, max_y, FINE_CELL_DEG);
+        let mut seen: FxHashSet<u32> = FxHashSet::default();
+        let mut out: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for gx in gx0..=gx1 {
+            for gy in gy0..=gy1 {
+                if let Some(bucket) = self.road_curb_grid.get(&(gx, gy)) {
+                    for &idx in bucket {
+                        if seen.insert(idx) {
+                            out.push(self.road_outer_segs[idx as usize]);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn polygon_count(&self) -> usize {

@@ -2977,6 +2977,7 @@ def _trim_terminating_paths_at_curb_cut(
     pavement_features: list[dict],
     snapped_records: list[dict],
     *,
+    curb_index=None,
     max_trim_m: float = 22.0,
     min_remaining_m: float = 1.5,
     endpoint_snap_m: float = 2.5,
@@ -2991,7 +2992,13 @@ def _trim_terminating_paths_at_curb_cut(
     ``median_green``) and trims only the interior road stub back to the outer curb boundary,
     leaving road crossings (degree >= 2 or continuous through-lines) and bike-lane welds intact.
     """
-    if not passthrough or not pavement_features:
+    use_rust_index = (
+        not pavement_features
+        and curb_index is not None
+        and hasattr(curb_index, "points_inside_road_pavement")
+        and hasattr(curb_index, "road_outer_curbs_in_bbox")
+    )
+    if not passthrough or (not pavement_features and not use_rust_index):
         return 0
 
     _ROAD_PAVE_KINDS = ("corridor", "corridor_unpaved", "median", "median_green")
@@ -3063,98 +3070,105 @@ def _trim_terminating_paths_at_curb_cut(
     if not cand_eps:
         return 0
 
-    # 2. Pass 1: single O(edges) sweep over road pavement polygons using y-band bucketing for exact
-    #    even-odd point-in-polygon (handles holes cleanly) while indexing local curb segments.
-    _Y_BAND = 0.00025
-    ep_by_y: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
-    active_coarse: set[tuple[int, int]] = set()
-    for cand_i, (_f_idx, _end_i, lon, lat) in enumerate(cand_eps):
-        ep_by_y[int(math.floor(lat / _Y_BAND))].append((cand_i, lon, lat))
-        for cell in _grid_cells_for_bbox(lon, lat, lon, lat, _COARSE_CELL_DEG, pad_cells=1):
-            active_coarse.add(cell)
+    # 2-3. Determine which candidate endpoints lie inside road pavement and prepare outer curb lookup.
+    curb_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
+    if use_rust_index:
+        inside_flags = curb_index.points_inside_road_pavement(
+            [(lon, lat) for _f_idx, _end_i, lon, lat in cand_eps]
+        )
+        inside_cands = [cand_i for cand_i, flag in enumerate(inside_flags) if flag]
+        if not inside_cands:
+            return 0
+    else:
+        _Y_BAND = 0.00025
+        ep_by_y: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
+        active_coarse: set[tuple[int, int]] = set()
+        for cand_i, (_f_idx, _end_i, lon, lat) in enumerate(cand_eps):
+            ep_by_y[int(math.floor(lat / _Y_BAND))].append((cand_i, lon, lat))
+            for cell in _grid_cells_for_bbox(lon, lat, lon, lat, _COARSE_CELL_DEG, pad_cells=1):
+                active_coarse.add(cell)
 
-    ep_inside_polys: list[set[int]] = [set() for _ in range(len(cand_eps))]
-    raw_segs: list[tuple[float, float, float, float, int, tuple]] = []
-    key_polys: dict[tuple, set[int]] = defaultdict(set)
+        ep_inside_polys: list[set[int]] = [set() for _ in range(len(cand_eps))]
+        raw_segs: list[tuple[float, float, float, float, int, tuple]] = []
+        key_polys: dict[tuple, set[int]] = defaultdict(set)
 
-    for poly_idx, pfeat in enumerate(pavement_features):
-        kind = (pfeat.get("properties") or {}).get("pave_kind")
-        if kind not in _ROAD_PAVE_KINDS:
-            continue
-        for ring in _iter_polygon_rings(pfeat.get("geometry") or {}):
-            n = len(ring)
-            for i in range(n - 1):
-                p1 = ring[i]
-                p2 = ring[i + 1]
-                x1, y1 = float(p1[0]), float(p1[1])
-                x2, y2 = float(p2[0]), float(p2[1])
-                if x1 == x2 and y1 == y2:
-                    continue
-                if y1 < y2:
-                    min_y, max_y = y1, y2
-                else:
-                    min_y, max_y = y2, y1
-                max_x = x2 if x1 < x2 else x1
-                min_x = x1 if x1 < x2 else x2
+        for poly_idx, pfeat in enumerate(pavement_features):
+            kind = (pfeat.get("properties") or {}).get("pave_kind")
+            if kind not in _ROAD_PAVE_KINDS:
+                continue
+            for ring in _iter_polygon_rings(pfeat.get("geometry") or {}):
+                n = len(ring)
+                for i in range(n - 1):
+                    p1 = ring[i]
+                    p2 = ring[i + 1]
+                    x1, y1 = float(p1[0]), float(p1[1])
+                    x2, y2 = float(p2[0]), float(p2[1])
+                    if x1 == x2 and y1 == y2:
+                        continue
+                    if y1 < y2:
+                        min_y, max_y = y1, y2
+                    else:
+                        min_y, max_y = y2, y1
+                    max_x = x2 if x1 < x2 else x1
+                    min_x = x1 if x1 < x2 else x2
 
-                # Even-odd horizontal ray-cast for candidate endpoints in matching y-bands
-                if y1 != y2:
-                    yb0 = int(math.floor(min_y / _Y_BAND))
-                    yb1 = int(math.floor(max_y / _Y_BAND))
-                    inv_dy = (x2 - x1) / (y2 - y1)
-                    for yb in range(yb0, yb1 + 1):
-                        bucket = ep_by_y.get(yb)
-                        if not bucket:
-                            continue
-                        for cand_i, px, py in bucket:
-                            if px <= max_x and ((y1 > py) != (y2 > py)):
-                                if px < inv_dy * (py - y1) + x1:
-                                    s = ep_inside_polys[cand_i]
-                                    if poly_idx in s:
-                                        s.remove(poly_idx)
-                                    else:
-                                        s.add(poly_idx)
+                    # Even-odd horizontal ray-cast for candidate endpoints in matching y-bands
+                    if y1 != y2:
+                        yb0 = int(math.floor(min_y / _Y_BAND))
+                        yb1 = int(math.floor(max_y / _Y_BAND))
+                        inv_dy = (x2 - x1) / (y2 - y1)
+                        for yb in range(yb0, yb1 + 1):
+                            bucket = ep_by_y.get(yb)
+                            if not bucket:
+                                continue
+                            for cand_i, px, py in bucket:
+                                if px <= max_x and ((y1 > py) != (y2 > py)):
+                                    if px < inv_dy * (py - y1) + x1:
+                                        s = ep_inside_polys[cand_i]
+                                        if poly_idx in s:
+                                            s.remove(poly_idx)
+                                        else:
+                                            s.add(poly_idx)
 
-                # Index boundary segments near candidate endpoints
-                cx0 = int(math.floor(min_x / _COARSE_CELL_DEG))
-                cx1 = int(math.floor(max_x / _COARSE_CELL_DEG))
-                cy0 = int(math.floor(min_y / _COARSE_CELL_DEG))
-                cy1 = int(math.floor(max_y / _COARSE_CELL_DEG))
-                touches = False
-                for cx in range(cx0, cx1 + 1):
-                    for cy in range(cy0, cy1 + 1):
-                        if (cx, cy) in active_coarse:
-                            touches = True
+                    # Index boundary segments near candidate endpoints
+                    cx0 = int(math.floor(min_x / _COARSE_CELL_DEG))
+                    cx1 = int(math.floor(max_x / _COARSE_CELL_DEG))
+                    cy0 = int(math.floor(min_y / _COARSE_CELL_DEG))
+                    cy1 = int(math.floor(max_y / _COARSE_CELL_DEG))
+                    touches = False
+                    for cx in range(cx0, cx1 + 1):
+                        for cy in range(cy0, cy1 + 1):
+                            if (cx, cy) in active_coarse:
+                                touches = True
+                                break
+                        if touches:
                             break
                     if touches:
-                        break
-                if touches:
-                    k1 = (round(x1, 6), round(y1, 6))
-                    k2 = (round(x2, 6), round(y2, 6))
-                    canon = (k1, k2) if k1 <= k2 else (k2, k1)
-                    key_polys[canon].add(poly_idx)
-                    raw_segs.append((x1, y1, x2, y2, poly_idx, canon))
+                        k1 = (round(x1, 6), round(y1, 6))
+                        k2 = (round(x2, 6), round(y2, 6))
+                        canon = (k1, k2) if k1 <= k2 else (k2, k1)
+                        key_polys[canon].add(poly_idx)
+                        raw_segs.append((x1, y1, x2, y2, poly_idx, canon))
 
-    inside_cands = [cand_i for cand_i in range(len(cand_eps)) if ep_inside_polys[cand_i]]
-    if not inside_cands:
-        return 0
+        inside_cands = [cand_i for cand_i in range(len(cand_eps)) if ep_inside_polys[cand_i]]
+        if not inside_cands:
+            return 0
 
-    # 3. Build fine spatial grid of outer curb segments (shared internal seams between abutting
-    #    corridors or between a corridor and its enclosed median cancel cleanly).
-    curb_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
-    for x1, y1, x2, y2, _poly_idx, canon in raw_segs:
-        if len(key_polys[canon]) >= 2:
-            continue
-        min_x = x1 if x1 < x2 else x2
-        max_x = x2 if x1 < x2 else x1
-        min_y = y1 if y1 < y2 else y2
-        max_y = y2 if y1 < y2 else y1
-        seg = (x1, y1, x2, y2)
-        for fcell in _grid_cells_for_bbox(min_x, min_y, max_x, max_y, _FINE_CELL_DEG):
-            curb_grid[fcell].append(seg)
+        # 3. Build fine spatial grid of outer curb segments (shared internal seams between abutting
+        #    corridors or between a corridor and its enclosed median cancel cleanly).
+        for x1, y1, x2, y2, _poly_idx, canon in raw_segs:
+            if len(key_polys[canon]) >= 2:
+                continue
+            min_x = x1 if x1 < x2 else x2
+            max_x = x2 if x1 < x2 else x1
+            min_y = y1 if y1 < y2 else y2
+            max_y = y2 if y1 < y2 else y1
+            seg = (x1, y1, x2, y2)
+            for fcell in _grid_cells_for_bbox(min_x, min_y, max_x, max_y, _FINE_CELL_DEG):
+                curb_grid[fcell].append(seg)
 
-    if not curb_grid:
-        return 0
+        if not curb_grid:
+            return 0
 
     # 4. Walk backward from each inside terminal endpoint up to max_trim_m and collect candidate
     #    curb-boundary crossings along with a probe point 0.45 m past the crossing to verify exit.
@@ -3187,27 +3201,33 @@ def _trim_terminating_paths_at_curb_cut(
             min_y = ay if ay < ey else ey
             max_y = ey if ay < ey else ay
 
-            seen_segs: set[tuple[float, float, float, float]] = set()
-            for fcell in _grid_cells_for_bbox(min_x, min_y, max_x, max_y, _FINE_CELL_DEG):
-                for cseg in curb_grid.get(fcell, ()):
-                    if cseg in seen_segs:
-                        continue
-                    seen_segs.add(cseg)
-                    t = _seg_seg_intersect_t(ax, ay, ex, ey, cseg[0], cseg[1], cseg[2], cseg[3])
-                    if t is None:
-                        continue
-                    t_full = t * max_t
-                    dist_from_end = walked_m + t_full * seg_len
-                    if dist_from_end < 0.25 or dist_from_end > max_trim_m:
-                        continue
-                    qx = ax + (bx - ax) * t_full
-                    qy = ay + (by - ay) * t_full
-                    # Step 0.45 m further along the backward walk to verify we truly exited pavement
-                    # (filters out any vertex-subdivided internal seams between abutting corridors).
-                    step_t = min(1.0, t_full + 0.45 / seg_len)
-                    out_x = ax + (bx - ax) * step_t
-                    out_y = ay + (by - ay) * step_t
-                    hits.append((dist_from_end, seg_idx, qx, qy, out_x, out_y))
+            if use_rust_index:
+                cand_curbs = curb_index.road_outer_curbs_in_bbox(min_x, min_y, max_x, max_y)
+            else:
+                seen_segs: set[tuple[float, float, float, float]] = set()
+                cand_curbs = []
+                for fcell in _grid_cells_for_bbox(min_x, min_y, max_x, max_y, _FINE_CELL_DEG):
+                    for cseg in curb_grid.get(fcell, ()):
+                        if cseg not in seen_segs:
+                            seen_segs.add(cseg)
+                            cand_curbs.append(cseg)
+
+            for cseg in cand_curbs:
+                t = _seg_seg_intersect_t(ax, ay, ex, ey, cseg[0], cseg[1], cseg[2], cseg[3])
+                if t is None:
+                    continue
+                t_full = t * max_t
+                dist_from_end = walked_m + t_full * seg_len
+                if dist_from_end < 0.25 or dist_from_end > max_trim_m:
+                    continue
+                qx = ax + (bx - ax) * t_full
+                qy = ay + (by - ay) * t_full
+                # Step 0.45 m further along the backward walk to verify we truly exited pavement
+                # (filters out any vertex-subdivided internal seams between abutting corridors).
+                step_t = min(1.0, t_full + 0.45 / seg_len)
+                out_x = ax + (bx - ax) * step_t
+                out_y = ay + (by - ay) * step_t
+                hits.append((dist_from_end, seg_idx, qx, qy, out_x, out_y))
 
             walked_m += seg_len
             if walked_m >= max_trim_m:
@@ -3223,51 +3243,61 @@ def _trim_terminating_paths_at_curb_cut(
         return 0
 
     # 5. Pass 2: verify which probe points actually exited all road pavement polygons.
-    probe_by_y: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
-    for p_i, (_cand_i, _h_idx, ox, oy) in enumerate(probe_pts):
-        probe_by_y[int(math.floor(oy / _Y_BAND))].append((p_i, ox, oy))
-    probe_inside_polys: list[set[int]] = [set() for _ in range(len(probe_pts))]
+    if use_rust_index:
+        probe_inside_flags = curb_index.points_inside_road_pavement(
+            [(ox, oy) for _cand_i, _h_idx, ox, oy in probe_pts]
+        )
+        valid_hit_for_cand: dict[int, tuple[float, int, float, float]] = {}
+        for p_i, (cand_i, h_idx, _ox, _oy) in enumerate(probe_pts):
+            if not probe_inside_flags[p_i] and cand_i not in valid_hit_for_cand:
+                h = cand_hits[cand_i][h_idx]
+                valid_hit_for_cand[cand_i] = (h[0], h[1], h[2], h[3])
+    else:
+        probe_by_y: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
+        for p_i, (_cand_i, _h_idx, ox, oy) in enumerate(probe_pts):
+            probe_by_y[int(math.floor(oy / _Y_BAND))].append((p_i, ox, oy))
+        probe_inside_polys: list[set[int]] = [set() for _ in range(len(probe_pts))]
 
-    for poly_idx, pfeat in enumerate(pavement_features):
-        kind = (pfeat.get("properties") or {}).get("pave_kind")
-        if kind not in _ROAD_PAVE_KINDS:
-            continue
-        for ring in _iter_polygon_rings(pfeat.get("geometry") or {}):
-            n = len(ring)
-            for i in range(n - 1):
-                p1 = ring[i]
-                p2 = ring[i + 1]
-                x1, y1 = float(p1[0]), float(p1[1])
-                x2, y2 = float(p2[0]), float(p2[1])
-                if y1 == y2:
-                    continue
-                if y1 < y2:
-                    min_y, max_y = y1, y2
-                else:
-                    min_y, max_y = y2, y1
-                max_x = x2 if x1 < x2 else x1
-                yb0 = int(math.floor(min_y / _Y_BAND))
-                yb1 = int(math.floor(max_y / _Y_BAND))
-                inv_dy = (x2 - x1) / (y2 - y1)
-                for yb in range(yb0, yb1 + 1):
-                    bucket = probe_by_y.get(yb)
-                    if not bucket:
+        for poly_idx, pfeat in enumerate(pavement_features):
+            kind = (pfeat.get("properties") or {}).get("pave_kind")
+            if kind not in _ROAD_PAVE_KINDS:
+                continue
+            for ring in _iter_polygon_rings(pfeat.get("geometry") or {}):
+                n = len(ring)
+                for i in range(n - 1):
+                    p1 = ring[i]
+                    p2 = ring[i + 1]
+                    x1, y1 = float(p1[0]), float(p1[1])
+                    x2, y2 = float(p2[0]), float(p2[1])
+                    if y1 == y2:
                         continue
-                    for p_i, px, py in bucket:
-                        if px <= max_x and ((y1 > py) != (y2 > py)):
-                            if px < inv_dy * (py - y1) + x1:
-                                s = probe_inside_polys[p_i]
-                                if poly_idx in s:
-                                    s.remove(poly_idx)
-                                else:
-                                    s.add(poly_idx)
+                    if y1 < y2:
+                        min_y, max_y = y1, y2
+                    else:
+                        min_y, max_y = y2, y1
+                    max_x = x2 if x1 < x2 else x1
+                    yb0 = int(math.floor(min_y / _Y_BAND))
+                    yb1 = int(math.floor(max_y / _Y_BAND))
+                    inv_dy = (x2 - x1) / (y2 - y1)
+                    for yb in range(yb0, yb1 + 1):
+                        bucket = probe_by_y.get(yb)
+                        if not bucket:
+                            continue
+                        for p_i, px, py in bucket:
+                            if px <= max_x and ((y1 > py) != (y2 > py)):
+                                if px < inv_dy * (py - y1) + x1:
+                                    s = probe_inside_polys[p_i]
+                                    if poly_idx in s:
+                                        s.remove(poly_idx)
+                                    else:
+                                        s.add(poly_idx)
 
-    # Pick the nearest exiting curb hit per (f_idx, end_i)
-    valid_hit_for_cand: dict[int, tuple[float, int, float, float]] = {}
-    for p_i, (cand_i, h_idx, _ox, _oy) in enumerate(probe_pts):
-        if not probe_inside_polys[p_i] and cand_i not in valid_hit_for_cand:
-            h = cand_hits[cand_i][h_idx]
-            valid_hit_for_cand[cand_i] = (h[0], h[1], h[2], h[3])
+        # Pick the nearest exiting curb hit per (f_idx, end_i)
+        valid_hit_for_cand = {}
+        for p_i, (cand_i, h_idx, _ox, _oy) in enumerate(probe_pts):
+            if not probe_inside_polys[p_i] and cand_i not in valid_hit_for_cand:
+                h = cand_hits[cand_i][h_idx]
+                valid_hit_for_cand[cand_i] = (h[0], h[1], h[2], h[3])
 
     if not valid_hit_for_cand:
         return 0
@@ -3545,7 +3575,7 @@ def prepare_curb_snapped_bike_features(
         snapped_records, passthrough, aerial_throats=aerial_throats
     )
     curb_cut_trims = _trim_terminating_paths_at_curb_cut(
-        passthrough, pavement_features, snapped_records
+        passthrough, pavement_features, snapped_records, curb_index=curb_grid
     )
 
     chained_sharrows, _sh_merges = _chain_directed_curb_pieces(sharrow_pieces)

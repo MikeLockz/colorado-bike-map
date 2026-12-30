@@ -646,6 +646,21 @@ impl PyPavementCurbIndex {
         let inner = Arc::clone(&self.inner);
         py.allow_threads(|| inner.clip_crosswalks_batch(&coords_list, curb_inset_m, min_span_m))
     }
+
+    fn points_inside_road_pavement(&self, py: Python<'_>, pts: Vec<(f64, f64)>) -> Vec<bool> {
+        let inner = Arc::clone(&self.inner);
+        py.allow_threads(|| inner.points_inside_road_pavement(&pts))
+    }
+
+    fn road_outer_curbs_in_bbox(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Vec<(f64, f64, f64, f64)> {
+        self.inner.road_outer_curbs_in_bbox(min_x, min_y, max_x, max_y)
+    }
 }
 
 #[pyfunction]

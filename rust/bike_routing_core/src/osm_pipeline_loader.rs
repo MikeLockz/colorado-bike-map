@@ -98,7 +98,11 @@ pub fn load_filtered_osm_files(
     for res in parsed_results {
         let pf = res?;
         for (nid, lon, lat, tags_opt) in pf.nodes {
-            all_nodes.entry(nid).or_insert((lon, lat));
+            if include_node_tags {
+                all_nodes.insert(nid, (lon, lat));
+            } else {
+                all_nodes.entry(nid).or_insert((lon, lat));
+            }
             if include_node_tags {
                 if let Some(tags) = tags_opt {
                     let is_relevant = tags.contains_key("highway")

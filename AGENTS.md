@@ -225,10 +225,12 @@ During backend startup or rebuilds, the server takes time to initialize and cons
 - **Repeatable Release, Ship & Drift Check Runbook (`tools/ship.py`)**:
   - **Check drift anytime**: `python3 tools/ship.py status` (use `--strict` for non-zero exit on production drift) inspects git `main`, local `bike-routes.pmtiles` vs `backend/data_bundle.json` & `cloudflare/wrangler.toml`, GitHub data/app releases, live Cloudflare Edge (`/edge-health`), live `lockdev-apps` (`/api/config`), local Docker (`:8081`), and iOS Simulator/device DerivedData freshness vs latest `ios/` commit.
   - **When tiles or map styles change**:
-    1. Rebuild tiles (`backend/build_tiles.py`). For tile-only updates (unchanged OSM/GIS JSONs), pack a standalone ~2.3 MiB PMTiles override instead of repacking the 118 MiB `.tar.zst`:
+    1. Rebuild tiles (`backend/build_tiles.py`). For tile-only updates (unchanged OSM/GIS JSONs), pack standalone PMTiles override(s) instead of repacking the full `.tar.zst`:
        ```bash
-       python3 tools/data_bundle.py pack-tiles --version <YYYY-MM-DD-vN> --manifest backend/data_bundle.json
-       # Then publish the printed `gh release create bike-tiles-<YYYY-MM-DD-vN> ...` command
+       python3 tools/data_bundle.py pack-tiles --target bike-routes --version <YYYY-MM-DD-vN> --manifest backend/data_bundle.json
+       # Also pack road-pavement when pavement polygons or road markings changed:
+       python3 tools/data_bundle.py pack-tiles --target road-pavement --version <YYYY-MM-DD-vN> --manifest backend/data_bundle.json
+       # Then publish the printed `gh release create ...` command(s)
        ```
        (Use `python3 tools/data_bundle.py pack --tag front-range-data-<YYYY-MM-DD-vN>` only when OSM/GIS/elevation source datasets changed.)
     2. Sync Cloudflare styles & version (`python3 cloudflare/build_styles.py && python3 cloudflare/build_styles.py --check`).

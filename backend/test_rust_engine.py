@@ -896,9 +896,13 @@ class RustRoutingEngineTests(unittest.TestCase):
         r_cw = rm._clip_crosswalk_to_pavement_curbs(cw, rust_idx)
         p_cw = rm._clip_crosswalk_to_pavement_curbs(cw, py_grid)
         self.assertEqual(len(r_cw), len(p_cw))
-        for rp, pp in zip(r_cw[0], p_cw[0]):
-            self.assertAlmostEqual(rp[0], pp[0], places=5)
-            self.assertAlmostEqual(rp[1], pp[1], places=5)
+        self.assertGreater(len(r_cw), 0)
+        for r_run, p_run in zip(r_cw, p_cw, strict=True):
+            self.assertGreaterEqual(len(r_run), 2)
+            self.assertEqual(len(r_run), len(p_run))
+            for rp, pp in zip(r_run, p_run, strict=True):
+                self.assertAlmostEqual(rp[0], pp[0], places=5)
+                self.assertAlmostEqual(rp[1], pp[1], places=5)
 
         out_gj = os.path.join(self.tmpdir.name, "pave_out.geojson")
         written = router._rust_routing.rust_write_pavement_geojson_from_file(

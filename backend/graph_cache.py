@@ -158,6 +158,7 @@ REGIONS = {
         "default_zoom": 13,
         "capabilities": {"playgrounds": True, "official_routes": True},
         "build_priority": 5,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "westminster_playground_data.json"),
     },
     "arvada": {
         "name": "Arvada",
@@ -194,6 +195,7 @@ REGIONS = {
         "default_zoom": 12,
         "capabilities": {"playgrounds": True, "official_routes": True},
         "build_priority": 9,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "denver_playground_data.json"),
     },
 }
 

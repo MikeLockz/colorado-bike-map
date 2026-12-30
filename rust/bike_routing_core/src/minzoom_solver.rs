@@ -1437,12 +1437,12 @@ impl Solver {
                             continue;
                         }
                         let (free_ef_a, vis_nbs_a) = stub_map[&ea].clone();
-                        let nbs_a: Vec<(usize, f64)> = self.end_touch10[ea][free_ef_a]
+                        let nbs_a: Vec<usize> = self.end_touch6[ea][free_ef_a]
                             .iter()
-                            .map(|&(nb, d, _, _, _)| (nb, d))
+                            .map(|&(nb, _, _)| nb)
                             .collect();
-                        for (nb, d) in nbs_a {
-                            if d > 8.0 || nb <= ea || used_b2.contains(&nb) || self.mz[nb] <= z {
+                        for nb in nbs_a {
+                            if nb <= ea || used_b2.contains(&nb) || self.mz[nb] <= z {
                                 continue;
                             }
                             let Some((_, vis_nbs_b)) = stub_map.get(&nb) else {
@@ -1755,13 +1755,16 @@ impl Solver {
                     .collect();
                 let flicker_wins = self.find_flicker_windows_in(&vis_z_set);
                 for win_segs in flicker_wins {
-                    let mut counts: FxHashMap<u32, usize> = FxHashMap::default();
-                    for &s in &win_segs {
-                        *counts.entry(self.style_keys[s]).or_insert(0) += 1;
+                    let mut counts: FxHashMap<u32, (usize, usize)> = FxHashMap::default();
+                    for (pos, &s) in win_segs.iter().enumerate() {
+                        counts
+                            .entry(self.style_keys[s])
+                            .and_modify(|e| e.0 += 1)
+                            .or_insert((1, pos));
                     }
                     let dom_style = counts
                         .into_iter()
-                        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                        .max_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| b.1 .1.cmp(&a.1 .1)))
                         .map(|(sk, _)| sk)
                         .unwrap();
 

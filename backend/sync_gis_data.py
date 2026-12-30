@@ -1437,7 +1437,7 @@ def normalize_denver_park_trail(feature):
     width_ft = _parse_int_safe(properties.get("WIDTH_FT"), 0)
     if type_class in {"right of way walk", "access/ramp"} and width_ft < 8:
         return None
-    if type_class not in {"regional", "neighborhood", "park circulation", "minor trail", "minor", "mountain", "right of way walk", ""}:
+    if type_class not in {"regional", "neighborhood", "park circulation", "minor trail", "minor", "mountain", "right of way walk", "access/ramp", ""}:
         return None
 
     surface = str(properties.get("SURFACE_TYPE") or "").strip()

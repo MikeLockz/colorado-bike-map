@@ -93,6 +93,152 @@ struct NamedPathSeg {
     name_idx: u32,
 }
 
+fn format_bike_route_label_rust(raw: &str) -> Option<String> {
+    let cleaned: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let low = cleaned.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "<null>"
+            | "null"
+            | "none"
+            | "nil"
+            | "n/a"
+            | "na"
+            | "not applicable"
+            | "unknown"
+            | "unnamed"
+            | "unnamed path"
+            | "unnamed trail"
+            | "unnamed street"
+            | "unnamed route"
+            | "unnamed road"
+            | "tbd"
+            | "todo"
+            | "test"
+            | "temp"
+            | "do not add"
+            | "do not add to sea"
+            | "no name"
+            | "noname"
+            | "other"
+            | "misc"
+            | "error"
+            | "undefined"
+            | "nan"
+            | "-"
+            | "--"
+            | "?"
+            | "???"
+            | "path"
+            | "trail"
+            | "bike path"
+            | "bike trail"
+            | "bikeway"
+            | "bike lane"
+            | "multi-use path"
+            | "multi use path"
+            | "shared use path"
+            | "shared-use path"
+            | "sidewalk"
+            | "connector"
+            | "spur"
+            | "access"
+            | "local trail"
+            | "regional trail"
+            | "neighborhood trail"
+            | "park trail"
+            | "greenway"
+            | "cotrex trail"
+            | "connecting sidewalk"
+            | "rt12"
+            | "equestrian"
+            | "golf cart path"
+            | "field"
+    ) {
+        return None;
+    }
+    if cleaned.contains('\u{fffd}')
+        || cleaned.contains("??")
+        || cleaned
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | '{' | '}' | '[' | ']' | '|' | '\\'))
+        || cleaned
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '_' | '-' | '#' | '.' | '/' | ' '))
+    {
+        return None;
+    }
+    if low.starts_with("unnamed ")
+        || low.starts_with("not applicable")
+        || low.starts_with("do not add")
+        || low.starts_with("n/a ")
+        || low.starts_with("null ")
+        || low.starts_with("none ")
+    {
+        return None;
+    }
+    if (low.ends_with(" multi-use path")
+        || low.ends_with(" soft surface trail")
+        || low.ends_with(" bike lane"))
+        && [
+            "broomfield ",
+            "boulder ",
+            "lafayette ",
+            "louisville ",
+            "westminster ",
+            "arvada ",
+            "superior ",
+            "erie ",
+            "jeffco ",
+            "denver ",
+            "lakewood ",
+            "wheat ridge ",
+            "adams county ",
+        ]
+        .iter()
+        .any(|p| low.starts_with(p))
+    {
+        return None;
+    }
+    if cleaned == cleaned.to_uppercase() {
+        let cap_word = |tok: &str| -> String {
+            match tok.to_ascii_lowercase().as_str() {
+                "us" => "US".to_string(),
+                "sh" => "SH".to_string(),
+                "co" => "CO".to_string(),
+                "lobo" => "LoBo".to_string(),
+                "nw" => "NW".to_string(),
+                "ne" => "NE".to_string(),
+                "sw" => "SW".to_string(),
+                "se" => "SE".to_string(),
+                other => {
+                    let mut chars = other.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
+                    }
+                }
+            }
+        };
+        let formatted = cleaned
+            .split(' ')
+            .map(|tok| {
+                if tok.contains('-') {
+                    tok.split('-').map(cap_word).collect::<Vec<_>>().join("-")
+                } else {
+                    cap_word(tok)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(formatted);
+    }
+    Some(cleaned)
+}
+
 fn cell_of(lat: f64, lon: f64, cell_size: f64) -> (i32, i32) {
     (
         (lat / cell_size).floor() as i32,
@@ -358,57 +504,59 @@ impl OsmDisplayIndex {
                         let has_crossing = tag_str(&el.tags, "crossing").is_some();
                         if !matches!(footway.as_str(), "crossing" | "sidewalk") && !has_crossing {
                             if let Some(raw_name) = tag_str(&el.tags, "name") {
-                                let name_idx = *path_name_intern
-                                    .entry(raw_name.to_string())
-                                    .or_insert_with(|| {
-                                        let id = idx.path_names.len() as u32;
-                                        idx.path_names.push(raw_name.to_string());
-                                        id
-                                    });
-                                let coords: Vec<(f64, f64)> = el
-                                    .nodes
-                                    .iter()
-                                    .filter_map(|nid| nodes.get(nid).copied())
-                                    .collect();
-                                for pair in coords.windows(2) {
-                                    let (lon1, lat1) = pair[0];
-                                    let (lon2, lat2) = pair[1];
-                                    let cos_lat = ((lat1 + lat2) * 0.5).to_radians().cos();
-                                    let dx = (lon2 - lon1) * 111_320.0 * cos_lat;
-                                    let dy = (lat2 - lat1) * 110_540.0;
-                                    let dist = dx.hypot(dy);
-                                    if dist < 1e-3 {
-                                        continue;
-                                    }
-                                    let seg_idx = idx.path_segs.len() as u32;
-                                    idx.path_segs.push(NamedPathSeg {
-                                        lat1,
-                                        lon1,
-                                        lat2,
-                                        lon2,
-                                        tx: dx / dist,
-                                        ty: dy / dist,
-                                        name_idx,
-                                    });
-                                    let c1 = cell_of(
-                                        lat1.min(lat2),
-                                        lon1.min(lon2),
-                                        idx.path_cell_size,
-                                    );
-                                    let c2 = cell_of(
-                                        lat1.max(lat2),
-                                        lon1.max(lon2),
-                                        idx.path_cell_size,
-                                    );
-                                    if (c2.0 - c1.0) > 25 || (c2.1 - c1.1) > 25 {
-                                        continue;
-                                    }
-                                    for cx in c1.0..=c2.0 {
-                                        for cy in c1.1..=c2.1 {
-                                            idx.path_grid
-                                                .entry((cx, cy))
-                                                .or_default()
-                                                .push(seg_idx);
+                                if let Some(norm_name) = format_bike_route_label_rust(raw_name) {
+                                    let name_idx = *path_name_intern
+                                        .entry(norm_name.clone())
+                                        .or_insert_with(|| {
+                                            let id = idx.path_names.len() as u32;
+                                            idx.path_names.push(norm_name);
+                                            id
+                                        });
+                                    let coords: Vec<(f64, f64)> = el
+                                        .nodes
+                                        .iter()
+                                        .filter_map(|nid| nodes.get(nid).copied())
+                                        .collect();
+                                    for pair in coords.windows(2) {
+                                        let (lon1, lat1) = pair[0];
+                                        let (lon2, lat2) = pair[1];
+                                        let cos_lat = ((lat1 + lat2) * 0.5).to_radians().cos();
+                                        let dx = (lon2 - lon1) * 111_320.0 * cos_lat;
+                                        let dy = (lat2 - lat1) * 110_540.0;
+                                        let dist = dx.hypot(dy);
+                                        if dist < 1e-3 {
+                                            continue;
+                                        }
+                                        let seg_idx = idx.path_segs.len() as u32;
+                                        idx.path_segs.push(NamedPathSeg {
+                                            lat1,
+                                            lon1,
+                                            lat2,
+                                            lon2,
+                                            tx: dx / dist,
+                                            ty: dy / dist,
+                                            name_idx,
+                                        });
+                                        let c1 = cell_of(
+                                            lat1.min(lat2),
+                                            lon1.min(lon2),
+                                            idx.path_cell_size,
+                                        );
+                                        let c2 = cell_of(
+                                            lat1.max(lat2),
+                                            lon1.max(lon2),
+                                            idx.path_cell_size,
+                                        );
+                                        if (c2.0 - c1.0) > 25 || (c2.1 - c1.1) > 25 {
+                                            continue;
+                                        }
+                                        for cx in c1.0..=c2.0 {
+                                            for cy in c1.1..=c2.1 {
+                                                idx.path_grid
+                                                    .entry((cx, cy))
+                                                    .or_default()
+                                                    .push(seg_idx);
+                                            }
                                         }
                                     }
                                 }
@@ -621,8 +769,9 @@ impl OsmDisplayIndex {
         let n = coords.len();
         let mut step_idxs = [0usize, n / 4, n / 2, (3 * n) / 4, n.saturating_sub(2)];
         step_idxs.sort_unstable();
-        let mut counts: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut counts: FxHashMap<u32, (u32, usize)> = FxHashMap::default();
         let mut prev_idx: Option<usize> = None;
+        let mut sample_ord: usize = 0;
 
         for i in step_idxs {
             if prev_idx == Some(i) || i + 1 >= n {
@@ -667,13 +816,18 @@ impl OsmDisplayIndex {
                 }
             }
             if let Some(ni) = best_name_idx {
-                *counts.entry(ni).or_insert(0) += 1;
+                let ord = sample_ord;
+                sample_ord += 1;
+                counts
+                    .entry(ni)
+                    .and_modify(|e| e.0 += 1)
+                    .or_insert((1, ord));
             }
         }
 
         counts
             .into_iter()
-            .max_by_key(|&(_ni, cnt)| cnt)
+            .max_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| b.1 .1.cmp(&a.1 .1)))
             .map(|(ni, _)| self.path_names[ni as usize].clone())
     }
 }
