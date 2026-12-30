@@ -695,8 +695,14 @@ def _smooth_optional_series(
     return smoothed
 
 
-def _lane_width_from_available_space(d_avail: float) -> float:
+def _lane_width_from_available_space(
+    d_avail: float,
+    *,
+    has_parking: bool | None = None,
+) -> float:
     """Compute active travel-lane width from available pavement width to curb (parking-aware)."""
+    if has_parking is False:
+        return max(_SHARROW_MIN_LANE_WIDTH_M, min(4.20, d_avail - _SHARROW_CURB_GUTTER_M))
     if d_avail <= 3.55:
         return max(_SHARROW_MIN_LANE_WIDTH_M, min(_SHARROW_MAX_LANE_WIDTH_M, d_avail - _SHARROW_CURB_GUTTER_M))
     if d_avail < 5.05:
@@ -709,15 +715,17 @@ def _travel_lane_width_and_offset(
     *,
     inner_edge: float | None = None,
     outer_dash: float | None = None,
+    has_parking: bool | None = None,
 ) -> tuple[float, float]:
     """Compute (lane_width_m, centerline_offset_m) honoring road markings & curb width."""
     inner = inner_edge if inner_edge is not None else _SHARROW_CENTERLINE_INSET_M
+    max_w = 4.20 if has_parking is False else _SHARROW_MAX_LANE_WIDTH_M
     if outer_dash is not None and (outer_dash - inner) >= _SHARROW_MIN_LANE_WIDTH_M:
-        outer = min(outer_dash, inner + _SHARROW_MAX_LANE_WIDTH_M)
+        outer = min(outer_dash, inner + max_w)
     else:
         d_avail = max(_SHARROW_MIN_LANE_WIDTH_M + _SHARROW_CURB_GUTTER_M, d_curb_r - inner)
-        outer = inner + _lane_width_from_available_space(d_avail)
-    lane_w = max(_SHARROW_MIN_LANE_WIDTH_M, min(_SHARROW_MAX_LANE_WIDTH_M, outer - inner))
+        outer = inner + _lane_width_from_available_space(d_avail, has_parking=has_parking)
+    lane_w = max(_SHARROW_MIN_LANE_WIDTH_M, min(max_w, outer - inner))
     center_off = inner + 0.5 * lane_w
     return lane_w, center_off
 
@@ -781,6 +789,9 @@ def snap_polyline_to_travel_lane(
 
     snapped: list[list[float]] = []
     half_widths: list[float] = []
+    has_parking_r = props.get("has_parking_right")
+    if not isinstance(has_parking_r, bool):
+        has_parking_r = None
     for (px, py), (tx, ty), d_r, d_l, in_m, out_d in zip(pts, tangents, curb_r, curb_l, smooth_inner, smooth_outer):
         nx, ny = ty, -tx
         # On unmarked two-way streets where DRCOG pavement is asymmetric around the OSM way,
@@ -788,7 +799,9 @@ def snap_polyline_to_travel_lane(
         if in_m is None and used_pavement and used_l:
             virt_center = max(-1.8, min(1.8, 0.5 * (d_r - d_l)))
             in_m = virt_center + _SHARROW_CENTERLINE_INSET_M
-        lane_w, offset_m = _travel_lane_width_and_offset(d_r, inner_edge=in_m, outer_dash=out_d)
+        lane_w, offset_m = _travel_lane_width_and_offset(
+            d_r, inner_edge=in_m, outer_dash=out_d, has_parking=has_parking_r
+        )
         ox = px + nx * offset_m
         oy = py + ny * offset_m
         snapped.append([round(lon0 + ox / mx, 6), round(lat0 + oy / my, 6)])
@@ -853,18 +866,25 @@ def _measure_centered_sharrow_ribbon(
 
     out_coords: list[list[float]] = []
     half_widths: list[float] = []
+    has_parking_r = props.get("has_parking_right")
+    if not isinstance(has_parking_r, bool):
+        has_parking_r = None
     for (px, py), (tx, ty), d_l, d_r, left_edge in zip(pts, tangents, curb_l, curb_r, smooth_left_div):
         nx, ny = ty, -tx
         if left_edge is not None:
-            lane_w, center_off = _travel_lane_width_and_offset(d_r, inner_edge=left_edge)
+            lane_w, center_off = _travel_lane_width_and_offset(
+                d_r, inner_edge=left_edge, has_parking=has_parking_r
+            )
             ox = px + nx * center_off
             oy = py + ny * center_off
             out_coords.append([round(lon0 + ox / mx, 6), round(lat0 + oy / my, 6)])
             half_widths.append(0.5 * lane_w)
         else:
             total_w = d_l + d_r
-            if total_w <= 4.30:
-                lane_w = max(_SHARROW_MIN_LANE_WIDTH_M, min(_SHARROW_MAX_LANE_WIDTH_M, total_w - 2.0 * _SHARROW_CURB_GUTTER_M))
+            no_park_cap = 4.65 if has_parking_r is False else 4.30
+            max_single_w = 4.20 if has_parking_r is False else _SHARROW_MAX_LANE_WIDTH_M
+            if total_w <= no_park_cap:
+                lane_w = max(_SHARROW_MIN_LANE_WIDTH_M, min(max_single_w, total_w - 2.0 * _SHARROW_CURB_GUTTER_M))
                 shift = max(-1.2, min(1.2, 0.5 * (d_r - d_l))) if (used_r and used_l) else 0.0
             else:
                 clear_half = min(max(1.05, d_l - _SHARROW_CURB_GUTTER_M), max(1.05, d_r - _SHARROW_CURB_GUTTER_M))
@@ -1668,6 +1688,7 @@ def _taper_sharrows_into_lanes(
     *,
     taper_len_m: float = 7.0,
     max_step_m: float = 4.5,
+    max_curbward_step_m: float = 8.0,
 ) -> int:
     """Smoothly taper z15+ sharrow centerlines AND widths into collinear bike lanes at shared OSM nodes."""
     if not sharrow_records or not snapped_records:
@@ -1689,7 +1710,8 @@ def _taper_sharrows_into_lanes(
             srec["half_widths"] = shws
         slen = _polyline_length_m(sc)
 
-        # 1. Sharrow end -> bike lane start (e.g. SB 13th St full-lane sharrow -> interior cyan bike lane)
+        # 1. Sharrow end -> bike lane start (e.g. SB 13th St full-lane sharrow -> interior cyan bike lane,
+        #    or EB University Ave travel-lane sharrow -> curb-snapped bike lane across a parking bay).
         end_candidates = lane_starts.get(srec["orig_end_key"])
         if end_candidates and slen >= 4.0:
             ts = _end_tangent_unit(sc, at_start=False)
@@ -1697,6 +1719,7 @@ def _taper_sharrows_into_lanes(
                 mx, my = _meters_per_deg(float(sc[-1][1]))
                 best_target = None
                 best_target_hw = None
+                best_gap = 0.0
                 best_dot = 0.70
                 for lrec in end_candidates:
                     lc = lrec["feature"]["geometry"]["coordinates"]
@@ -1708,14 +1731,24 @@ def _taper_sharrows_into_lanes(
                     dot = ts[0] * tl[0] + ts[1] * tl[1]
                     if dot < best_dot:
                         continue
-                    gap = math.hypot((lc[0][0] - sc[-1][0]) * mx, (lc[0][1] - sc[-1][1]) * my)
+                    dx_m = (lc[0][0] - sc[-1][0]) * mx
+                    dy_m = (lc[0][1] - sc[-1][1]) * my
+                    gap = math.hypot(dx_m, dy_m)
+                    # Right-hand outward normal of ts=(tx, ty) is (ty, -tx).
+                    rightward_m = dx_m * ts[1] - dy_m * ts[0]
+                    eff_max_step = (
+                        max_curbward_step_m
+                        if (dot >= 0.85 and rightward_m >= -0.25)
+                        else max_step_m
+                    )
                     thw = _target_lane_half_width_m(lrec)
-                    if gap <= max_step_m and (gap >= 0.12 or abs(shws[-1] - thw) >= 0.10):
+                    if gap <= eff_max_step and (gap >= 0.12 or abs(shws[-1] - thw) >= 0.10):
                         best_dot = dot
                         best_target = lc[0]
                         best_target_hw = thw
+                        best_gap = gap
                 if best_target is not None and best_target_hw is not None:
-                    use_taper = min(taper_len_m, slen * 0.45)
+                    use_taper = min(max(taper_len_m, best_gap * 2.2), slen * 0.45)
                     trimmed, trim_hws = _slice_trim_end_with_widths(sc, shws, use_taper, from_end=True)
                     if len(trimmed) >= 2:
                         curve, curve_hws = _hermite_s_curve_with_widths(
@@ -1736,6 +1769,7 @@ def _taper_sharrows_into_lanes(
                 mx, my = _meters_per_deg(float(sc[0][1]))
                 best_target = None
                 best_target_hw = None
+                best_gap = 0.0
                 best_dot = 0.70
                 for lrec in start_candidates:
                     lc = lrec["feature"]["geometry"]["coordinates"]
@@ -1747,14 +1781,23 @@ def _taper_sharrows_into_lanes(
                     dot = ts[0] * tl[0] + ts[1] * tl[1]
                     if dot < best_dot:
                         continue
-                    gap = math.hypot((lc[-1][0] - sc[0][0]) * mx, (lc[-1][1] - sc[0][1]) * my)
+                    dx_m = (lc[-1][0] - sc[0][0]) * mx
+                    dy_m = (lc[-1][1] - sc[0][1]) * my
+                    gap = math.hypot(dx_m, dy_m)
+                    rightward_m = dx_m * ts[1] - dy_m * ts[0]
+                    eff_max_step = (
+                        max_curbward_step_m
+                        if (dot >= 0.85 and rightward_m >= -0.25)
+                        else max_step_m
+                    )
                     thw = _target_lane_half_width_m(lrec)
-                    if gap <= max_step_m and (gap >= 0.12 or abs(shws[0] - thw) >= 0.10):
+                    if gap <= eff_max_step and (gap >= 0.12 or abs(shws[0] - thw) >= 0.10):
                         best_dot = dot
                         best_target = lc[-1]
                         best_target_hw = thw
+                        best_gap = gap
                 if best_target is not None and best_target_hw is not None:
-                    use_taper = min(taper_len_m, slen * 0.45)
+                    use_taper = min(max(taper_len_m, best_gap * 2.2), slen * 0.45)
                     trimmed, trim_hws = _slice_trim_end_with_widths(sc, shws, use_taper, from_end=False)
                     if len(trimmed) >= 2:
                         curve, curve_hws = _hermite_s_curve_with_widths(
@@ -2201,9 +2244,20 @@ def prepare_curb_snapped_bike_features(
                         "chain_key": s_chain_key,
                     })
                 if emit_rev:
+                    rev_props = dict(props)
+                    p_r = rev_props.get("has_parking_right")
+                    p_l = rev_props.get("has_parking_left")
+                    if p_l is not None:
+                        rev_props["has_parking_right"] = p_l
+                    else:
+                        rev_props.pop("has_parking_right", None)
+                    if p_r is not None:
+                        rev_props["has_parking_left"] = p_r
+                    else:
+                        rev_props.pop("has_parking_left", None)
                     sharrow_pieces.append({
                         "coords": [list(pt[:2]) for pt in reversed(line)],
-                        "props": dict(props),
+                        "props": rev_props,
                         "tip": dict(tip),
                         "orig_minzoom": orig_minzoom,
                         "chain_key": s_chain_key,

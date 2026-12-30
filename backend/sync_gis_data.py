@@ -640,9 +640,24 @@ def normalize_boulder_county_trail(feature, source_layer):
         or ""
     ).strip().lower()
 
+    soft_surface_keywords = (
+        "crusher",
+        "natural",
+        "dirt",
+        "gravel",
+        "road base",
+        "aggregate",
+        "wood",
+        "unpaved",
+        "soil",
+        "native",
+    )
     if "sidewalk" in raw_type:
         facility_type = "Sidewalk"
         comfort = "hard_surface"
+    elif any(k in surface for k in soft_surface_keywords):
+        facility_type = "Soft Surface Trail"
+        comfort = "soft_surface"
     elif any(k in surface for k in ("concrete", "asphalt", "paved")) or "multi-use" in raw_type or "bikeway" in raw_type:
         facility_type = "Multi-Use Path"
         comfort = "hard_surface"

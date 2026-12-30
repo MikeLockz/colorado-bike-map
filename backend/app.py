@@ -4828,7 +4828,11 @@ def _harmonize_seam_bridge_subtypes(items, max_bridge_len_m=250.0, snap_m=7.5):
     return items
 
 
-def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
+def _deduplicate_bike_route_candidates(
+    candidates,
+    city_sidewalk_grid,
+    city_onstreet_connector_grid=None,
+):
     """Suppress lower-priority overlapping GIS segments while preserving unique coverage and curves."""
     candidates = _deduplicate_exact_bike_route_candidates(candidates)
     onstreet_grid = _BikeRouteSpatialGrid()
@@ -4947,6 +4951,26 @@ def _deduplicate_bike_route_candidates(candidates, city_sidewalk_grid):
                     if onstreet_grid.cells
                     else [line]
                 )
+            # Suppress lower-priority county/regional on-street lanes where City GIS explicitly
+            # marks the intersection approach as a Connector (e.g. University Ave approaching 6th St).
+            if (
+                cat_rank == 1
+                and tier > 10
+                and surviving
+                and city_onstreet_connector_grid is not None
+                and city_onstreet_connector_grid.cells
+            ):
+                filtered = []
+                for seg in surviving:
+                    filtered.extend(
+                        _clip_line_against_grid(
+                            seg,
+                            city_onstreet_connector_grid,
+                            BIKE_ROUTE_DEDUPE_ONSTREET_RADIUS_M,
+                            min_alignment=BIKE_ROUTE_DEDUPE_PATHS_MIN_ALIGNMENT,
+                        )
+                    )
+                surviving = filtered
             for seg in surviving:
                 norm_seg = _normalize_bike_route_line(seg)
                 if not norm_seg:
@@ -5048,6 +5072,7 @@ def build_bike_routes_geojson(
     config = get_region_config(region_id)
     candidates = []
     city_sidewalk_grid = _BikeRouteSpatialGrid()
+    city_onstreet_connector_grid = _BikeRouteSpatialGrid()
     named_trail_grid = _NamedTrailSpatialGrid()
 
     # 1. Process bike stress data (on-street network + official enhanced crossings & connectors)
@@ -5123,6 +5148,8 @@ def build_bike_routes_geojson(
                 for line in bike_route_geometry_paths(geom):
                     norm_line = _normalize_bike_route_line(line)
                     if norm_line:
+                        if priority <= 10 and is_connector_stress:
+                            city_onstreet_connector_grid.add_line(norm_line)
                         candidates.append({
                             "eff_priority": eff_priority,
                             "category": category,
@@ -5197,10 +5224,31 @@ def build_bike_routes_geojson(
                     path_subtype = "sidepath"
                     eff_priority = priority
                 else:
-                    eff_fac_type = fac_type
-                    category = bike_route_display_category(fac_type)
+                    source_layer = str(props.get("SOURCE_LAYER") or "").strip()
+                    source_surface = str(props.get("SOURCE_SURFACE_TYPE") or "").strip().lower()
+                    soft_surface_tokens = (
+                        "crusher",
+                        "natural",
+                        "dirt",
+                        "gravel",
+                        "road base",
+                        "aggregate",
+                        "wood",
+                        "unpaved",
+                        "soil",
+                        "native",
+                    )
+                    if (
+                        fac_type == "Multi-Use Path"
+                        and source_surface
+                        and any(tok in source_surface for tok in soft_surface_tokens)
+                    ):
+                        eff_fac_type = "Soft Surface Trail"
+                    else:
+                        eff_fac_type = fac_type
+                    category = bike_route_display_category(eff_fac_type)
                     if category == "paths":
-                        if fac_type == "Soft Surface Trail":
+                        if eff_fac_type == "Soft Surface Trail":
                             path_subtype = "soft"
                         elif source_class == "sidepath":
                             path_subtype = "sidepath"
@@ -5219,9 +5267,18 @@ def build_bike_routes_geojson(
                         else:
                             eff_priority = priority
                     else:
-                        # Clear agency authority hierarchy: local city (10) > county (20) > DRCOG (30) > COTREX (40)
+                        # Clear agency authority hierarchy: local city (10) > county surveyed trails (18)
+                        # > county BikeLinksWeb (22) > DRCOG (30) > COTREX (40)
                         if source_region == "cotrex":
                             eff_priority = max(priority, 40)
+                        elif source_region == "boulder_county" and source_layer in (
+                            "PW_Multimodal_Trails",
+                            "POS_RegionalTrails",
+                            "POS_Trails",
+                        ):
+                            eff_priority = 18
+                        elif source_region == "boulder_county" and source_layer == "BikeLinksWeb":
+                            eff_priority = 22
                         else:
                             eff_priority = priority
 
@@ -5280,23 +5337,28 @@ def build_bike_routes_geojson(
     deduped = _deduplicate_bike_route_candidates(
         candidates,
         city_sidewalk_grid,
+        city_onstreet_connector_grid=city_onstreet_connector_grid,
     )
 
-    # Enrich unnamed/generic surviving paths with overlapping DRCOG/County trail names & featured status
+    # Enrich unnamed/generic surviving paths with overlapping DRCOG/County trail names & featured status,
+    # and also promote locally-aliased segments (e.g. POS_Trails "Boulder Canyon") that co-run with
+    # a featured signature corridor (e.g. DRCOG "BOULDER CREEK PATH").
     if named_trail_grid.cells:
         for item in deduped:
             if item["category"] != "paths":
                 continue
-            if item["label_name"]:
+            has_label = bool(item["label_name"])
+            has_featured = bool(item["featured_route"])
+            if has_label and has_featured:
                 continue
             enriched_label, enriched_featured = named_trail_grid.lookup_line(item["line"])
-            if enriched_featured:
+            if enriched_featured and not has_featured:
                 item["featured_route"] = enriched_featured["slug"]
                 item["featured_tier"] = enriched_featured["tier"]
                 item["featured_color"] = enriched_featured["color"]
                 item["label_name"] = enriched_featured["label"]
                 item["name"] = enriched_featured["label"]
-            elif enriched_label:
+            elif enriched_label and not has_label:
                 item["label_name"] = enriched_label
                 item["name"] = enriched_label
 
