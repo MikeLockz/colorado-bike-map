@@ -1867,6 +1867,29 @@ class OsmConflationTests(unittest.TestCase):
         par_snapped = [f for f in out_par if f["properties"].get("curb_snapped")]
         self.assertEqual(len(par_snapped), 1, "Parallel midblock crosswalks must NOT create a false intersection throat")
 
+        # L-shaped 2-crosswalk T-intersection (North + West crosswalks, like W 136th Ave & Aspen St)
+        # must complete its 4th (SE) corner so the far-side eastbound lane is clipped across the full box.
+        l_markings = [
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "aerial_source": "test", "intersection_id": "t_l", "width_m": 2.5}, "geometry": {"type": "LineString", "coordinates": [_ll(-6, 8), _ll(8, 8)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "aerial_source": "test", "intersection_id": "t_l", "width_m": 3.0}, "geometry": {"type": "LineString", "coordinates": [_ll(-10, 5), _ll(-10, -7)]}},
+        ]
+        eb_south_lane = {
+            "type": "Feature",
+            "properties": {"route_category": "lanes", "onroad_subtype": "lane", "lane_side": "right", "bike_tier": 3, "is_oneway": False, "road_class": "major"},
+            "geometry": {"type": "LineString", "coordinates": [_ll(-50, 0), _ll(50, 0)]},
+            "tippecanoe": {"minzoom": 15},
+        }
+        out_l, _ = prepare_curb_snapped_bike_features([eb_south_lane], [], marking_features=l_markings)
+        l_snapped = [f for f in out_l if f["properties"].get("curb_snapped")]
+        self.assertEqual(len(l_snapped), 2, "L-shaped T-intersection must clip far-side eastbound lane into 2 clean legs")
+        l_xs = sorted(
+            (min((pt[0] - LON0) * M_PER_DEG_LON for pt in f["geometry"]["coordinates"]),
+             max((pt[0] - LON0) * M_PER_DEG_LON for pt in f["geometry"]["coordinates"]))
+            for f in l_snapped
+        )
+        self.assertLessEqual(l_xs[0][1], -11.0, f"West EB leg poked into L-throat: {l_xs}")
+        self.assertGreaterEqual(l_xs[1][0], 8.5, f"East EB leg started inside L-throat: {l_xs}")
+
         # Unconflated non-curb-snapped stub inside a bike-throat intersection must be removed completely
         markings_bike = markings_plain + [
             {"type": "Feature", "properties": {"mark_kind": "bike_crosswalk", "aerial_source": "test", "intersection_id": "p1", "width_m": 1.6}, "geometry": {"type": "LineString", "coordinates": [_ll(2, -7), _ll(2, 7)]}},
