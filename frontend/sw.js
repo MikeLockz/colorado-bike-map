@@ -59,22 +59,31 @@ async function cacheFirstImmutable(request, cacheName) {
     return response;
 }
 
-async function networkFirst(request, cacheName) {
+async function networkFirst(request, cacheName, timeoutMs = 4000) {
     const cache = await caches.open(cacheName);
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
-        const response = await fetch(request);
-        if (response && (response.status === 200 || response.status === 204)) {
+        const fetchOpts = { cache: "no-cache" };
+        if (controller) fetchOpts.signal = controller.signal;
+        const response = await fetch(request, fetchOpts);
+        if (response && response.status === 200) {
             try {
                 await cache.put(request, response.clone());
             } catch (_) {
                 // Ignore quota errors
             }
+            return response;
         }
+        const cached = await cache.match(request);
+        if (cached) return cached;
         return response;
     } catch (err) {
         const cached = await cache.match(request);
         if (cached) return cached;
         throw err;
+    } finally {
+        if (timer) clearTimeout(timer);
     }
 }
 
