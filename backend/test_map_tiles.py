@@ -299,18 +299,19 @@ class MapTilesEndpointTests(unittest.TestCase):
         }
         expected_fixed_colors_by_theme = {
             "dark": {
+                "bike-routes-paths": "#2dd4bf",
                 "bike-routes-protected": "#818cf8",
                 "bike-routes-protected-opposite": "#818cf8",
                 "bike-routes-connectors": "#94a3b8",
             },
             "daylight": {
+                "bike-routes-paths": "#0d9488",
                 "bike-routes-protected": "#4f46e5",
                 "bike-routes-protected-opposite": "#4f46e5",
                 "bike-routes-connectors": "#475569",
             },
         }
         tier_driven_layers = {
-            "bike-routes-paths",
             "bike-routes-lanes",
             "bike-routes-lanes-opposite",
             "bike-routes-sidepaths",
@@ -471,6 +472,12 @@ class MapTilesEndpointTests(unittest.TestCase):
             self.assertIn("line-dasharray", sidepaths_layer["paint"])
             self.assertNotIn("line-dasharray", paths_layer["paint"])
             self.assertNotIn("line-dasharray", lanes_layer["paint"])
+            # Paved multi-use paths use one solid teal color & full opacity at z14.5+ (no multi-shade overlap dots)
+            self.assertIsInstance(paths_layer["paint"]["line-color"], str)
+            path_op = paths_layer["paint"]["line-opacity"]
+            self.assertEqual(path_op[-2:], [14.5, 1.0])
+            featured_layer = layers[layer_ids.index("bike-routes-featured")]
+            self.assertEqual(featured_layer["paint"]["line-opacity"], 1.0)
             # Prevent duplicate road-name labels on z15+ curb-snapped bike lanes
             bike_lbl = layers[layer_ids.index("bike-routes-labels")]
             self.assertIn(["!=", ["get", "curb_snapped"], True], bike_lbl["filter"])
@@ -2140,10 +2147,10 @@ class RawGisNormalizationTests(unittest.TestCase):
             "bike-routes-lanes-opposite": 1.55,
             "bike-routes-protected": 1.85,
             "bike-routes-protected-opposite": 1.85,
-            "bike-routes-paths": 3.0,
+            "bike-routes-paths": 2.2,
             "bike-routes-sidepaths": 0.85,
             "bike-routes-soft-trails": 1.0,
-            "bike-routes-featured": 3.2,
+            "bike-routes-featured": 2.4,
             "road-markings-crosswalk": 2.5,
             "road-markings-bike-crosswalk": 1.6,
         }

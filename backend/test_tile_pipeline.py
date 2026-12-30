@@ -1186,8 +1186,12 @@ class OsmConflationTests(unittest.TestCase):
         # Precedence: explicit width_m > width_ft > OSM width > MUTCD/NACTO default, with clamping
         self.assertEqual(resolve_bike_route_width_m({"route_category": "lanes"}), 1.55)
         self.assertEqual(resolve_bike_route_width_m({"route_category": "protected"}), 1.85)
-        self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "paved"}), 3.0)
+        self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "paved"}), 2.2)
         self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "sidepath"}), 0.85)
+        self.assertEqual(
+            resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "sidepath", "featured_route": "broomfield_trail"}),
+            2.2,
+        )
         self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "path_subtype": "soft"}), 1.0)
         self.assertEqual(resolve_bike_route_width_m({"route_category": "paths", "width_ft": 8.0}), 2.44)
         self.assertEqual(resolve_bike_route_width_m({"route_category": "lanes", "width_m": 2.1, "width_ft": 5.0}), 2.1)
@@ -1832,9 +1836,36 @@ class OsmConflationTests(unittest.TestCase):
         self.assertEqual(len(ew_lanes), 1)
         ew_min_x = min((pt[0] - LON0) * M_PER_DEG_LON for pt in ew_lanes[0]["geometry"]["coordinates"])
         self.assertGreaterEqual(ew_min_x, 9.0, f"Terminating bike lane poked into intersection: min_x={ew_min_x}")
-        # N-S through-lane stayed unbroken (1 continuous piece spanning y=-50..+50)
-        ns_lanes = [f for f in snapped if abs(f["geometry"]["coordinates"][-1][1] - f["geometry"]["coordinates"][0][1]) > 0.0005]
-        self.assertEqual(len(ns_lanes), 1)
+        # N-S through-lane is ALSO clipped cleanly outside the 4-crosswalk throat (2 pieces: y <= -9 m and y >= +9 m)
+        ns_lanes = [f for f in snapped if abs(f["geometry"]["coordinates"][-1][1] - f["geometry"]["coordinates"][0][1]) > 0.0002]
+        self.assertEqual(len(ns_lanes), 2)
+        ns_ys = sorted(
+            (min((pt[1] - LAT0) * M_PER_DEG_LAT for pt in f["geometry"]["coordinates"]),
+             max((pt[1] - LAT0) * M_PER_DEG_LAT for pt in f["geometry"]["coordinates"]))
+            for f in ns_lanes
+        )
+        self.assertLessEqual(ns_ys[0][1], -9.0, f"South NS leg poked into throat: {ns_ys}")
+        self.assertGreaterEqual(ns_ys[1][0], 9.0, f"North NS leg poked into throat: {ns_ys}")
+
+        # Clustered non-aerial OSM crosswalks (>=2 angled legs >=8m with >=1 leg >=12m) also clip lanes cleanly,
+        # while parallel midblock crosswalks do NOT form a false throat.
+        osm_4way = [
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "width_m": 2.5}, "geometry": {"type": "LineString", "coordinates": [_ll(-7, -10), _ll(7, -10)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "width_m": 2.5}, "geometry": {"type": "LineString", "coordinates": [_ll(-7, 10), _ll(7, 10)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "width_m": 2.5}, "geometry": {"type": "LineString", "coordinates": [_ll(-10, -7), _ll(-10, 7)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "width_m": 2.5}, "geometry": {"type": "LineString", "coordinates": [_ll(10, -7), _ll(10, 7)]}},
+        ]
+        out_osm, _ = prepare_curb_snapped_bike_features([ns_through_lane], [], marking_features=osm_4way)
+        osm_snapped = [f for f in out_osm if f["properties"].get("curb_snapped")]
+        self.assertEqual(len(osm_snapped), 2, "OSM 4-way major crosswalk throat must clip continuous through-lane")
+
+        osm_parallel = [
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "width_m": 2.5}, "geometry": {"type": "LineString", "coordinates": [_ll(-7, -4), _ll(7, -4)]}},
+            {"type": "Feature", "properties": {"mark_kind": "crosswalk", "width_m": 2.5}, "geometry": {"type": "LineString", "coordinates": [_ll(-7, 4), _ll(7, 4)]}},
+        ]
+        out_par, _ = prepare_curb_snapped_bike_features([ns_through_lane], [], marking_features=osm_parallel)
+        par_snapped = [f for f in out_par if f["properties"].get("curb_snapped")]
+        self.assertEqual(len(par_snapped), 1, "Parallel midblock crosswalks must NOT create a false intersection throat")
 
         # Unconflated non-curb-snapped stub inside a bike-throat intersection must be removed completely
         markings_bike = markings_plain + [
