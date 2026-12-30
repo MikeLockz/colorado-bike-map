@@ -11,7 +11,9 @@
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 
@@ -39,16 +41,141 @@ pub struct PavementCurbIndex {
 }
 
 #[derive(Deserialize)]
-struct PavementFeatureCollection {
-    #[serde(default)]
-    features: Vec<RawPavementFeature>,
-}
-
-#[derive(Deserialize)]
 struct RawPavementFeature {
     #[serde(default)]
     properties: RawPavementProps,
     geometry: Option<RawPavementGeom>,
+}
+
+/// Stream each feature from a GeoJSON FeatureCollection file one-by-one via a `SeqAccess`
+/// visitor without materializing a `Vec<RawPavementFeature>` DOM in memory.
+fn stream_pavement_features<F>(path: &str, mut on_feature: F) -> Result<(), String>
+where
+    F: FnMut(RawPavementFeature) -> Result<(), String>,
+{
+    let file = File::open(path).map_err(|e| format!("Failed to open {}: {}", path, e))?;
+    let reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut de = serde_json::Deserializer::from_reader(reader);
+
+    struct FeatureSeqSeed<'a, F> {
+        on_feature: &'a mut F,
+        cb_error: &'a mut Option<String>,
+    }
+
+    impl<'de, 'a, F> DeserializeSeed<'de> for FeatureSeqSeed<'a, F>
+    where
+        F: FnMut(RawPavementFeature) -> Result<(), String>,
+    {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct SeqVisitor<'a, F> {
+                on_feature: &'a mut F,
+                cb_error: &'a mut Option<String>,
+            }
+
+            impl<'de, 'a, F> Visitor<'de> for SeqVisitor<'a, F>
+            where
+                F: FnMut(RawPavementFeature) -> Result<(), String>,
+            {
+                type Value = ();
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a GeoJSON features array")
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: SeqAccess<'de>,
+                {
+                    while let Some(feat) = seq.next_element::<RawPavementFeature>()? {
+                        if self.cb_error.is_none() {
+                            if let Err(err) = (self.on_feature)(feat) {
+                                *self.cb_error = Some(err);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+
+            deserializer.deserialize_seq(SeqVisitor {
+                on_feature: self.on_feature,
+                cb_error: self.cb_error,
+            })
+        }
+    }
+
+    struct FcRootSeed<'a, F> {
+        on_feature: &'a mut F,
+        cb_error: &'a mut Option<String>,
+    }
+
+    impl<'de, 'a, F> DeserializeSeed<'de> for FcRootSeed<'a, F>
+    where
+        F: FnMut(RawPavementFeature) -> Result<(), String>,
+    {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct RootVisitor<'a, F> {
+                on_feature: &'a mut F,
+                cb_error: &'a mut Option<String>,
+            }
+
+            impl<'de, 'a, F> Visitor<'de> for RootVisitor<'a, F>
+            where
+                F: FnMut(RawPavementFeature) -> Result<(), String>,
+            {
+                type Value = ();
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a GeoJSON FeatureCollection object")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "features" {
+                            map.next_value_seed(FeatureSeqSeed {
+                                on_feature: self.on_feature,
+                                cb_error: self.cb_error,
+                            })?;
+                        } else {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+
+            deserializer.deserialize_map(RootVisitor {
+                on_feature: self.on_feature,
+                cb_error: self.cb_error,
+            })
+        }
+    }
+
+    let mut cb_error: Option<String> = None;
+    FcRootSeed {
+        on_feature: &mut on_feature,
+        cb_error: &mut cb_error,
+    }
+    .deserialize(&mut de)
+    .map_err(|e| format!("Failed to parse {}: {}", path, e))?;
+
+    if let Some(err) = cb_error {
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]
@@ -201,26 +328,21 @@ impl PavementCurbIndex {
     }
 
     pub fn from_pavement_file(path: &str) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("Failed to open {}: {}", path, e))?;
-        let reader = BufReader::with_capacity(1024 * 1024, file);
-        let fc: PavementFeatureCollection = serde_json::from_reader(reader)
-            .map_err(|e| format!("Failed to parse {}: {}", path, e))?;
-
         let mut raw_segs: Vec<(CurbSeg, ((i64, i64), (i64, i64)))> = Vec::new();
         let mut edge_poly_state: FxHashMap<((i64, i64), (i64, i64)), i32> = FxHashMap::default();
         let mut road_raw: Vec<(CurbSeg, ((i64, i64), (i64, i64)))> = Vec::new();
         let mut road_edge_poly_state: FxHashMap<((i64, i64), (i64, i64)), i32> = FxHashMap::default();
         let mut polygon_count: usize = 0;
 
-        for feat in &fc.features {
+        stream_pavement_features(path, |feat| {
             let Some(pave_kind) = normalize_pave_kind(&feat.properties) else {
-                continue;
+                return Ok(());
             };
             let Some(ref geom) = feat.geometry else {
-                continue;
+                return Ok(());
             };
             if matches!(geom, RawPavementGeom::Other) {
-                continue;
+                return Ok(());
             }
             let poly_idx = polygon_count as i32;
             polygon_count += 1;
@@ -292,7 +414,8 @@ impl PavementCurbIndex {
                 }
                 RawPavementGeom::Other => {}
             }
-        }
+            Ok(())
+        })?;
 
         Ok(Self::finalize(
             raw_segs,
@@ -768,12 +891,6 @@ pub fn write_pavement_geojson_from_file(
     min_zoom: u8,
     max_zoom: u8,
 ) -> Result<usize, String> {
-    let file =
-        File::open(pavement_path).map_err(|e| format!("Failed to open {}: {}", pavement_path, e))?;
-    let reader = BufReader::with_capacity(1024 * 1024, file);
-    let fc: PavementFeatureCollection = serde_json::from_reader(reader)
-        .map_err(|e| format!("Failed to parse {}: {}", pavement_path, e))?;
-
     let out_file =
         File::create(out_path).map_err(|e| format!("Failed to create {}: {}", out_path, e))?;
     let mut w = BufWriter::with_capacity(1024 * 1024, out_file);
@@ -782,15 +899,15 @@ pub fn write_pavement_geojson_from_file(
         .map_err(|e| e.to_string())?;
 
     let mut count = 0usize;
-    for feat in &fc.features {
+    stream_pavement_features(pavement_path, |feat| {
         let Some(pave_kind) = normalize_pave_kind(&feat.properties) else {
-            continue;
+            return Ok(());
         };
         let Some(ref geom) = feat.geometry else {
-            continue;
+            return Ok(());
         };
         if matches!(geom, RawPavementGeom::Other) {
-            continue;
+            return Ok(());
         }
         if count > 0 {
             w.write_all(b",").map_err(|e| e.to_string())?;
@@ -818,7 +935,8 @@ pub fn write_pavement_geojson_from_file(
             RawPavementGeom::Other => unreachable!(),
         }
         count += 1;
-    }
+        Ok(())
+    })?;
 
     w.write_all(b"]}").map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())?;

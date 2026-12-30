@@ -46,6 +46,7 @@ OVERPASS_URLS = (
 )
 
 GEOFABRIK_COLORADO_PBF_URL = "https://download.geofabrik.de/north-america/us/colorado/colorado-latest.osm.pbf"
+UNIFIED_PBF_FILENAME = "front_range.osm.pbf"
 
 # Each tile maps to an output JSON file in backend/ and one or more (south, west, north, east) bboxes.
 OSM_TILES = {
@@ -331,6 +332,84 @@ def _run_osmium(args, mount_dirs):
     subprocess.run(cmd, check=True)
 
 
+def download_geofabrik_colorado_pbf(dest_path, url=GEOFABRIK_COLORADO_PBF_URL):
+    """Download Geofabrik Colorado .osm.pbf atomically to dest_path."""
+    dest_abs = os.path.abspath(dest_path)
+    os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "ColoradoBikeMap/1.0 (Geofabrik PBF Sync)"},
+    )
+    print(f"[OSM] Downloading {url} -> {dest_abs}...")
+    with tempfile.NamedTemporaryFile("wb", dir=os.path.dirname(dest_abs), delete=False, suffix=".pbf.tmp") as tmp:
+        tmp_path = tmp.name
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                shutil.copyfileobj(resp, tmp, length=1024 * 1024)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+    os.replace(tmp_path, dest_abs)
+    os.chmod(dest_abs, 0o644)
+    size_mb = os.path.getsize(dest_abs) / (1024 * 1024)
+    print(f"[OSM] Downloaded {os.path.basename(dest_abs)} ({size_mb:.2f} MB)")
+    return dest_abs
+
+
+def clip_unified_pbf(pbf_path, bbox=None, out_path=None):
+    """Clip a Geofabrik .osm.pbf to UNIFIED_SERVICE_BBOX and filter to highways + bicycle routes.
+
+    Writes directly to `backend/front_range.osm.pbf` (atomic replace) for native Rust PBF streaming.
+    """
+    abs_pbf = os.path.abspath(pbf_path)
+    if not os.path.exists(abs_pbf):
+        raise FileNotFoundError(f"PBF file not found: {abs_pbf}")
+
+    if bbox is None:
+        from graph_cache import UNIFIED_SERVICE_BBOX
+        bbox = UNIFIED_SERVICE_BBOX
+    s, w, n, e = bbox
+
+    if out_path is None:
+        out_path = os.path.join(BACKEND_DIR, UNIFIED_PBF_FILENAME)
+    out_abs = os.path.abspath(out_path)
+    out_dir = os.path.dirname(out_abs)
+    os.makedirs(out_dir, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="osm-unified-pbf-") as tmpdir:
+        clipped = os.path.join(tmpdir, "clipped.osm.pbf")
+        filtered = os.path.join(tmpdir, "filtered.osm.pbf")
+        mount_dirs = [os.path.dirname(abs_pbf), tmpdir]
+        print(f"[OSM] Clipping {os.path.basename(abs_pbf)} to bbox ({s}, {w}, {n}, {e})...")
+        _run_osmium(
+            ["extract", "-b", f"{w},{s},{e},{n}", "--strategy=complete_ways", abs_pbf, "-o", clipped],
+            mount_dirs,
+        )
+        print("[OSM] Filtering clipped PBF to w/highway and r/route=bicycle...")
+        _run_osmium(
+            ["tags-filter", clipped, "w/highway", "r/route=bicycle", "-o", filtered],
+            mount_dirs,
+        )
+        if not os.path.isfile(filtered) or os.path.getsize(filtered) == 0:
+            raise ValueError("osmium tags-filter produced empty front_range.osm.pbf")
+
+        fd, tmp_dest = tempfile.mkstemp(dir=out_dir, suffix=".osm.pbf.tmp")
+        os.close(fd)
+        try:
+            shutil.copy2(filtered, tmp_dest)
+            os.chmod(tmp_dest, 0o644)
+            os.replace(tmp_dest, out_abs)
+        except Exception:
+            if os.path.exists(tmp_dest):
+                os.unlink(tmp_dest)
+            raise
+
+    size_mb = os.path.getsize(out_abs) / (1024 * 1024)
+    print(f"[OSM] Saved {os.path.basename(out_abs)} ({size_mb:.2f} MB)")
+    return out_abs
+
+
 def extract_tile_from_pbf(pbf_path, bboxes):
     """Clip bboxes from a local .osm.pbf using osmium CLI into Overpass-compatible elements."""
     abs_pbf = os.path.abspath(pbf_path)
@@ -543,12 +622,26 @@ def sync_tile(tile_name, backend_dir=BACKEND_DIR, pbf_path=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Sync Front Range OSM routing tiles via Overpass or local .osm.pbf")
+    parser = argparse.ArgumentParser(description="Sync Front Range OSM data via Geofabrik .osm.pbf or legacy Overpass tiles")
+    parser.add_argument(
+        "--unified",
+        action="store_true",
+        help="Clip Geofabrik Colorado .osm.pbf to UNIFIED_SERVICE_BBOX -> backend/front_range.osm.pbf",
+    )
+    parser.add_argument(
+        "--download",
+        action="store_true",
+        help=f"Download latest Colorado PBF from {GEOFABRIK_COLORADO_PBF_URL} into --pbf (or /tmp/colorado-latest.osm.pbf)",
+    )
+    parser.add_argument(
+        "--out",
+        help=f"Output path for --unified PBF (default: backend/{UNIFIED_PBF_FILENAME})",
+    )
     parser.add_argument(
         "--tile",
         action="append",
         choices=list(OSM_TILES.keys()),
-        help="Tile(s) to refresh (default: corridor). Repeat flag for multiple tiles.",
+        help="Legacy JSON tile(s) to refresh. Repeat flag for multiple tiles.",
     )
     parser.add_argument(
         "--pbf",
@@ -565,7 +658,6 @@ def main():
         help="Fetch route=bicycle relations for the unified bbox and propagate bike_route_* tags onto existing local OSM JSON tiles",
     )
     args = parser.parse_args()
-    tiles = args.tile or ["corridor"]
 
     if args.enrich_bike_relations:
         # Enrich existing local OSM tile JSONs in-place with signed bicycle route relation metadata
@@ -589,15 +681,32 @@ def main():
         print(f"[OSM] Proactively invalidated unified graph cache ({UNIFIED_GRAPH_ID}): {reason}")
         return
 
+    pbf_path = args.pbf
+    if args.download:
+        pbf_path = pbf_path or "/tmp/colorado-latest.osm.pbf"
+        download_geofabrik_colorado_pbf(pbf_path)
+
+    # Default to unified PBF clip when --unified is set, or when --pbf/--download is used without --tile
+    if args.unified or (pbf_path and not args.tile and not args.places):
+        if not pbf_path:
+            pbf_path = "/tmp/colorado-latest.osm.pbf"
+            if not os.path.exists(pbf_path):
+                download_geofabrik_colorado_pbf(pbf_path)
+        clip_unified_pbf(pbf_path, out_path=args.out)
+        ok, reason = invalidate_unified_cache()
+        print(f"[OSM] Proactively invalidated unified graph cache ({UNIFIED_GRAPH_ID}): {reason}")
+        return
+
+    tiles = args.tile or ["corridor"]
     replaced = False
     try:
         for tile_name in tiles:
-            sync_tile(tile_name, BACKEND_DIR, pbf_path=args.pbf)
+            sync_tile(tile_name, BACKEND_DIR, pbf_path=pbf_path)
             replaced = True
             if args.places:
-                if not args.pbf:
+                if not pbf_path:
                     raise RuntimeError("--places extraction requires --pbf")
-                places = extract_places_from_pbf(args.pbf, OSM_TILES[tile_name]["bboxes"])
+                places = extract_places_from_pbf(pbf_path, OSM_TILES[tile_name]["bboxes"])
                 places_path = os.path.join(BACKEND_DIR, f"{tile_name}_place_osm_data.json")
                 atomic_json_write(places_path, {"elements": places})
                 size_mb = os.path.getsize(places_path) / (1024 * 1024)

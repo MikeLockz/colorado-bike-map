@@ -16,7 +16,7 @@ except Exception:
 GRAPH_CACHE_FORMAT_VERSION = 2
 
 # GRAPH_BUILD_VERSION should be bumped whenever the graph building or weighting logic in app.py changes.
-GRAPH_BUILD_VERSION = 26
+GRAPH_BUILD_VERSION = 27
 DEFAULT_BIKE_ROUTE_SIMPLIFICATION_TOLERANCE_METERS = "1.5"
 
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,11 +39,7 @@ UNIFIED_GRAPH_CONFIG = {
     "default_zoom": 11,
     "capabilities": {"playgrounds": True, "official_routes": True},
     "osm_cache_files": [
-        os.path.join(BACKEND_DIR, "boulder_osm_data.json"),
-        os.path.join(BACKEND_DIR, "broomfield_osm_data.json"),
-        os.path.join(BACKEND_DIR, "front_range_corridor_osm_data.json"),
-        os.path.join(BACKEND_DIR, "denver_corridor_osm_data.json"),
-        os.path.join(BACKEND_DIR, "denver_metro_osm_data.json"),
+        os.path.join(BACKEND_DIR, "front_range.osm.pbf"),
     ],
     "stress_cache_files": [
         os.path.join(BACKEND_DIR, "boulder_bike_stress_data.json"),
@@ -282,8 +278,6 @@ SOURCE_FILE_GROUPS = [
 OPTIONAL_SOURCE_BASENAMES = {
     "cotrex_bike_offstreet_data.json",
     "front_range_elevation_grid.bin",
-    "denver_corridor_osm_data.json",
-    "denver_metro_osm_data.json",
     "denver_bike_stress_data.json",
     "denver_bike_offstreet_data.json",
     "westminster_bike_stress_data.json",

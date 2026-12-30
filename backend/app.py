@@ -929,12 +929,25 @@ def route_with_display_metrics(route):
     return route_copy
 
 def _load_merged_osm_files(cache_files):
-    """Merge multiple OSM Overpass JSON caches, deduplicating nodes and ways by OSM id."""
+    """Merge multiple OSM caches (.osm.pbf via Rust or Overpass JSON), deduplicating by OSM id."""
+    existing = [p for p in cache_files if p and os.path.exists(p)]
+    if existing and any(p.lower().endswith(".pbf") for p in existing):
+        if _rust_routing is not None and hasattr(_rust_routing, "rust_load_filtered_osm_files"):
+            nodes_map, node_tags_map, ways_list = _rust_routing.rust_load_filtered_osm_files(existing, True)
+            merged_elements = []
+            for nid, (lon, lat) in nodes_map.items():
+                el = {"type": "node", "id": nid, "lat": lat, "lon": lon}
+                tags = node_tags_map.get(nid)
+                if tags:
+                    el["tags"] = tags
+                merged_elements.append(el)
+            merged_elements.extend(ways_list)
+            return {"elements": merged_elements}
+        raise RuntimeError("Native .osm.pbf input requires the compiled bike_routing_core extension")
+
     seen_elements = set()
     merged_elements = []
-    for path in cache_files:
-        if not path or not os.path.exists(path):
-            continue
+    for path in existing:
         with open(path, "r") as f:
             payload = json.load(f)
         for element in payload.get("elements", []):
@@ -1393,7 +1406,16 @@ def get_way_class_and_multiplier(tags, weights, way_nodes=None, safe_crossing_no
                 intersects_safe_node = True
                 
         if intersects_busy:
-            if intersects_safe_node:
+            way_crossing = tags.get("crossing", "")
+            way_is_safe = (
+                way_crossing in {"traffic_signals", "toucan", "pelican", "pegasus", "controlled", "marked", "zebra"}
+                or tags.get("crossing:signals") == "yes"
+                or tags.get("crossing:signals:pedestrian") == "yes"
+                or tags.get("flashing_lights") in {"yes", "button"}
+                or tags.get("crossing:bicycle") in {"yes", "designated"}
+                or tags.get("crossing:markings") in {"yes", "marked", "zebra", "surface"}
+            )
+            if intersects_safe_node or way_is_safe:
                 return "crossing_safe", weights.get("crossing_safe", 1.0)
             else:
                 return "crossing_unsafe", weights.get("crossing_unsafe", 3.0)
@@ -1809,7 +1831,10 @@ def compute_edge_quality(edge_data):
     elif infra == "sidewalk":
         tier = "caution" if (arterial_adjacent or speed_mph >= 40) else "fair"
     elif infra == "sidewalk_forced":
-        tier = "poor" if speed_mph >= 45 else "caution"
+        if is_protected:
+            tier = "great"
+        else:
+            tier = "poor" if speed_mph >= 45 else "caution"
     elif infra == "busy_with_lane":
         if is_protected:
             tier = "great"
@@ -2660,6 +2685,14 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                                 offstreet_type = "None"
                             if is_roadway and facility_type == "None" and offstreet_type == "On-Street Bike Lane":
                                 facility_type = "On-Street Bike Lane"
+                            if is_roadway and edge_infra_type == "sidewalk_forced" and facility_type in {
+                                "Protected Bike Lane",
+                                "Separated Bike Lane",
+                                "On-Street Bike Lane",
+                                "Buffered Bike Lane",
+                                "Contra Flow Bike Lane",
+                            }:
+                                edge_infra_type = "busy_with_lane"
                             if is_roadway and stress_level == "None":
                                 stress_level = infer_osm_roadway_stress(tags, is_major_way)
                             is_crossing_edge = edge_infra_type in {"crossing_safe", "crossing_unsafe"}
@@ -2905,6 +2938,14 @@ def build_graph(region_id=UNIFIED_GRAPH_ID, weights=None):
                             offstreet_type = "None"
                         if is_roadway and facility_type == "None" and offstreet_type == "On-Street Bike Lane":
                             facility_type = "On-Street Bike Lane"
+                        if is_roadway and edge_infra_type == "sidewalk_forced" and facility_type in {
+                            "Protected Bike Lane",
+                            "Separated Bike Lane",
+                            "On-Street Bike Lane",
+                            "Buffered Bike Lane",
+                            "Contra Flow Bike Lane",
+                        }:
+                            edge_infra_type = "busy_with_lane"
                         if is_roadway and stress_level == "None":
                             stress_level = infer_osm_roadway_stress(tags, is_major_way)
                         is_crossing_edge = edge_infra_type in {"crossing_safe", "crossing_unsafe"}

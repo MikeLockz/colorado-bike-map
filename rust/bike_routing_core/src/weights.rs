@@ -518,7 +518,12 @@ pub fn compute_edge_quality(
             }
         }
         InfraType::SidewalkForced => {
-            if speed_mph >= 45 {
+            if matches!(
+                facility,
+                FacilityCode::ProtectedBikeLane | FacilityCode::SeparatedBikeLane
+            ) {
+                QualityTier::Great
+            } else if speed_mph >= 45 {
                 QualityTier::Poor
             } else {
                 QualityTier::Caution

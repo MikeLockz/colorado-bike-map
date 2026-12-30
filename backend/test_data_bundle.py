@@ -643,6 +643,38 @@ class DataBundleAndSlimmingTests(unittest.TestCase):
             with open(os.path.join(dest_dir, "road-pavement.pmtiles"), "rb") as f:
                 self.assertEqual(f.read(), pave_bytes)
 
+    def test_clip_unified_pbf_runs_osmium_extract_and_tags_filter(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_pbf = os.path.join(tmpdir, "colorado-latest.osm.pbf")
+            out_pbf = os.path.join(tmpdir, "front_range.osm.pbf")
+            with open(src_pbf, "wb") as f:
+                f.write(b"fake-colorado-pbf")
+
+            calls = []
+
+            def fake_run_osmium(args, mount_dirs):
+                calls.append(list(args))
+                out_idx = args.index("-o") + 1
+                with open(args[out_idx], "wb") as handle:
+                    handle.write(b"filtered-pbf-bytes")
+
+            with patch.object(sync_osm_data, "_run_osmium", side_effect=fake_run_osmium):
+                result = sync_osm_data.clip_unified_pbf(
+                    src_pbf, bbox=(39.65, -105.30, 40.105, -104.88), out_path=out_pbf
+                )
+
+            self.assertEqual(result, out_pbf)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][0], "extract")
+            self.assertIn("-105.3,39.65,-104.88,40.105", calls[0])
+            self.assertIn("--strategy=complete_ways", calls[0])
+            self.assertEqual(calls[1][0], "tags-filter")
+            self.assertIn("w/highway", calls[1])
+            self.assertIn("r/route=bicycle", calls[1])
+            with open(out_pbf, "rb") as f:
+                self.assertEqual(f.read(), b"filtered-pbf-bytes")
+            self.assertIn("front_range.osm.pbf", data_bundle.BUNDLE_FILENAMES)
+
 
 if __name__ == "__main__":
     unittest.main()

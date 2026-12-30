@@ -32,18 +32,16 @@ BUNDLE_FILENAMES = (
     "boulder_bike_stress_data.json",
     "boulder_county_bike_offstreet_data.json",
     "boulder_county_bike_stress_data.json",
-    "boulder_osm_data.json",
     "boulder_place_osm_data.json",
     "boulder_playground_data.json",
     "broomfield_bike_offstreet_data.json",
     "broomfield_bike_stress_data.json",
-    "broomfield_osm_data.json",
     "broomfield_place_osm_data.json",
     "broomfield_playground_data.json",
     "corridor_place_osm_data.json",
     "drcog_bike_offstreet_data.json",
     "drcog_bike_stress_data.json",
-    "front_range_corridor_osm_data.json",
+    "front_range.osm.pbf",
 )
 
 # Supplemental data files packed automatically when present in backend/.
@@ -55,8 +53,6 @@ OPTIONAL_BUNDLE_FILENAMES = (
     "cotrex_bike_offstreet_data.json",
     "denver_bike_offstreet_data.json",
     "denver_bike_stress_data.json",
-    "denver_corridor_osm_data.json",
-    "denver_metro_osm_data.json",
     "denver_playground_data.json",
     "drcog_active_corridors.json",
     "drcog_bike_counts.json",

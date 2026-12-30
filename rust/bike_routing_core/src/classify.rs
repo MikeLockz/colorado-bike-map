@@ -301,30 +301,34 @@ pub fn infer_osm_roadway_stress(tags: &HashMap<String, String>, is_major_way: bo
     "None"
 }
 
+pub fn is_safe_crossing_way_tags(tags: &HashMap<String, String>) -> bool {
+    let crossing = tag(tags, "crossing");
+    matches!(
+        crossing,
+        "traffic_signals"
+            | "toucan"
+            | "pelican"
+            | "pegasus"
+            | "controlled"
+            | "marked"
+            | "zebra"
+    ) || tag(tags, "crossing:signals") == "yes"
+        || tag(tags, "crossing:signals:pedestrian") == "yes"
+        || matches!(tag(tags, "flashing_lights"), "yes" | "button")
+        || matches!(tag(tags, "crossing:bicycle"), "yes" | "designated")
+        || matches!(
+            tag(tags, "crossing:markings"),
+            "yes" | "marked" | "zebra" | "surface"
+        )
+}
+
 pub fn is_safe_crossing_node(tags: &HashMap<String, String>) -> bool {
     let highway = tag(tags, "highway");
-    let crossing = tag(tags, "crossing");
     if highway == "traffic_signals" {
         return true;
     }
     if highway == "crossing" {
-        return matches!(
-            crossing,
-            "traffic_signals"
-                | "toucan"
-                | "pelican"
-                | "pegasus"
-                | "controlled"
-                | "marked"
-                | "zebra"
-        ) || tag(tags, "crossing:signals") == "yes"
-            || tag(tags, "crossing:signals:pedestrian") == "yes"
-            || matches!(tag(tags, "flashing_lights"), "yes" | "button")
-            || matches!(tag(tags, "crossing:bicycle"), "yes" | "designated")
-            || matches!(
-                tag(tags, "crossing:markings"),
-                "yes" | "marked" | "zebra" | "surface"
-            );
+        return is_safe_crossing_way_tags(tags);
     }
     false
 }
@@ -431,7 +435,7 @@ pub fn get_way_class_and_multiplier(
         }
 
         if intersects_busy {
-            if intersects_safe_node {
+            if intersects_safe_node || is_safe_crossing_way_tags(tags) {
                 return (InfraType::CrossingSafe, weights.crossing_safe);
             } else {
                 return (InfraType::CrossingUnsafe, weights.crossing_unsafe);
