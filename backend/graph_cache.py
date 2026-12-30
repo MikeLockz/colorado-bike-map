@@ -75,7 +75,6 @@ UNIFIED_GRAPH_CONFIG = {
     "elevation_grid_file": os.path.join(BACKEND_DIR, "front_range_elevation_grid.bin"),
     "drcog_counts_file": os.path.join(BACKEND_DIR, "drcog_bike_counts.json"),
     "drcog_corridors_file": os.path.join(BACKEND_DIR, "drcog_active_corridors.json"),
-    "drcog_signals_file": os.path.join(BACKEND_DIR, "drcog_traffic_signals.json"),
     "playgrounds_cache_files": [
         os.path.join(BACKEND_DIR, "boulder_playground_data.json"),
         os.path.join(BACKEND_DIR, "broomfield_playground_data.json"),

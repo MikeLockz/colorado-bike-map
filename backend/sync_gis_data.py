@@ -286,6 +286,28 @@ def validate_line_collection(features, label="GIS dataset"):
     return bounds
 
 
+def validate_point_collection(features, label="GIS point dataset"):
+    if not features:
+        raise ValueError(f"{label} returned no eligible point features")
+    bounds = [180.0, 90.0, -180.0, -90.0]
+    point_count = 0
+    for feature in features:
+        geometry = (feature or {}).get("geometry") or {}
+        if geometry.get("type") != "Point":
+            raise ValueError(f"{label} contains non-Point geometry: {geometry.get('type')}")
+        coords = geometry.get("coordinates")
+        if not isinstance(coords, list) or len(coords) < 2:
+            raise ValueError(f"{label} geometry contains an invalid point coordinate")
+        lon, lat = float(coords[0]), float(coords[1])
+        if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+            raise ValueError(f"{label} geometry is not WGS84")
+        bounds = [min(bounds[0], lon), min(bounds[1], lat), max(bounds[2], lon), max(bounds[3], lat)]
+        point_count += 1
+    if point_count == 0:
+        raise ValueError(f"{label} contains no point coordinates")
+    return bounds
+
+
 def fetch_arcgis_geojson_pages(
     url,
     where="1=1",
@@ -326,7 +348,13 @@ def fetch_arcgis_geojson_pages(
         if not isinstance(page_features, list):
             raise RuntimeError(f"ArcGIS response missing features list at {url}")
         features.extend(page_features)
-        if len(page_features) < page_size:
+        if not page_features:
+            break
+        exceeded = bool(
+            (page.get("properties") or {}).get("exceededTransferLimit")
+            or page.get("exceededTransferLimit")
+        )
+        if not exceeded and len(page_features) < page_size:
             break
         offset += len(page_features)
     return features
@@ -1093,8 +1121,86 @@ def fetch_drcog_active_corridors(bbox=REGIONAL_QUERY_BBOX):
     )
 
 
+def _ring_signed_area(pts):
+    if len(pts) < 3:
+        return 0.0
+    area2 = 0.0
+    n = len(pts)
+    for i in range(n):
+        x0, y0 = float(pts[i][0]), float(pts[i][1])
+        x1, y1 = float(pts[(i + 1) % n][0]), float(pts[(i + 1) % n][1])
+        area2 += x0 * y1 - x1 * y0
+    return area2 * 0.5
+
+
+def _point_in_ring(x, y, pts):
+    inside = False
+    n = len(pts)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(pts[i][0]), float(pts[i][1])
+        xj, yj = float(pts[j][0]), float(pts[j][1])
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _polygon_interior_point(pts):
+    """Return a point guaranteed inside a simple polygon ring (pure Python)."""
+    n = len(pts)
+    if n < 3:
+        lon = sum(float(p[0]) for p in pts) / n
+        lat = sum(float(p[1]) for p in pts) / n
+        return lon, lat
+    # Area-weighted centroid first
+    area2 = 0.0
+    cx = 0.0
+    cy = 0.0
+    for i in range(n):
+        x0, y0 = float(pts[i][0]), float(pts[i][1])
+        x1, y1 = float(pts[(i + 1) % n][0]), float(pts[(i + 1) % n][1])
+        cross = x0 * y1 - x1 * y0
+        area2 += cross
+        cx += (x0 + x1) * cross
+        cy += (y0 + y1) * cross
+    if abs(area2) > 1e-18:
+        cx /= 3.0 * area2
+        cy /= 3.0 * area2
+        if _point_in_ring(cx, cy, pts):
+            return cx, cy
+    # Concave polygon: find midpoint of widest interior scanline span
+    ys = sorted({float(p[1]) for p in pts})
+    candidate_ys = [(ys[i] + ys[i + 1]) * 0.5 for i in range(len(ys) - 1)]
+    if abs(area2) > 1e-18:
+        candidate_ys.insert(0, cy)
+    best_span = -1.0
+    best_pt = None
+    for y in candidate_ys:
+        xs = []
+        for i in range(n):
+            x0, y0 = float(pts[i][0]), float(pts[i][1])
+            x1, y1 = float(pts[(i + 1) % n][0]), float(pts[(i + 1) % n][1])
+            if (y0 <= y < y1) or (y1 <= y < y0):
+                xs.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
+        xs.sort()
+        for k in range(0, len(xs) - 1, 2):
+            span = xs[k + 1] - xs[k]
+            if span > best_span:
+                best_span = span
+                best_pt = ((xs[k] + xs[k + 1]) * 0.5, y)
+    if best_pt is not None:
+        return best_pt
+    return (
+        sum(float(p[0]) for p in pts) / n,
+        sum(float(p[1]) for p in pts) / n,
+    )
+
+
 def _polygon_centroid_point(geometry, precision=6):
-    """Convert a Point, Polygon, or MultiPolygon GeoJSON geometry to a compact WGS84 Point."""
+    """Convert a Point, Polygon, or MultiPolygon GeoJSON geometry to a compact WGS84 interior Point."""
     if not isinstance(geometry, dict):
         return None
     gtype = geometry.get("type")
@@ -1105,12 +1211,17 @@ def _polygon_centroid_point(geometry, precision=6):
     if gtype == "Polygon" and isinstance(coords, list) and coords:
         ring = coords[0]
     elif gtype == "MultiPolygon" and isinstance(coords, list) and coords:
-        # Pick the ring with the most vertices
         best_ring = None
+        best_area = -1.0
         for poly in coords:
             if isinstance(poly, list) and poly and isinstance(poly[0], list):
-                if best_ring is None or len(poly[0]) > len(best_ring):
+                cand = [pt for pt in poly[0] if isinstance(pt, list) and len(pt) >= 2]
+                if len(cand) > 1 and cand[0][:2] == cand[-1][:2]:
+                    cand = cand[:-1]
+                area = abs(_ring_signed_area(cand))
+                if best_ring is None or area > best_area:
                     best_ring = poly[0]
+                    best_area = area
         ring = best_ring
     if not isinstance(ring, list) or not ring:
         return None
@@ -1119,8 +1230,7 @@ def _polygon_centroid_point(geometry, precision=6):
         return None
     if len(pts) > 1 and pts[0][:2] == pts[-1][:2]:
         pts = pts[:-1]
-    lon = sum(float(p[0]) for p in pts) / len(pts)
-    lat = sum(float(p[1]) for p in pts) / len(pts)
+    lon, lat = _polygon_interior_point(pts)
     return {"type": "Point", "coordinates": [round(lon, precision), round(lat, precision)]}
 
 
@@ -2058,7 +2168,11 @@ def normalize_drcog_traffic_signal(feature):
 # --- Fetch & Wrap Helpers ---
 
 def _build_collection(features, source_urls, label, validate_lines=True):
-    bounds = validate_line_collection(features, label=label) if validate_lines else None
+    bounds = (
+        validate_line_collection(features, label=label)
+        if validate_lines
+        else validate_point_collection(features, label=label)
+    )
     checksum = hashlib.sha256(json.dumps(features, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     metadata = {
         "source_urls": source_urls if isinstance(source_urls, list) else [source_urls],

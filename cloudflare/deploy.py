@@ -261,13 +261,23 @@ def main() -> int:
             json.dumps(pave_pointer, indent=2).encode("utf-8"),
             "application/json",
         )
+    elif expected_pave_sha and args.skip_pavement:
+        print(
+            f"[warn] --skip-pavement set; ensure road-pavement/{expected_pave_version}.pmtiles "
+            f"and road-pavement/active.json are already present in R2 bucket {BUCKET_NAME}."
+        )
 
     if not args.skip_worker:
         run_wrangler_deploy()
 
+    pave_summary = (
+        f"skipped (expected={expected_pave_version})"
+        if (expected_pave_sha and args.skip_pavement)
+        else (expected_pave_version or "none")
+    )
     print(
         f"[done] active_version={expected_version} "
-        f"active_pavement_version={expected_pave_version or 'none'} bucket={BUCKET_NAME}"
+        f"active_pavement_version={pave_summary} bucket={BUCKET_NAME}"
     )
     return 0
 

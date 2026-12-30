@@ -295,6 +295,10 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
                 output_path=str(pavement_output_path),
                 markings_geojson_path=tmp_markings_geojson,
             )
+        elif pavement_output_path and not skip_pavement_tiles and not has_pavement:
+            stale_pavement_path = os.path.abspath(str(pavement_output_path))
+            if os.path.isfile(stale_pavement_path):
+                os.unlink(stale_pavement_path)
 
     stats = {
         "input_features": len(features),
