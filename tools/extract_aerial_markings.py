@@ -2661,11 +2661,6 @@ def main() -> int:
         offstreet_paths=offstreet_paths,
     )
 
-    print("Building Front Range OSM crosswalk & one-way indices...")
-    osm_markings, _ = build_road_markings_features(pavement_features, osm_paths=osm_paths, aerial_markings_path=None)
-    osm_cw_idx = build_osm_crosswalk_index(osm_markings)
-    osm_oneway_idx = build_osm_oneway_index(osm_nodes, osm_ways)
-
     candidates = discover_front_range_bike_intersections(
         osm_nodes,
         osm_ways,
@@ -2677,13 +2672,15 @@ def main() -> int:
     if area_filter:
         candidates = [c for c in candidates if c["area"] in area_filter]
     if args.skip_existing and args.preserve_existing:
-        prev_inters_skip, _ = _load_existing_boulder_baseline(args.preserve_existing)
+        prev_inters_skip, prev_feats_skip = _load_existing_boulder_baseline(args.preserve_existing)
         if prev_inters_skip:
             mx_s = 111320.0 * math.cos(math.radians(39.85))
             my_s = 110540.0
             skip_cell = 0.0005
             skip_grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
             for pi in prev_inters_skip:
+                if not prev_feats_skip.get(pi.get("id")):
+                    continue
                 plon, plat = float(pi["lon"]), float(pi["lat"])
                 skip_grid[(int(math.floor(plon / skip_cell)), int(math.floor(plat / skip_cell)))].append((plon, plat))
             kept_cands = []
@@ -2716,6 +2713,11 @@ def main() -> int:
         print(f"  With protected bikeway: {dict(sorted(prot_counts.items()))}")
     if args.discover_only:
         return 0
+
+    print("Building Front Range OSM crosswalk & one-way indices...")
+    osm_markings, _ = build_road_markings_features(pavement_features, osm_paths=osm_paths, aerial_markings_path=None)
+    osm_cw_idx = build_osm_crosswalk_index(osm_markings)
+    osm_oneway_idx = build_osm_oneway_index(osm_nodes, osm_ways)
 
     limit = 0 if args.all else int(args.limit)
     batch = candidates if limit <= 0 else candidates[:limit]
