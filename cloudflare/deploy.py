@@ -33,6 +33,7 @@ ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "65695f521b4eff32309d55e628
 BUCKET_NAME = os.environ.get("BIKE_TILES_BUCKET", "colorado-bike-map-tiles")
 BUCKET_LOCATION = os.environ.get("BIKE_TILES_LOCATION", "wnam")
 DEFAULT_PMTILES = REPO_ROOT / "backend" / "bike-routes.pmtiles"
+DEFAULT_PAVEMENT_PMTILES = REPO_ROOT / "backend" / "road-pavement.pmtiles"
 DATA_BUNDLE_PATH = REPO_ROOT / "backend" / "data_bundle.json"
 
 
@@ -181,19 +182,30 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Deploy Colorado Bike Map Cloudflare Edge Worker & R2 tiles.")
     parser.add_argument("--apply", action="store_true", help="Apply live R2 uploads and Worker deployment.")
     parser.add_argument("--pmtiles", type=Path, default=DEFAULT_PMTILES, help="Path to bike-routes.pmtiles.")
-    parser.add_argument("--skip-worker", action="store_true", help="Only upload R2 PMTiles + active pointer.")
+    parser.add_argument(
+        "--pavement-pmtiles",
+        type=Path,
+        default=DEFAULT_PAVEMENT_PMTILES,
+        help="Path to road-pavement.pmtiles (uploaded when listed in backend/data_bundle.json).",
+    )
+    parser.add_argument("--skip-pavement", action="store_true", help="Skip uploading road-pavement.pmtiles to R2.")
+    parser.add_argument("--skip-worker", action="store_true", help="Only upload R2 PMTiles + active pointers.")
     args = parser.parse_args()
 
     subprocess.run([sys.executable, str(BASE_DIR / "build_styles.py"), "--check"], check=True)
 
     bundle = json.loads(DATA_BUNDLE_PATH.read_text(encoding="utf-8"))
-    expected_sha = (bundle.get("files") or {}).get("bike-routes.pmtiles")
+    files = bundle.get("files") or {}
+    expected_sha = files.get("bike-routes.pmtiles")
     expected_version = f"br-{expected_sha[:10]}"
+    expected_pave_sha = files.get("road-pavement.pmtiles")
+    expected_pave_version = f"rp-{expected_pave_sha[:10]}" if expected_pave_sha else None
 
     if not args.apply:
         print(
             f"Dry-run OK: account={ACCOUNT_ID} bucket={BUCKET_NAME} "
-            f"expected_version={expected_version} pmtiles={args.pmtiles}"
+            f"expected_version={expected_version} expected_pavement_version={expected_pave_version or 'none'} "
+            f"pmtiles={args.pmtiles} pavement_pmtiles={args.pavement_pmtiles}"
         )
         print("Pass --apply with CLOUDFLARE_API_TOKEN (or CLOUDFLARE_EMAIL + CLOUDFLARE_API_KEY) to deploy.")
         return 0
@@ -225,10 +237,38 @@ def main() -> int:
         "application/json",
     )
 
+    if expected_pave_sha and not args.skip_pavement:
+        if not args.pavement_pmtiles.exists():
+            sys.exit(f"Error: Road pavement PMTiles file not found at {args.pavement_pmtiles}")
+        actual_pave_sha = sha256_file(args.pavement_pmtiles)
+        if actual_pave_sha != expected_pave_sha:
+            sys.exit(
+                f"Error: {args.pavement_pmtiles} SHA-256 ({actual_pave_sha}) does not match "
+                f"backend/data_bundle.json ({expected_pave_sha})"
+            )
+        pave_bytes = args.pavement_pmtiles.read_bytes()
+        pave_key = f"road-pavement/{expected_pave_version}.pmtiles"
+        upload_r2_object(pave_key, pave_bytes, "application/vnd.pmtiles", source_path=args.pavement_pmtiles)
+        pave_pointer = {
+            "version": expected_pave_version,
+            "sha256": actual_pave_sha,
+            "object_key": pave_key,
+            "size_bytes": len(pave_bytes),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        upload_r2_object(
+            "road-pavement/active.json",
+            json.dumps(pave_pointer, indent=2).encode("utf-8"),
+            "application/json",
+        )
+
     if not args.skip_worker:
         run_wrangler_deploy()
 
-    print(f"[done] active_version={expected_version} bucket={BUCKET_NAME}")
+    print(
+        f"[done] active_version={expected_version} "
+        f"active_pavement_version={expected_pave_version or 'none'} bucket={BUCKET_NAME}"
+    )
     return 0
 
 

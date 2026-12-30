@@ -280,6 +280,62 @@ test("map styles, tilejson, vector tiles, health, and fail-closed paths", async 
   assert.equal(rootResp.headers.get("X-Bike-Edge"), "cloudflare-assets");
 });
 
+test("split road-pavement PMTiles source, TileJSON, tiles, and edge-health", async () => {
+  resetIsolateCaches();
+  const bikeVer = "br-9a4756e9e3";
+  const paveVer = "rp-123456789a";
+  const { bytes: bikeBytes } = buildSyntheticPMTiles();
+  const { bytes: paveBytes } = buildSyntheticPMTiles();
+  const r2 = createMockR2({
+    [`bike-routes/${bikeVer}.pmtiles`]: bikeBytes,
+    "bike-routes/active.json": new TextEncoder().encode(JSON.stringify({ version: bikeVer })),
+    [`road-pavement/${paveVer}.pmtiles`]: paveBytes,
+    "road-pavement/active.json": new TextEncoder().encode(JSON.stringify({ version: paveVer })),
+  });
+  const env = {
+    BIKE_TILES: r2,
+    ACTIVE_TILE_VERSION: bikeVer,
+    ACTIVE_PAVEMENT_TILE_VERSION: paveVer,
+    BASEMAP_TILEJSON_URL: "https://tiles.openfreemap.org/planet",
+    PUBLIC_ORIGIN: "https://bike.lockdev.com",
+  };
+
+  const styleResp = await worker.fetch(new Request("https://bike.lockdev.com/map-styles/dark.json"), env);
+  assert.equal(styleResp.status, 200);
+  assert.equal(styleResp.headers.get("X-Bike-Tile-Version"), bikeVer);
+  assert.equal(styleResp.headers.get("X-Road-Pavement-Tile-Version"), paveVer);
+  const style = await styleResp.json();
+  assert.equal(
+    style.sources["road-pavement"].url,
+    `https://bike.lockdev.com/tiles/${paveVer}/road-pavement/tilejson.json?fmt=mvt`,
+  );
+
+  const tjResp = await worker.fetch(
+    new Request(`https://bike.lockdev.com/tiles/${paveVer}/road-pavement/tilejson.json`),
+    env,
+  );
+  assert.equal(tjResp.status, 200);
+  const tj = await tjResp.json();
+  assert.equal(tj.version, paveVer);
+  assert.equal(tj.tiles[0], `https://bike.lockdev.com/tiles/${paveVer}/road-pavement/{z}/{x}/{y}.pbf?fmt=mvt`);
+
+  const tileResp = await worker.fetch(
+    new Request(`https://bike.lockdev.com/tiles/${paveVer}/road-pavement/12/850/1551.pbf?fmt=mvt`),
+    env,
+  );
+  assert.equal(tileResp.status, 200);
+  assert.equal(tileResp.headers.get("Content-Encoding"), null);
+  assert.equal(new TextDecoder().decode(new Uint8Array(await tileResp.arrayBuffer())), "synthetic-mvt-boulder-tile");
+
+  const healthResp = await worker.fetch(new Request("https://bike.lockdev.com/edge-health"), env);
+  assert.equal(healthResp.status, 200);
+  const health = await healthResp.json();
+  assert.equal(health.status, "ok");
+  assert.equal(health.active_version, bikeVer);
+  assert.equal(health.active_pavement_version, paveVer);
+  assert.equal(health.pavement_r2_available, true);
+});
+
 test("shared route URLs inject Open Graph and iMessage image preview meta tags", async () => {
   const sampleHtml = [
     "<!DOCTYPE html>",

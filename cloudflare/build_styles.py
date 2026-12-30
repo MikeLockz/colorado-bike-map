@@ -23,12 +23,19 @@ OUT_PATH = REPO_ROOT / "cloudflare" / "src" / "styles.generated.js"
 STYLE_THEMES = ("dark", "daylight")
 
 
-def get_bundle_tile_version() -> str:
+def get_bundle_tile_versions() -> tuple[str, str | None]:
     bundle = json.loads(DATA_BUNDLE_PATH.read_text(encoding="utf-8"))
-    pmtiles_sha = (bundle.get("files") or {}).get("bike-routes.pmtiles")
+    files = bundle.get("files") or {}
+    pmtiles_sha = files.get("bike-routes.pmtiles")
     if not pmtiles_sha or not re.fullmatch(r"[0-9a-f]{64}", pmtiles_sha):
         raise ValueError("backend/data_bundle.json is missing a valid SHA-256 for bike-routes.pmtiles")
-    return f"br-{pmtiles_sha[:10]}"
+    pave_sha = files.get("road-pavement.pmtiles")
+    pave_ver = f"rp-{pave_sha[:10]}" if pave_sha and re.fullmatch(r"[0-9a-f]{64}", pave_sha) else None
+    return f"br-{pmtiles_sha[:10]}", pave_ver
+
+
+def get_bundle_tile_version() -> str:
+    return get_bundle_tile_versions()[0]
 
 
 def render_styles_module() -> str:
@@ -44,7 +51,7 @@ def render_styles_module() -> str:
     )
 
 
-def check_wrangler_version(expected_version: str) -> list[str]:
+def check_wrangler_version(expected_version: str, expected_pavement_version: str | None = None) -> list[str]:
     errors = []
     text = WRANGLER_TOML_PATH.read_text(encoding="utf-8")
     match = re.search(r'^ACTIVE_TILE_VERSION\s*=\s*"([^"]+)"', text, flags=re.MULTILINE)
@@ -55,10 +62,19 @@ def check_wrangler_version(expected_version: str) -> list[str]:
             f"cloudflare/wrangler.toml ACTIVE_TILE_VERSION={match.group(1)!r} "
             f"does not match backend/data_bundle.json ({expected_version!r})"
         )
+    if expected_pavement_version:
+        pmatch = re.search(r'^ACTIVE_PAVEMENT_TILE_VERSION\s*=\s*"([^"]+)"', text, flags=re.MULTILINE)
+        if not pmatch:
+            errors.append("cloudflare/wrangler.toml is missing ACTIVE_PAVEMENT_TILE_VERSION")
+        elif pmatch.group(1) != expected_pavement_version:
+            errors.append(
+                f"cloudflare/wrangler.toml ACTIVE_PAVEMENT_TILE_VERSION={pmatch.group(1)!r} "
+                f"does not match backend/data_bundle.json ({expected_pavement_version!r})"
+            )
     return errors
 
 
-def update_wrangler_version(expected_version: str) -> bool:
+def update_wrangler_version(expected_version: str, expected_pavement_version: str | None = None) -> bool:
     text = WRANGLER_TOML_PATH.read_text(encoding="utf-8")
     updated, count = re.subn(
         r'^(ACTIVE_TILE_VERSION\s*=\s*)"[^"]+"',
@@ -69,6 +85,25 @@ def update_wrangler_version(expected_version: str) -> bool:
     )
     if count != 1:
         raise RuntimeError("Could not update ACTIVE_TILE_VERSION in cloudflare/wrangler.toml")
+    if expected_pavement_version:
+        if re.search(r'^ACTIVE_PAVEMENT_TILE_VERSION\s*=', updated, flags=re.MULTILINE):
+            updated, pcount = re.subn(
+                r'^(ACTIVE_PAVEMENT_TILE_VERSION\s*=\s*)"[^"]+"',
+                rf'\1"{expected_pavement_version}"',
+                updated,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            if pcount != 1:
+                raise RuntimeError("Could not update ACTIVE_PAVEMENT_TILE_VERSION in cloudflare/wrangler.toml")
+        else:
+            updated = re.sub(
+                r'^(ACTIVE_TILE_VERSION\s*=\s*"[^"]+")$',
+                rf'\1\nACTIVE_PAVEMENT_TILE_VERSION = "{expected_pavement_version}"',
+                updated,
+                count=1,
+                flags=re.MULTILINE,
+            )
     if updated != text:
         WRANGLER_TOML_PATH.write_text(updated, encoding="utf-8")
         return True
@@ -76,15 +111,15 @@ def update_wrangler_version(expected_version: str) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Sync canonical MapLibre styles & tile version to Cloudflare Worker.")
-    parser.add_argument("--check", action="store_true", help="Verify generated files and version match without writing.")
+    parser = argparse.ArgumentParser(description="Sync canonical MapLibre styles & tile versions to Cloudflare Worker.")
+    parser.add_argument("--check", action="store_true", help="Verify generated files and versions match without writing.")
     args = parser.parse_args()
 
-    expected_version = get_bundle_tile_version()
+    expected_version, expected_pavement_version = get_bundle_tile_versions()
     expected_js = render_styles_module()
 
     if args.check:
-        errors = check_wrangler_version(expected_version)
+        errors = check_wrangler_version(expected_version, expected_pavement_version)
         if not OUT_PATH.exists():
             errors.append(f"Missing generated file: {OUT_PATH.relative_to(REPO_ROOT)}")
         elif OUT_PATH.read_text(encoding="utf-8") != expected_js:
@@ -95,13 +130,15 @@ def main() -> int:
             for err in errors:
                 print(f"ERROR: {err}", file=sys.stderr)
             return 1
-        print(f"OK: Cloudflare styles and ACTIVE_TILE_VERSION ({expected_version}) are in sync.")
+        pave_suffix = f", ACTIVE_PAVEMENT_TILE_VERSION={expected_pavement_version}" if expected_pavement_version else ""
+        print(f"OK: Cloudflare styles and ACTIVE_TILE_VERSION ({expected_version}{pave_suffix}) are in sync.")
         return 0
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(expected_js, encoding="utf-8")
-    changed_toml = update_wrangler_version(expected_version)
-    print(f"Wrote {OUT_PATH.relative_to(REPO_ROOT)} (ACTIVE_TILE_VERSION={expected_version}, wrangler_updated={changed_toml})")
+    changed_toml = update_wrangler_version(expected_version, expected_pavement_version)
+    pave_suffix = f", ACTIVE_PAVEMENT_TILE_VERSION={expected_pavement_version}" if expected_pavement_version else ""
+    print(f"Wrote {OUT_PATH.relative_to(REPO_ROOT)} (ACTIVE_TILE_VERSION={expected_version}{pave_suffix}, wrangler_updated={changed_toml})")
     return 0
 
 

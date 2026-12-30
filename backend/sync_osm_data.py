@@ -71,6 +71,28 @@ OSM_TILES = {
         ],
         "description": "Boulder-Broomfield seam + Erie, Gunbarrel, and Westminster corridors",
     },
+    "denver_corridor": {
+        "filename": "denver_corridor_osm_data.json",
+        "bboxes": [
+            # North-east I-25 corridor: Thornton, Northglenn, Federal Heights, east Westminster
+            (39.850, -104.985, 40.030, -104.880),
+            # Mid-west corridor: Arvada, Golden, Standley Lake south, Wheat Ridge north
+            (39.750, -105.260, 39.855, -105.050),
+            # Mid-east corridor: Clear Creek, Adams County, North Denver, Commerce City west
+            (39.750, -105.055, 39.855, -104.880),
+        ],
+        "description": "Westminster/Thornton/Northglenn, Arvada, Golden, Wheat Ridge, and North Denver corridor",
+    },
+    "denver_metro": {
+        "filename": "denver_metro_osm_data.json",
+        "bboxes": [
+            # West Denver & Lakewood: Lakewood, Wheat Ridge south, Golden south, Bear Creek
+            (39.650, -105.220, 39.755, -105.040),
+            # Central & South Denver: Downtown, LoHi, RiNo, Cap Hill, City Park, Wash Park, Cherry Creek, Central Park
+            (39.650, -105.045, 39.755, -104.880),
+        ],
+        "description": "Central/South Denver, Lakewood, and Bear Creek / Cherry Creek corridors",
+    },
     "longmont": {
         "filename": "longmont_osm_data.json",
         "bboxes": [(40.100, -105.200, 40.200, -105.030)],
@@ -551,7 +573,7 @@ def main():
         rel_elements = fetch_overpass_bike_relations(UNIFIED_SERVICE_BBOX)
         membership = extract_bike_route_way_membership(rel_elements)
         print(f"[OSM] Loaded {len(rel_elements)} bicycle route relations covering {len(membership)} member ways")
-        target_tiles = args.tile or ["boulder", "broomfield", "corridor"]
+        target_tiles = args.tile or ["boulder", "broomfield", "corridor", "denver_corridor", "denver_metro"]
         for tile_name in target_tiles:
             path = os.path.join(BACKEND_DIR, OSM_TILES[tile_name]["filename"])
             if not os.path.exists(path):

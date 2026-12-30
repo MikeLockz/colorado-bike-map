@@ -31,7 +31,7 @@ class MapViewModel {
     var activeRegionId: String = "boulder"
     var unifiedRoutingEnabled: Bool = false
     var unifiedGraphId: String = "front_range"
-    var serviceBbox: [Double] = [39.85, -105.30, 40.105, -104.98]
+    var serviceBbox: [Double] = [39.65, -105.30, 40.105, -104.88]
     var mapViewportCenter: CLLocationCoordinate2D?
     var defaultRegionId: String = "boulder"
     private var allRegionPresets: [PresetConfig] = []
@@ -2902,6 +2902,42 @@ class MapViewModel {
                 defaultZoom: 13,
                 capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
                 displayOrder: 5
+            ),
+            RoutingRegion(
+                id: "arvada",
+                name: "Arvada",
+                bbox: [39.77, -105.19, 39.86, -105.03],
+                center: [39.810, -105.100],
+                defaultZoom: 13,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 6
+            ),
+            RoutingRegion(
+                id: "golden",
+                name: "Golden",
+                bbox: [39.71, -105.26, 39.79, -105.15],
+                center: [39.755, -105.221],
+                defaultZoom: 13,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 7
+            ),
+            RoutingRegion(
+                id: "lakewood",
+                name: "Lakewood & Wheat Ridge",
+                bbox: [39.66, -105.17, 39.79, -105.04],
+                center: [39.725, -105.095],
+                defaultZoom: 13,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 8
+            ),
+            RoutingRegion(
+                id: "denver",
+                name: "Denver",
+                bbox: [39.65, -105.06, 39.80, -104.88],
+                center: [39.745, -104.990],
+                defaultZoom: 12,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 9
             )
         ]
         self.defaultRegionId = "boulder"

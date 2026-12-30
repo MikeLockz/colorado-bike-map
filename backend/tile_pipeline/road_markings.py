@@ -68,6 +68,8 @@ _DEFAULT_OSM_GLOBS = (
     "boulder_osm_data.json",
     "broomfield_osm_data.json",
     "front_range_corridor_osm_data.json",
+    "denver_corridor_osm_data.json",
+    "denver_metro_osm_data.json",
 )
 
 _BIKE_LANE_TAGS = frozenset({"lane", "track", "opposite_lane", "opposite_track", "buffered_lane"})
@@ -202,6 +204,17 @@ def _load_osm_elements(
     osm_paths: list[str] | None = None,
     osm_data: dict | None = None,
 ) -> tuple[dict[int, tuple[float, float]], dict[int, dict], list[dict]]:
+    if osm_data is None:
+        existing_paths = [p for p in (osm_paths or default_osm_paths()) if p and os.path.isfile(p)]
+        if existing_paths:
+            try:
+                import bike_routing_core  # type: ignore
+
+                if hasattr(bike_routing_core, "rust_load_filtered_osm_files"):
+                    return bike_routing_core.rust_load_filtered_osm_files(existing_paths, True)
+            except Exception:
+                pass
+
     nodes: dict[int, tuple[float, float]] = {}
     node_tags: dict[int, dict] = {}
     ways_by_id: dict[int, dict] = {}
@@ -389,11 +402,14 @@ def _measure_curb_half_widths(
     if not curb_grid:
         return [fallback_half_m] * len(pts), [fallback_half_m] * len(pts)
 
-    raw_r: list[float | None] = []
-    raw_l: list[float | None] = []
-    for (px, py), (tx, ty) in zip(pts, tangents):
-        raw_r.append(_raycast_curb_distance(px, py, tx, ty, ty, -tx, lon0, lat0, mx, my, curb_grid))
-        raw_l.append(_raycast_curb_distance(px, py, tx, ty, -ty, tx, lon0, lat0, mx, my, curb_grid))
+    if hasattr(curb_grid, "measure_curb_half_widths"):
+        raw_r, raw_l = curb_grid.measure_curb_half_widths(pts, tangents, lon0, lat0, mx, my)
+    else:
+        raw_r = []
+        raw_l = []
+        for (px, py), (tx, ty) in zip(pts, tangents):
+            raw_r.append(_raycast_curb_distance(px, py, tx, ty, ty, -tx, lon0, lat0, mx, my, curb_grid))
+            raw_l.append(_raycast_curb_distance(px, py, tx, ty, -ty, tx, lon0, lat0, mx, my, curb_grid))
 
     smooth_r, _ = _smooth_curb_distances(raw_r, cum, fallback_half_m)
     smooth_l, _ = _smooth_curb_distances(raw_l, cum, fallback_half_m)
@@ -508,6 +524,10 @@ def _clip_crosswalk_to_pavement_curbs(
     """
     if not curb_grid or len(coords) < 2:
         return [coords]
+    if hasattr(curb_grid, "clip_crosswalk"):
+        pts_in = [(float(p[0]), float(p[1])) for p in coords]
+        pieces_t = curb_grid.clip_crosswalk(pts_in, float(curb_inset_m), float(min_span_m))
+        return [[[lon, lat] for lon, lat in piece] for piece in pieces_t]
 
     lon0, lat0 = float(coords[0][0]), float(coords[0][1])
     mx, my = _meters_per_deg(lat0)
@@ -706,6 +726,7 @@ def build_road_markings_features(
     aerial_markings_path: object = _UNSET,
     aerial_markings_data: dict | None = None,
     layer_name: str = MARKINGS_LAYER_NAME,
+    curb_index: object | None = None,
 ) -> tuple[list[dict], dict]:
     """Build Apple-Maps-style lane dividers, tapered centerlines, crisp turn arrows, and crosswalks."""
     nodes, node_tags, ways = _load_osm_elements(osm_paths=osm_paths, osm_data=osm_data)
@@ -722,35 +743,48 @@ def build_road_markings_features(
         aerial_markings_data=aerial_markings_data,
     )
 
+    aerial_zone_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)
+    _az_cell = 0.002
+    for z_lon, z_lat, z_rad in aerial_zones:
+        pad = max(0.0005, z_rad / 80000.0)
+        for cell in _grid_cells_for_bbox(z_lon - pad, z_lat - pad, z_lon + pad, z_lat + pad, _az_cell):
+            aerial_zone_grid[cell].append((z_lon, z_lat, z_rad))
+
     def _inside_aerial_zone(lon: float, lat: float) -> bool:
-        if not aerial_zones:
+        if not aerial_zone_grid:
+            return False
+        bucket = aerial_zone_grid.get((int(math.floor(lon / _az_cell)), int(math.floor(lat / _az_cell))))
+        if not bucket:
             return False
         mx_z, my_z = _meters_per_deg(lat)
-        for z_lon, z_lat, z_rad in aerial_zones:
+        for z_lon, z_lat, z_rad in bucket:
             if math.hypot((lon - z_lon) * mx_z, (lat - z_lat) * my_z) <= z_rad:
                 return True
         return False
 
-    # Index aerial stop-bar segments so OSM turn arrows never collide with painted white stop bars
-    aerial_stop_bars: list[tuple[float, float, float, float]] = []
+    # Index aerial stop-bar segments in a spatial grid so OSM turn arrows never collide with painted white stop bars
+    aerial_stop_bar_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
+    _sb_cell = 0.001
     for raw_f in aerial_raw_features:
         if str((raw_f.get("properties") or {}).get("mark_kind") or "") != "stop_bar":
             continue
         g = raw_f.get("geometry") or {}
         c = g.get("coordinates") or []
         if g.get("type") == "LineString" and len(c) >= 2:
-            aerial_stop_bars.append((float(c[0][0]), float(c[0][1]), float(c[-1][0]), float(c[-1][1])))
+            x0, y0, x1, y1 = float(c[0][0]), float(c[0][1]), float(c[-1][0]), float(c[-1][1])
+            for cell in _grid_cells_for_bbox(
+                min(x0, x1) - 0.0002, min(y0, y1) - 0.0002, max(x0, x1) + 0.0002, max(y0, y1) + 0.0002, _sb_cell
+            ):
+                aerial_stop_bar_grid[cell].append((x0, y0, x1, y1))
 
     def _near_aerial_stop_bar(lon: float, lat: float, radius_m: float = 3.8) -> bool:
-        if not aerial_stop_bars:
+        if not aerial_stop_bar_grid:
+            return False
+        bucket = aerial_stop_bar_grid.get((int(math.floor(lon / _sb_cell)), int(math.floor(lat / _sb_cell))))
+        if not bucket:
             return False
         mx_s, my_s = _meters_per_deg(lat)
-        for x0, y0, x1, y1 in aerial_stop_bars:
-            # Fast bounding check (~40m)
-            if abs(lon - x0) > 0.0005 and abs(lon - x1) > 0.0005:
-                continue
-            if abs(lat - y0) > 0.0004 and abs(lat - y1) > 0.0004:
-                continue
+        for x0, y0, x1, y1 in bucket:
             ax, ay = (x0 - lon) * mx_s, (y0 - lat) * my_s
             bx, by = (x1 - lon) * mx_s, (y1 - lat) * my_s
             dx, dy = bx - ax, by - ay
@@ -927,7 +961,10 @@ def build_road_markings_features(
                 lats = [pt[1] for pt in coords]
                 road_bboxes.append((min(lons) - 0.0002, min(lats) - 0.0002, max(lons) + 0.0002, max(lats) + 0.0002))
 
-    curb_grid = _build_road_curb_index_for_markings(pavement_features or [], road_bboxes)
+    if curb_index is not None:
+        curb_grid = curb_index
+    else:
+        curb_grid = _build_road_curb_index_for_markings(pavement_features or [], road_bboxes)
 
     # Spatial index of true intersection coordinates so turn arrows never land inside an intersection box
     inter_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)

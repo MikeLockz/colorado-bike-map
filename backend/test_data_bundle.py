@@ -586,6 +586,63 @@ class DataBundleAndSlimmingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match"):
                 data_bundle.load_manifest(manifest_path)
 
+    def test_pack_tiles_and_fetch_road_pavement_override(self):
+        gis_bytes = b'{"elements":[]}'
+        bike_bytes = b"PMTiles\x03bike-v1"
+        pave_bytes = b"PMTiles\x03pavement-v2"
+        gis_sha = hashlib.sha256(gis_bytes).hexdigest()
+        bike_sha = hashlib.sha256(bike_bytes).hexdigest()
+        pave_sha = hashlib.sha256(pave_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_dir = os.path.join(tmpdir, "src")
+            dest_dir = os.path.join(tmpdir, "dest")
+            os.makedirs(src_dir)
+            os.makedirs(dest_dir)
+            with open(os.path.join(src_dir, "road-pavement.pmtiles"), "wb") as f:
+                f.write(pave_bytes)
+            with open(os.path.join(dest_dir, "a.json"), "wb") as f:
+                f.write(gis_bytes)
+            with open(os.path.join(dest_dir, "bike-routes.pmtiles"), "wb") as f:
+                f.write(bike_bytes)
+
+            manifest_path = os.path.join(tmpdir, "data_bundle.json")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "tag": "front-range-data-base",
+                    "asset": "base.tar.zst",
+                    "url": "https://example.com/base.tar.zst",
+                    "sha256": "e" * 64,
+                    "files": {
+                        "a.json": gis_sha,
+                        "bike-routes.pmtiles": bike_sha,
+                    },
+                }, f)
+
+            out_pave = os.path.join(tmpdir, "pavement-tiles-v2.pmtiles")
+            rc = data_bundle.main([
+                "pack-tiles",
+                "--target", "road-pavement",
+                "--source-dir", src_dir,
+                "--manifest", manifest_path,
+                "--output", out_pave,
+                "--version", "2026-12-30-v1",
+            ])
+            self.assertEqual(rc, 0)
+            updated = data_bundle.load_manifest(manifest_path)
+            self.assertEqual(updated["files"]["road-pavement.pmtiles"], pave_sha)
+            self.assertEqual(updated["road_pavement_pmtiles"]["tag"], "pavement-tiles-2026-12-30-v1")
+
+            rc_fetch = data_bundle.main([
+                "fetch",
+                "--manifest", manifest_path,
+                "--dest", dest_dir,
+                "--local-pavement-pmtiles", out_pave,
+            ])
+            self.assertEqual(rc_fetch, 0)
+            with open(os.path.join(dest_dir, "road-pavement.pmtiles"), "rb") as f:
+                self.assertEqual(f.read(), pave_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

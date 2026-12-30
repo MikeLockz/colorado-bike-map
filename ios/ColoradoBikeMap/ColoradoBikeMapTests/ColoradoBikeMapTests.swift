@@ -38,7 +38,10 @@ struct ColoradoBikeMapTests {
 
         #expect(config.defaultRegion == "boulder")
         #expect(config.regions["boulder"]?.id == "boulder")
-        #expect(config.regions["boulder"]?.center == [40.025, -105.24])
+        let center = try #require(config.regions["boulder"]?.center)
+        #expect(center.count == 2)
+        #expect(abs(center[0] - 40.025) < 1e-9)
+        #expect(abs(center[1] - (-105.24)) < 1e-9)
         #expect(config.regions["boulder"]?.capabilities.playgrounds == true)
     }
 
@@ -877,6 +880,10 @@ struct ColoradoBikeMapTests {
         #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.952, longitude: -105.168)) == "superior")
         #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 40.025, longitude: -105.050)) == "erie")
         #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.895, longitude: -105.055)) == "westminster")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.810, longitude: -105.100)) == "arvada")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.755, longitude: -105.221)) == "golden")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.725, longitude: -105.095)) == "lakewood")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.745, longitude: -104.990)) == "denver")
 
         // Corridor coordinate (Davidson Mesa) falls back to nearest named region within service area
         let corridorRegion = vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.970, longitude: -105.175))

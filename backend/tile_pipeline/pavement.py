@@ -26,7 +26,7 @@ from statistics import median
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_PAVEMENT_PATH = os.path.join(BACKEND_DIR, "drcog_pavement_polygons.json")
 PAVEMENT_LAYER_NAME = "road_pavement"
-PAVEMENT_MIN_ZOOM = 14
+PAVEMENT_MIN_ZOOM = 15
 PAVEMENT_MAX_ZOOM = 15
 
 # Grid resolution in degrees (~100 m coarse bike-lane filter, ~25 m curb lookup)
@@ -368,6 +368,8 @@ def _raycast_curb_distance(
     """
     if not curb_grid:
         return None
+    if hasattr(curb_grid, "raycast_curb_distance"):
+        return curb_grid.raycast_curb_distance(px, py, tx, ty, nx, ny, lon0, lat0, mx, my)
     p_lon = lon0 + px / mx
     p_lat = lat0 + py / my
     e_lon = lon0 + (px + nx * _MAX_CURB_HIT_M) / mx
@@ -535,12 +537,15 @@ def snap_polyline_to_curb(
     # Standard (East=+x, North=+y) outward normal:
     # Right of travel T=(tx,ty) is (ty, -tx); Left is (-ty, tx).
     sign = 1.0 if side == "right" else -1.0
-    raw_hits: list[float | None] = []
-    for (px, py), (tx, ty) in zip(pts, tangents):
-        nx = sign * ty
-        ny = -sign * tx
-        hit = _raycast_curb_distance(px, py, tx, ty, nx, ny, lon0, lat0, mx, my, curb_grid)
-        raw_hits.append(hit)
+    if hasattr(curb_grid, "raycast_side_batch"):
+        raw_hits = curb_grid.raycast_side_batch(pts, tangents, sign, lon0, lat0, mx, my)
+    else:
+        raw_hits = []
+        for (px, py), (tx, ty) in zip(pts, tangents):
+            nx = sign * ty
+            ny = -sign * tx
+            hit = _raycast_curb_distance(px, py, tx, ty, nx, ny, lon0, lat0, mx, my, curb_grid)
+            raw_hits.append(hit)
 
     fallback_m = _fallback_curb_distance_m(props)
     curb_dists, used_pavement = _smooth_curb_distances(raw_hits, cum_lens, fallback_m)
@@ -751,11 +756,14 @@ def snap_polyline_to_travel_lane(
         return coords, [0.5 * _SHARROW_STD_LANE_WIDTH_M] * len(coords), False
     tangents = _compute_vertex_tangents(pts)
 
-    raw_r: list[float | None] = []
-    raw_l: list[float | None] = []
-    for (px, py), (tx, ty) in zip(pts, tangents):
-        raw_r.append(_raycast_curb_distance(px, py, tx, ty, ty, -tx, lon0, lat0, mx, my, curb_grid))
-        raw_l.append(_raycast_curb_distance(px, py, tx, ty, -ty, tx, lon0, lat0, mx, my, curb_grid))
+    if hasattr(curb_grid, "measure_curb_half_widths"):
+        raw_r, raw_l = curb_grid.measure_curb_half_widths(pts, tangents, lon0, lat0, mx, my)
+    else:
+        raw_r = []
+        raw_l = []
+        for (px, py), (tx, ty) in zip(pts, tangents):
+            raw_r.append(_raycast_curb_distance(px, py, tx, ty, ty, -tx, lon0, lat0, mx, my, curb_grid))
+            raw_l.append(_raycast_curb_distance(px, py, tx, ty, -ty, tx, lon0, lat0, mx, my, curb_grid))
 
     fallback_m = _fallback_curb_distance_m(props)
     curb_r, used_pavement = _smooth_curb_distances(raw_r, cum_lens, fallback_m)
@@ -830,11 +838,14 @@ def _measure_centered_sharrow_ribbon(
         return list(coords), [0.5 * _SHARROW_STD_LANE_WIDTH_M] * len(coords)
     tangents = _compute_vertex_tangents(pts)
 
-    raw_r: list[float | None] = []
-    raw_l: list[float | None] = []
-    for (px, py), (tx, ty) in zip(pts, tangents):
-        raw_r.append(_raycast_curb_distance(px, py, tx, ty, ty, -tx, lon0, lat0, mx, my, curb_grid))
-        raw_l.append(_raycast_curb_distance(px, py, tx, ty, -ty, tx, lon0, lat0, mx, my, curb_grid))
+    if hasattr(curb_grid, "measure_curb_half_widths"):
+        raw_r, raw_l = curb_grid.measure_curb_half_widths(pts, tangents, lon0, lat0, mx, my)
+    else:
+        raw_r = []
+        raw_l = []
+        for (px, py), (tx, ty) in zip(pts, tangents):
+            raw_r.append(_raycast_curb_distance(px, py, tx, ty, ty, -tx, lon0, lat0, mx, my, curb_grid))
+            raw_l.append(_raycast_curb_distance(px, py, tx, ty, -ty, tx, lon0, lat0, mx, my, curb_grid))
 
     fallback_m = _fallback_curb_distance_m(props)
     curb_r, used_r = _smooth_curb_distances(raw_r, cum_lens, fallback_m)
@@ -1646,7 +1657,7 @@ def _build_aerial_intersection_throats(
                     "has_bike_throat": False,
                 })
 
-    return throats
+    return _ThroatIndex(throats)
 
 
 def _clip_line_outside_throat(
@@ -1751,6 +1762,51 @@ def _point_in_throat(
     return True
 
 
+class _ThroatIndex(list):
+    """List of throat dicts with an O(1) spatial grid index for fast bbox/point queries."""
+
+    def __init__(self, items: list[dict], cell_deg: float = 0.002):
+        super().__init__(items)
+        self._cell_deg = cell_deg
+        grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for idx, th in enumerate(items):
+            min_lon, min_lat, max_lon, max_lat = th["bbox"]
+            for cell in _grid_cells_for_bbox(min_lon, min_lat, max_lon, max_lat, cell_deg):
+                grid[cell].append(idx)
+        self._grid = grid
+
+    def query_point(self, lon: float, lat: float) -> list[dict]:
+        gx = int(math.floor(lon / self._cell_deg))
+        gy = int(math.floor(lat / self._cell_deg))
+        idxs = self._grid.get((gx, gy))
+        if not idxs:
+            return []
+        return [self[i] for i in idxs]
+
+    def query_bbox(self, min_lon: float, min_lat: float, max_lon: float, max_lat: float) -> list[dict]:
+        gx0 = int(math.floor(min_lon / self._cell_deg))
+        gx1 = int(math.floor(max_lon / self._cell_deg))
+        gy0 = int(math.floor(min_lat / self._cell_deg))
+        gy1 = int(math.floor(max_lat / self._cell_deg))
+        if gx0 == gx1 and gy0 == gy1:
+            idxs = self._grid.get((gx0, gy0))
+            if not idxs:
+                return []
+            return [self[i] for i in idxs]
+        seen: set[int] = set()
+        out_idxs: list[int] = []
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                for i in self._grid.get((gx, gy), ()):
+                    if i not in seen:
+                        seen.add(i)
+                        out_idxs.append(i)
+        if not out_idxs:
+            return []
+        out_idxs.sort()
+        return [self[i] for i in out_idxs]
+
+
 def _point_in_any_throat(
     pt: list[float],
     throats: list[dict] | None,
@@ -1760,7 +1816,12 @@ def _point_in_any_throat(
 ) -> bool:
     if not throats:
         return False
-    for th in throats:
+    cands = (
+        throats.query_point(float(pt[0]), float(pt[1]))
+        if isinstance(throats, _ThroatIndex)
+        else throats
+    )
+    for th in cands:
         if require_bike_throat and not th["has_bike_throat"]:
             continue
         if _point_in_throat(pt, th, planes_key=planes_key):
@@ -1783,9 +1844,21 @@ def _clip_line_outside_throats(
     strictly inside that throat (e.g. a bike lane ending at a cross-street or transitioning
     to a sharrow across the intersection, while continuous through-lanes pass uninterrupted).
     """
+    if not throats or len(coords) < 2:
+        return [coords], False
+    if isinstance(throats, _ThroatIndex):
+        min_lon = min(float(p[0]) for p in coords)
+        max_lon = max(float(p[0]) for p in coords)
+        min_lat = min(float(p[1]) for p in coords)
+        max_lat = max(float(p[1]) for p in coords)
+        cands = throats.query_bbox(min_lon, min_lat, max_lon, max_lat)
+        if not cands:
+            return [coords], False
+    else:
+        cands = throats
     active: list[list[list[float]]] = [coords]
     did_clip = False
-    for th in throats:
+    for th in cands:
         bike_th = bool(th["has_bike_throat"])
         if require_bike_throat and not bike_th and not clip_terminating:
             continue
@@ -3251,9 +3324,10 @@ def prepare_curb_snapped_bike_features(
     pavement_features: list[dict],
     *,
     marking_features: list[dict] | None = None,
+    curb_index: object | None = None,
 ) -> tuple[list[dict], dict]:
     """Emit curb-snapped z15+ dedicated/protected bike lanes while keeping z8-z14 centerlines intact."""
-    curb_grid = _build_curb_segment_index(pavement_features, bike_features)
+    curb_grid = curb_index if curb_index is not None else _build_curb_segment_index(pavement_features, bike_features)
     marking_grid = _build_lane_marking_index(marking_features)
     aerial_throats = _build_aerial_intersection_throats(marking_features)
     passthrough: list[dict] = []

@@ -247,6 +247,44 @@ def optimize_minzoom_assignments(
     if len(active_ids) < 2:
         return dict(stats)
 
+    # Full native Rust solver (spatial graphs + iterative energy convergence) when available.
+    try:
+        import bike_routing_core  # type: ignore
+
+        if hasattr(bike_routing_core, "rust_optimize_minzoom_assignments"):
+            sk_intern: dict[tuple[str, str], int] = {}
+            sk_ids: list[int] = []
+            for i in active_ids:
+                sk = style_keys[i]
+                sid = sk_intern.get(sk)
+                if sid is None:
+                    sid = len(sk_intern)
+                    sk_intern[sk] = sid
+                sk_ids.append(sid)
+            new_mzs, rust_stats = bike_routing_core.rust_optimize_minzoom_assignments(
+                active_ids,
+                [[(float(p[0]), float(p[1])) for p in coords_by_i[i]] for i in active_ids],
+                [lens[i] for i in active_ids],
+                [starts[i] for i in active_ids],
+                [ends[i] for i in active_ids],
+                [t_starts[i] for i in active_ids],
+                [t_ends[i] for i in active_ids],
+                [feat_slugs[i] for i in active_ids],
+                sk_ids,
+                [tiers[i] for i in active_ids],
+                [fac_ranks[i] for i in active_ids],
+                [mz[i] for i in active_ids],
+                [orig_z[i] for i in active_ids],
+                int(floor_z),
+                int(ceil_z),
+                int(max_rounds),
+            )
+            for orig_i, opt_z in zip(active_ids, new_mzs):
+                emitted[orig_i][2]["tippecanoe"]["minzoom"] = int(opt_z)
+            return dict(rust_stats)
+    except Exception:
+        pass
+
     active_set = set(active_ids)
 
     def _priority_key(i: int) -> tuple:
@@ -255,233 +293,294 @@ def optimize_minzoom_assignments(
     # ------------------------------------------------------------------
     # 2. Precompute Static Spatial Adjacency Graphs (built ONCE)
     # ------------------------------------------------------------------
-    # 2a. Endpoint grid (0.0003 deg ~= 26-33 m) + Interior sample grid (0.00025 deg ~= 22-28 m)
-    ep_inv = 1.0 / 0.0003
-    ep_grid: dict[tuple[int, int], list[tuple[float, float, int, int]]] = defaultdict(list)
-    pt_inv = 1.0 / 0.00025
-    pt_grid: dict[tuple[int, int], list[tuple[float, float, float, float, int]]] = defaultdict(list)
+    rust_spatial = None
+    try:
+        import bike_routing_core  # type: ignore
 
-    for i in active_ids:
-        slon, slat = starts[i]
-        elon, elat = ends[i]
-        ep_grid[(int(math.floor(slon * ep_inv)), int(math.floor(slat * ep_inv)))].append((slon, slat, i, 0))
-        ep_grid[(int(math.floor(elon * ep_inv)), int(math.floor(elat * ep_inv)))].append((elon, elat, i, 1))
-        for mlon, mlat, tx, ty, _slen in _subdivide_pts(coords_by_i[i], step_m=8.0):
-            pt_grid[(int(math.floor(mlon * pt_inv)), int(math.floor(mlat * pt_inv)))].append((mlon, mlat, tx, ty, i))
+        if hasattr(bike_routing_core, "rust_build_minzoom_spatial_graphs"):
+            rust_spatial = bike_routing_core.rust_build_minzoom_spatial_graphs(
+                active_ids,
+                [[(float(p[0]), float(p[1])) for p in coords_by_i[i]] for i in active_ids],
+                [lens[i] for i in active_ids],
+                [starts[i] for i in active_ids],
+                [ends[i] for i in active_ids],
+                [t_starts[i] for i in active_ids],
+                [t_ends[i] for i in active_ids],
+                [feat_slugs[i] for i in active_ids],
+                [orig_z[i] for i in active_ids],
+            )
+    except Exception:
+        rust_spatial = None
 
-    # Touch adjacency maps:
-    # - touch6_adj: exact z15 truth (ep <= 6 m, tj <= 5 m)
-    # - touch10_adj: overview connectivity (ep <= 10 m, tj <= 6 m)
-    # - end_touch10[(i, end_flag)]: list of (nb, dist_m, is_tj, nb_tx, nb_ty)
-    # - end_touch15[(i, end_flag)]: list of (nb, dist_m, is_tj, nb_tx, nb_ty) for undershoot/featured checks
     touch6_adj: dict[int, set[int]] = defaultdict(set)
     touch10_adj: dict[int, set[int]] = defaultdict(set)
     feat_touch15_adj: dict[int, set[int]] = defaultdict(set)
     end_touch6: dict[tuple[int, int], list[tuple[int, float, bool]]] = defaultdict(list)
     end_touch10: dict[tuple[int, int], list[tuple[int, float, bool, float, float]]] = defaultdict(list)
     end_undershoot15: dict[tuple[int, int], list[tuple[int, float, float, float]]] = defaultdict(list)
-
-    for i in active_ids:
-        slug_i = feat_slugs[i]
-        for ef, (lon, lat) in ((0, starts[i]), (1, ends[i])):
-            sx = _scale_x(lat)
-            cx, cy = int(math.floor(lon * ep_inv)), int(math.floor(lat * ep_inv))
-            seen_ep_nb: dict[int, float] = {}
-            for dcx in (-1, 0, 1):
-                for dcy in (-1, 0, 1):
-                    for px, py, j, _jef in ep_grid.get((cx + dcx, cy + dcy), ()):
-                        if j == i:
-                            continue
-                        d = math.hypot((px - lon) * sx, (py - lat) * 110540.0)
-                        if d <= 15.0 and (j not in seen_ep_nb or d < seen_ep_nb[j]):
-                            seen_ep_nb[j] = d
-            for j, d in seen_ep_nb.items():
-                if d <= 6.0:
-                    touch6_adj[i].add(j)
-                    touch6_adj[j].add(i)
-                    end_touch6[(i, ef)].append((j, d, False))
-                if d <= 10.0:
-                    touch10_adj[i].add(j)
-                    touch10_adj[j].add(i)
-                    end_touch10[(i, ef)].append((j, d, False, 0.0, 0.0))
-                if d <= 15.0 and slug_i and slug_i == feat_slugs[j]:
-                    feat_touch15_adj[i].add(j)
-                    feat_touch15_adj[j].add(i)
-
-            # Interior point touches (T-junctions + 5-15 m undershoot targets)
-            pcx, pcy = int(math.floor(lon * pt_inv)), int(math.floor(lat * pt_inv))
-            best_pt: dict[int, tuple[float, float, float]] = {}
-            for dcx in (-1, 0, 1):
-                for dcy in (-1, 0, 1):
-                    for px, py, tx, ty, j in pt_grid.get((pcx + dcx, pcy + dcy), ()):
-                        if j == i:
-                            continue
-                        d = math.hypot((px - lon) * sx, (py - lat) * 110540.0)
-                        if d <= 15.5:
-                            prev = best_pt.get(j)
-                            if prev is None or d < prev[0]:
-                                best_pt[j] = (d, tx, ty)
-            for j, (d, tx, ty) in best_pt.items():
-                if d <= 5.0:
-                    touch6_adj[i].add(j)
-                    touch6_adj[j].add(i)
-                    end_touch6[(i, ef)].append((j, d, True))
-                if d <= 6.0:
-                    touch10_adj[i].add(j)
-                    touch10_adj[j].add(i)
-                    end_touch10[(i, ef)].append((j, d, True, tx, ty))
-                if d <= 10.0 and slug_i and slug_i == feat_slugs[j]:
-                    feat_touch15_adj[i].add(j)
-                    feat_touch15_adj[j].add(i)
-                if 5.0 < d <= 15.0:
-                    end_undershoot15[(i, ef)].append((j, d, tx, ty))
-
-    touch6_list = {k: list(v) for k, v in touch6_adj.items()}
-    touch10_list = {k: list(v) for k, v in touch10_adj.items()}
-    feat_touch15_list = {k: list(v) for k, v in feat_touch15_adj.items()}
-
-    # z15 truth connected components & pre-generalization orig_base_z components
-    z15_comp, z15_comp_members = _build_components_from_adj(active_ids, touch6_list)
-    z15_comp_len = {cid: sum(lens[m] for m in ms) for cid, ms in z15_comp_members.items()}
-
-    orig_comp_by_z: dict[int, dict[int, int]] = {}
-    orig_comp_len_by_z: dict[int, dict[int, float]] = {}
-    for z in target_zooms:
-        elig = [i for i in active_ids if orig_z[i] <= z]
-        oc, om = _build_components_from_adj(elig, touch6_list)
-        orig_comp_by_z[z] = oc
-        orig_comp_len_by_z[z] = {cid: sum(lens[m] for m in ms) for cid, ms in om.items()}
-
-    # Featured-route z15 truth components per slug
-    feat_by_slug: dict[str, list[int]] = defaultdict(list)
-    for i in active_ids:
-        if feat_slugs[i]:
-            feat_by_slug[feat_slugs[i]].append(i)
-    feat_z15_comp: dict[str, dict[int, int]] = {}
-    for slug, members in feat_by_slug.items():
-        fc_map, _ = _build_components_from_adj(members, feat_touch15_list)
-        feat_z15_comp[slug] = fc_map
-
-    # 2b. Parallel-Abreast Conflict Graph (5-40 m lateral, alignment >= 0.85)
-    # Computed ONCE using an oriented spatial segment grid (cell ~55 m).
-    # Skip z15-only local segments (orig_z >= 15) unless featured, since z15-only
-    # segments never appear at z<=13 and do not participate in overview side-flips.
-    par_inv = 1.0 / 0.0006
-    par_grid: dict[tuple[int, int], list[tuple[float, float, float, float, float, int]]] = defaultdict(list)
-    samples_by_i: dict[int, list[tuple[float, float, float, float, float]]] = {}
-    for i in active_ids:
-        if lens[i] < 10.0 or (orig_z[i] >= 15 and not feat_slugs[i]):
-            continue
-        spts = _subdivide_pts(coords_by_i[i], step_m=12.0)
-        samples_by_i[i] = spts
-        for mlon, mlat, tx, ty, slen in spts:
-            par_grid[(int(math.floor(mlon * par_inv)), int(math.floor(mlat * par_inv)))].append(
-                (mlon, mlat, tx, ty, slen, i)
-            )
-
-    par_pair_acc: dict[tuple[int, int], list[float]] = {}
-    for i, spts in samples_by_i.items():
-        slug_i = feat_slugs[i]
-        for mlon, mlat, tx, ty, slen in spts:
-            sx = _scale_x(mlat)
-            cx, cy = int(math.floor(mlon * par_inv)), int(math.floor(mlat * par_inv))
-            best_j: dict[int, float] = {}
-            for dcx in (-1, 0, 1):
-                for dcy in (-1, 0, 1):
-                    for plon, plat, ptx, pty, _pslen, j in par_grid.get((cx + dcx, cy + dcy), ()):
-                        if j <= i:
-                            continue
-                        slug_j = feat_slugs[j]
-                        if slug_i and slug_j and slug_i != slug_j:
-                            continue
-                        if abs(tx * ptx + ty * pty) < 0.85:
-                            continue
-                        dx = (mlon - plon) * sx
-                        dy = (mlat - plat) * 110540.0
-                        along = abs(dx * ptx + dy * pty)
-                        if along > 10.0:
-                            continue
-                        perp = abs(dx * (-pty) + dy * ptx)
-                        if 5.0 <= perp <= 40.0:
-                            if j not in best_j or perp < best_j[j]:
-                                best_j[j] = perp
-            for j, perp in best_j.items():
-                key = (i, j)
-                cur = par_pair_acc.get(key)
-                if cur is None:
-                    par_pair_acc[key] = [slen, perp * slen]
-                else:
-                    cur[0] += slen
-                    cur[1] += perp * slen
-
-    # parallel_adj[i] = list of (j, overlap_m, avg_perp_m) for pairs >= 14 m abreast
     parallel_adj: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
-    for (i, j), (ov_m, perp_sum) in par_pair_acc.items():
-        if ov_m >= 14.0:
-            avg_p = perp_sum / max(ov_m, 1e-6)
+    collinear_ep: dict[tuple[int, int], list[tuple[float, float, int, int]]] = defaultdict(list)
+    side_flip_adj: dict[tuple[int, int], list[tuple[int, int, float, float]]] = defaultdict(list)
+
+    if rust_spatial is not None:
+        for u, v in rust_spatial["touch6_edges"]:
+            touch6_adj[u].add(v)
+            touch6_adj[v].add(u)
+        for u, v in rust_spatial["touch10_edges"]:
+            touch10_adj[u].add(v)
+            touch10_adj[v].add(u)
+        for u, v in rust_spatial["feat_touch15_edges"]:
+            feat_touch15_adj[u].add(v)
+            feat_touch15_adj[v].add(u)
+        for i, ef, j, d, is_tj in rust_spatial["end_touch6"]:
+            end_touch6[(i, ef)].append((j, d, is_tj))
+        for i, ef, j, d, is_tj, tx, ty in rust_spatial["end_touch10"]:
+            end_touch10[(i, ef)].append((j, d, is_tj, tx, ty))
+        for i, ef, j, d, tx, ty in rust_spatial["end_undershoot15"]:
+            end_undershoot15[(i, ef)].append((j, d, tx, ty))
+
+        touch6_list = {k: list(v) for k, v in touch6_adj.items()}
+        touch10_list = {k: list(v) for k, v in touch10_adj.items()}
+        feat_touch15_list = {k: list(v) for k, v in feat_touch15_adj.items()}
+
+        z15_comp, z15_comp_members = _build_components_from_adj(active_ids, touch6_list)
+        z15_comp_len = {cid: sum(lens[m] for m in ms) for cid, ms in z15_comp_members.items()}
+
+        orig_comp_by_z: dict[int, dict[int, int]] = {}
+        orig_comp_len_by_z: dict[int, dict[int, float]] = {}
+        for z in target_zooms:
+            elig = [i for i in active_ids if orig_z[i] <= z]
+            oc, om = _build_components_from_adj(elig, touch6_list)
+            orig_comp_by_z[z] = oc
+            orig_comp_len_by_z[z] = {cid: sum(lens[m] for m in ms) for cid, ms in om.items()}
+
+        feat_by_slug: dict[str, list[int]] = defaultdict(list)
+        for i in active_ids:
+            if feat_slugs[i]:
+                feat_by_slug[feat_slugs[i]].append(i)
+        feat_z15_comp: dict[str, dict[int, int]] = {}
+        for slug, members in feat_by_slug.items():
+            fc_map, _ = _build_components_from_adj(members, feat_touch15_list)
+            feat_z15_comp[slug] = fc_map
+
+        for i, j, ov_m, avg_p in rust_spatial["parallel_pairs"]:
             parallel_adj[i].append((j, ov_m, avg_p))
             parallel_adj[j].append((i, ov_m, avg_p))
 
-    # 2c. Precompute opposite-side facing endpoint pairs (8-40 m lateral, |along| <= 35 m)
-    #     and collinear end-to-end continuation links (<= 6 m, dot <= -0.70, ordered by (dot, d))
-    #     for exact parity with barber-pole flicker evaluation.
-    collinear_ep: dict[tuple[int, int], list[tuple[float, float, int, int]]] = defaultdict(list)
-    for i in active_ids:
-        if lens[i] < 2.0:
-            continue
-        for ef, (lon_a, lat_a), (ta_x, ta_y) in ((0, starts[i], t_starts[i]), (1, ends[i], t_ends[i])):
-            if ta_x == 0.0 and ta_y == 0.0:
-                continue
-            sx = _scale_x(lat_a)
-            cx, cy = int(math.floor(lon_a * ep_inv)), int(math.floor(lat_a * ep_inv))
-            for dcx in (-1, 0, 1):
-                for dcy in (-1, 0, 1):
-                    for px, py, j, jef in ep_grid.get((cx + dcx, cy + dcy), ()):
-                        if j <= i or lens[j] < 2.0:
-                            continue
-                        d = math.hypot((px - lon_a) * sx, (py - lat_a) * 110540.0)
-                        if d > 6.0:
-                            continue
-                        tb_x, tb_y = t_starts[j] if jef == 0 else t_ends[j]
-                        dot = ta_x * tb_x + ta_y * tb_y
-                        if dot <= -0.70:
-                            collinear_ep[(i, ef)].append((dot, d, j, jef))
-                            collinear_ep[(j, jef)].append((dot, d, i, ef))
-    for k_c in collinear_ep:
-        collinear_ep[k_c].sort(key=lambda t: (t[0], t[1]))
+        for i, ef, j, jef, dot, d in rust_spatial["collinear_pairs"]:
+            collinear_ep[(i, ef)].append((dot, d, j, jef))
+            collinear_ep[(j, jef)].append((dot, d, i, ef))
+        for k_c in collinear_ep:
+            collinear_ep[k_c].sort(key=lambda t: (t[0], t[1]))
 
-    #     Cell size 0.0005 deg (~45 m) for side flips.
-    sf_inv = 1.0 / 0.0005
-    sf_grid: dict[tuple[int, int], list[tuple[float, float, float, float, int, int]]] = defaultdict(list)
-    for i in active_ids:
-        for ef, (lon, lat), (tx, ty) in ((0, starts[i], t_starts[i]), (1, ends[i], t_ends[i])):
-            if tx == 0.0 and ty == 0.0:
-                continue
-            sf_grid[(int(math.floor(lon * sf_inv)), int(math.floor(lat * sf_inv)))].append((lon, lat, tx, ty, i, ef))
+        for i, ef, j, jef, lat_shift, along in rust_spatial["side_flip_pairs"]:
+            side_flip_adj[(i, ef)].append((j, jef, lat_shift, along))
+            side_flip_adj[(j, jef)].append((i, ef, lat_shift, along))
+    else:
+        # 2a. Endpoint grid (0.0003 deg ~= 26-33 m) + Interior sample grid (0.00025 deg ~= 22-28 m)
+        ep_inv = 1.0 / 0.0003
+        ep_grid: dict[tuple[int, int], list[tuple[float, float, int, int]]] = defaultdict(list)
+        pt_inv = 1.0 / 0.00025
+        pt_grid: dict[tuple[int, int], list[tuple[float, float, float, float, int]]] = defaultdict(list)
 
-    # side_flip_adj[(i, ef)] = list of (j, jef, lat_shift_m, along_m)
-    side_flip_adj: dict[tuple[int, int], list[tuple[int, int, float, float]]] = defaultdict(list)
-    for i in active_ids:
-        zi = z15_comp[i]
-        for ef, (lon_a, lat_a), (ta_x, ta_y) in ((0, starts[i], t_starts[i]), (1, ends[i], t_ends[i])):
-            if ta_x == 0.0 and ta_y == 0.0:
+        for i in active_ids:
+            slon, slat = starts[i]
+            elon, elat = ends[i]
+            ep_grid[(int(math.floor(slon * ep_inv)), int(math.floor(slat * ep_inv)))].append((slon, slat, i, 0))
+            ep_grid[(int(math.floor(elon * ep_inv)), int(math.floor(elat * ep_inv)))].append((elon, elat, i, 1))
+            for mlon, mlat, tx, ty, _slen in _subdivide_pts(coords_by_i[i], step_m=8.0):
+                pt_grid[(int(math.floor(mlon * pt_inv)), int(math.floor(mlat * pt_inv)))].append((mlon, mlat, tx, ty, i))
+
+        for i in active_ids:
+            slug_i = feat_slugs[i]
+            for ef, (lon, lat) in ((0, starts[i]), (1, ends[i])):
+                sx = _scale_x(lat)
+                cx, cy = int(math.floor(lon * ep_inv)), int(math.floor(lat * ep_inv))
+                seen_ep_nb: dict[int, float] = {}
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for px, py, j, _jef in ep_grid.get((cx + dcx, cy + dcy), ()):
+                            if j == i:
+                                continue
+                            d = math.hypot((px - lon) * sx, (py - lat) * 110540.0)
+                            if d <= 15.0 and (j not in seen_ep_nb or d < seen_ep_nb[j]):
+                                seen_ep_nb[j] = d
+                for j, d in seen_ep_nb.items():
+                    if d <= 6.0:
+                        touch6_adj[i].add(j)
+                        touch6_adj[j].add(i)
+                        end_touch6[(i, ef)].append((j, d, False))
+                    if d <= 10.0:
+                        touch10_adj[i].add(j)
+                        touch10_adj[j].add(i)
+                        end_touch10[(i, ef)].append((j, d, False, 0.0, 0.0))
+                    if d <= 15.0 and slug_i and slug_i == feat_slugs[j]:
+                        feat_touch15_adj[i].add(j)
+                        feat_touch15_adj[j].add(i)
+
+                # Interior point touches (T-junctions + 5-15 m undershoot targets)
+                pcx, pcy = int(math.floor(lon * pt_inv)), int(math.floor(lat * pt_inv))
+                best_pt: dict[int, tuple[float, float, float]] = {}
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for px, py, tx, ty, j in pt_grid.get((pcx + dcx, pcy + dcy), ()):
+                            if j == i:
+                                continue
+                            d = math.hypot((px - lon) * sx, (py - lat) * 110540.0)
+                            if d <= 15.5:
+                                prev = best_pt.get(j)
+                                if prev is None or d < prev[0]:
+                                    best_pt[j] = (d, tx, ty)
+                for j, (d, tx, ty) in best_pt.items():
+                    if d <= 5.0:
+                        touch6_adj[i].add(j)
+                        touch6_adj[j].add(i)
+                        end_touch6[(i, ef)].append((j, d, True))
+                    if d <= 6.0:
+                        touch10_adj[i].add(j)
+                        touch10_adj[j].add(i)
+                        end_touch10[(i, ef)].append((j, d, True, tx, ty))
+                    if d <= 10.0 and slug_i and slug_i == feat_slugs[j]:
+                        feat_touch15_adj[i].add(j)
+                        feat_touch15_adj[j].add(i)
+                    if 5.0 < d <= 15.0:
+                        end_undershoot15[(i, ef)].append((j, d, tx, ty))
+
+        touch6_list = {k: list(v) for k, v in touch6_adj.items()}
+        touch10_list = {k: list(v) for k, v in touch10_adj.items()}
+        feat_touch15_list = {k: list(v) for k, v in feat_touch15_adj.items()}
+
+        # z15 truth connected components & pre-generalization orig_base_z components
+        z15_comp, z15_comp_members = _build_components_from_adj(active_ids, touch6_list)
+        z15_comp_len = {cid: sum(lens[m] for m in ms) for cid, ms in z15_comp_members.items()}
+
+        orig_comp_by_z = {}
+        orig_comp_len_by_z = {}
+        for z in target_zooms:
+            elig = [i for i in active_ids if orig_z[i] <= z]
+            oc, om = _build_components_from_adj(elig, touch6_list)
+            orig_comp_by_z[z] = oc
+            orig_comp_len_by_z[z] = {cid: sum(lens[m] for m in ms) for cid, ms in om.items()}
+
+        # Featured-route z15 truth components per slug
+        feat_by_slug = defaultdict(list)
+        for i in active_ids:
+            if feat_slugs[i]:
+                feat_by_slug[feat_slugs[i]].append(i)
+        feat_z15_comp = {}
+        for slug, members in feat_by_slug.items():
+            fc_map, _ = _build_components_from_adj(members, feat_touch15_list)
+            feat_z15_comp[slug] = fc_map
+
+        # 2b. Parallel-Abreast Conflict Graph (5-40 m lateral, alignment >= 0.85)
+        par_inv = 1.0 / 0.0006
+        par_grid: dict[tuple[int, int], list[tuple[float, float, float, float, float, int]]] = defaultdict(list)
+        samples_by_i: dict[int, list[tuple[float, float, float, float, float]]] = {}
+        for i in active_ids:
+            if lens[i] < 10.0 or (orig_z[i] >= 15 and not feat_slugs[i]):
                 continue
-            sx = _scale_x(lat_a)
-            cx, cy = int(math.floor(lon_a * sf_inv)), int(math.floor(lat_a * sf_inv))
-            for dcx in (-1, 0, 1):
-                for dcy in (-1, 0, 1):
-                    for lon_b, lat_b, tb_x, tb_y, j, jef in sf_grid.get((cx + dcx, cy + dcy), ()):
-                        if j <= i or z15_comp[j] != zi:
-                            continue
-                        if (ta_x * tb_x + ta_y * tb_y) > -0.78:
-                            continue
-                        dx = (lon_b - lon_a) * sx
-                        dy = (lat_b - lat_a) * 110540.0
-                        along = dx * ta_x + dy * ta_y
-                        lat_shift = abs(dx * (-ta_y) + dy * ta_x)
-                        if -20.0 <= along <= 35.0 and 8.0 <= lat_shift <= 40.0:
-                            side_flip_adj[(i, ef)].append((j, jef, lat_shift, along))
-                            side_flip_adj[(j, jef)].append((i, ef, lat_shift, along))
+            spts = _subdivide_pts(coords_by_i[i], step_m=12.0)
+            samples_by_i[i] = spts
+            for mlon, mlat, tx, ty, slen in spts:
+                par_grid[(int(math.floor(mlon * par_inv)), int(math.floor(mlat * par_inv)))].append(
+                    (mlon, mlat, tx, ty, slen, i)
+                )
+
+        par_pair_acc: dict[tuple[int, int], list[float]] = {}
+        for i, spts in samples_by_i.items():
+            slug_i = feat_slugs[i]
+            for mlon, mlat, tx, ty, slen in spts:
+                sx = _scale_x(mlat)
+                cx, cy = int(math.floor(mlon * par_inv)), int(math.floor(mlat * par_inv))
+                best_j: dict[int, float] = {}
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for plon, plat, ptx, pty, _pslen, j in par_grid.get((cx + dcx, cy + dcy), ()):
+                            if j <= i:
+                                continue
+                            slug_j = feat_slugs[j]
+                            if slug_i and slug_j and slug_i != slug_j:
+                                continue
+                            if abs(tx * ptx + ty * pty) < 0.85:
+                                continue
+                            dx = (mlon - plon) * sx
+                            dy = (mlat - plat) * 110540.0
+                            along = abs(dx * ptx + dy * pty)
+                            if along > 10.0:
+                                continue
+                            perp = abs(dx * (-pty) + dy * ptx)
+                            if 5.0 <= perp <= 40.0:
+                                if j not in best_j or perp < best_j[j]:
+                                    best_j[j] = perp
+                for j, perp in best_j.items():
+                    key = (i, j)
+                    cur = par_pair_acc.get(key)
+                    if cur is None:
+                        par_pair_acc[key] = [slen, perp * slen]
+                    else:
+                        cur[0] += slen
+                        cur[1] += perp * slen
+
+        for (i, j), (ov_m, perp_sum) in par_pair_acc.items():
+            if ov_m >= 14.0:
+                avg_p = perp_sum / max(ov_m, 1e-6)
+                parallel_adj[i].append((j, ov_m, avg_p))
+                parallel_adj[j].append((i, ov_m, avg_p))
+
+        # 2c. Precompute opposite-side facing endpoint pairs & collinear continuation links
+        for i in active_ids:
+            if lens[i] < 2.0:
+                continue
+            for ef, (lon_a, lat_a), (ta_x, ta_y) in ((0, starts[i], t_starts[i]), (1, ends[i], t_ends[i])):
+                if ta_x == 0.0 and ta_y == 0.0:
+                    continue
+                sx = _scale_x(lat_a)
+                cx, cy = int(math.floor(lon_a * ep_inv)), int(math.floor(lat_a * ep_inv))
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for px, py, j, jef in ep_grid.get((cx + dcx, cy + dcy), ()):
+                            if j <= i or lens[j] < 2.0:
+                                continue
+                            d = math.hypot((px - lon_a) * sx, (py - lat_a) * 110540.0)
+                            if d > 6.0:
+                                continue
+                            tb_x, tb_y = t_starts[j] if jef == 0 else t_ends[j]
+                            dot = ta_x * tb_x + ta_y * tb_y
+                            if dot <= -0.70:
+                                collinear_ep[(i, ef)].append((dot, d, j, jef))
+                                collinear_ep[(j, jef)].append((dot, d, i, ef))
+        for k_c in collinear_ep:
+            collinear_ep[k_c].sort(key=lambda t: (t[0], t[1]))
+
+        sf_inv = 1.0 / 0.0005
+        sf_grid: dict[tuple[int, int], list[tuple[float, float, float, float, int, int]]] = defaultdict(list)
+        for i in active_ids:
+            for ef, (lon, lat), (tx, ty) in ((0, starts[i], t_starts[i]), (1, ends[i], t_ends[i])):
+                if tx == 0.0 and ty == 0.0:
+                    continue
+                sf_grid[(int(math.floor(lon * sf_inv)), int(math.floor(lat * sf_inv)))].append((lon, lat, tx, ty, i, ef))
+
+        for i in active_ids:
+            zi = z15_comp[i]
+            for ef, (lon_a, lat_a), (ta_x, ta_y) in ((0, starts[i], t_starts[i]), (1, ends[i], t_ends[i])):
+                if ta_x == 0.0 and ta_y == 0.0:
+                    continue
+                sx = _scale_x(lat_a)
+                cx, cy = int(math.floor(lon_a * sf_inv)), int(math.floor(lat_a * sf_inv))
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for lon_b, lat_b, tb_x, tb_y, j, jef in sf_grid.get((cx + dcx, cy + dcy), ()):
+                            if j <= i or z15_comp[j] != zi:
+                                continue
+                            if (ta_x * tb_x + ta_y * tb_y) > -0.78:
+                                continue
+                            dx = (lon_b - lon_a) * sx
+                            dy = (lat_b - lat_a) * 110540.0
+                            along = dx * ta_x + dy * ta_y
+                            lat_shift = abs(dx * (-ta_y) + dy * ta_x)
+                            if -20.0 <= along <= 35.0 and 8.0 <= lat_shift <= 40.0:
+                                side_flip_adj[(i, ef)].append((j, jef, lat_shift, along))
+                                side_flip_adj[(j, jef)].append((i, ef, lat_shift, along))
 
     # ------------------------------------------------------------------
     # 3. Helper State & Exact Local Energy Evaluator

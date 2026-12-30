@@ -768,6 +768,185 @@ class RustRoutingEngineTests(unittest.TestCase):
         self.assertAlmostEqual(py_mult, rust_sw["multiplier"], places=5)
         self.assertEqual(router.compute_edge_quality(py_sw_edge), ("caution", "#ff7a00"))
 
+    def test_rust_osm_display_index_and_spatial_grid_parity(self):
+        osm_payload = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": 39.7500, "lon": -105.0000},
+                {"type": "node", "id": 2, "lat": 39.7510, "lon": -105.0000},
+                {"type": "node", "id": 3, "lat": 39.7500, "lon": -104.9900},
+                {"type": "node", "id": 4, "lat": 39.7510, "lon": -104.9900},
+                {"type": "way", "id": 100, "nodes": [1, 2], "tags": {"highway": "motorway"}},
+                {
+                    "type": "way",
+                    "id": 101,
+                    "nodes": [3, 4],
+                    "tags": {
+                        "highway": "path",
+                        "name": "Cherry Creek Trail",
+                        "bike_route_network": "rcn",
+                        "bike_route_name": "Cherry Creek Greenway",
+                    },
+                },
+            ]
+        }
+        osm_path = os.path.join(self.tmpdir.name, "display_parity.json")
+        with open(osm_path, "w") as f:
+            json.dump(osm_payload, f)
+
+        rust_idx = router._rust_routing.RustOsmDisplayIndex.from_files([osm_path])
+        py_forb = router._OsmForbiddenHighwaySpatialIndex([osm_path])
+        py_route = router._OsmBikeRouteSpatialIndex([osm_path])
+        py_path = router._OsmNamedPathSpatialIndex([osm_path])
+
+        motorway_line = [[-105.0000, 39.7500], [-105.0000, 39.7510]]
+        trail_line = [[-104.9900, 39.7500], [-104.9900, 39.7510]]
+        self.assertEqual(
+            rust_idx.is_line_on_forbidden_highway(motorway_line),
+            py_forb.is_line_on_forbidden_highway(motorway_line),
+        )
+        self.assertEqual(
+            rust_idx.filter_forbidden_lines([motorway_line, trail_line]),
+            [True, False],
+        )
+        rust_br = rust_idx.match_bike_route(39.7505, -104.9900, 30.0)
+        py_br = py_route.match(39.7505, -104.9900, max_dist_m=30.0)
+        self.assertIsNotNone(rust_br)
+        self.assertEqual(rust_br[0], py_br["network"])
+        self.assertEqual(rust_br[1], py_br["name"])
+        self.assertEqual(rust_br[2], py_br["rank"])
+
+        self.assertEqual(
+            router._format_bike_route_label(rust_idx.match_named_path(trail_line)),
+            py_path.match_line(trail_line),
+        )
+
+        # Spatial grid + clip_line parity
+        rust_grid = router._rust_routing.RustBikeRouteSpatialGrid(0.00035)
+        py_grid = router._BikeRouteSpatialGrid(0.00035)
+        py_grid._rust = None
+        hi = [[-105.0000, 39.7510], [-105.0000, 39.7520]]
+        rust_grid.add_line(hi, 15.0)
+        py_grid.add_line(hi, 15.0)
+        long_line = [[-105.0000, 39.7500], [-105.0000, 39.7530]]
+        r_runs = rust_grid.clip_line(long_line, 16.0, 8.0, 20.0, 25.0, 0.65, 2.5)
+        p_runs = router._clip_line_against_grid(long_line, py_grid, 16.0, 8.0, 20.0, 25.0, 0.65, 2.5)
+        self.assertEqual(len(r_runs), len(p_runs))
+        for rr, pr in zip(r_runs, p_runs):
+            self.assertEqual(len(rr), len(pr))
+            for rp, pp in zip(rr, pr):
+                self.assertAlmostEqual(rp[0], pp[0], places=6)
+                self.assertAlmostEqual(rp[1], pp[1], places=6)
+
+    def test_rust_pavement_minzoom_and_osm_loader_parity(self):
+        from tile_pipeline import pavement as pav
+        from tile_pipeline import road_markings as rm
+        import minzoom_optimizer as mzo
+
+        lon0, lat0 = -105.0550, 39.9250
+        mx, my = pav._meters_per_deg(lat0)
+
+        def pt(x_m, y_m):
+            return [round(lon0 + x_m / mx, 6), round(lat0 + y_m / my, 6)]
+
+        # 1. RustPavementCurbIndex raycast + crosswalk clip + GeoJSON writer parity
+        pave_fc = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"Type": "Corridor", "Surface": "Paved"},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[pt(-80, -6), pt(0, -6), pt(0, 6), pt(-80, 6), pt(-80, -6)]],
+                    },
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"Type": "Corridor", "Surface": "Paved"},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[pt(0, -6), pt(80, -6), pt(80, 6), pt(0, 6), pt(0, -6)]],
+                    },
+                },
+            ],
+        }
+        pave_path = os.path.join(self.tmpdir.name, "pave_parity.json")
+        with open(pave_path, "w") as f:
+            json.dump(pave_fc, f)
+
+        rust_idx = router._rust_routing.RustPavementCurbIndex.from_pavement_file(pave_path)
+        self.assertEqual(rust_idx.polygon_count(), 2)
+        py_feats = pav.load_pavement_features(pave_path)
+        py_grid = rm._build_road_curb_index_for_markings(
+            py_feats, [(lon0 - 0.01, lat0 - 0.01, lon0 + 0.01, lat0 + 0.01)]
+        )
+
+        # Raycast north/south along east tangent (1, 0): parity both at seam (x=0 -> None) and mid-block (x=10 -> ~6 m)
+        self.assertEqual(
+            rust_idx.raycast_curb_distance(0.0, 0.0, 1.0, 0.0, 0.0, -1.0, lon0, lat0, mx, my),
+            pav._raycast_curb_distance(0.0, 0.0, 1.0, 0.0, 0.0, -1.0, lon0, lat0, mx, my, py_grid),
+        )
+        r_hit_r = rust_idx.raycast_curb_distance(10.0, 0.0, 1.0, 0.0, 0.0, -1.0, lon0, lat0, mx, my)
+        p_hit_r = pav._raycast_curb_distance(10.0, 0.0, 1.0, 0.0, 0.0, -1.0, lon0, lat0, mx, my, py_grid)
+        self.assertIsNotNone(r_hit_r)
+        self.assertAlmostEqual(r_hit_r, p_hit_r, delta=1e-9)
+
+        # Crosswalk clipping across (-10..+10) trims cleanly to pavement curbs (-6..+6)
+        cw = [pt(10, -10), pt(10, 10)]
+        r_cw = rm._clip_crosswalk_to_pavement_curbs(cw, rust_idx)
+        p_cw = rm._clip_crosswalk_to_pavement_curbs(cw, py_grid)
+        self.assertEqual(len(r_cw), len(p_cw))
+        for rp, pp in zip(r_cw[0], p_cw[0]):
+            self.assertAlmostEqual(rp[0], pp[0], places=5)
+            self.assertAlmostEqual(rp[1], pp[1], places=5)
+
+        out_gj = os.path.join(self.tmpdir.name, "pave_out.geojson")
+        written = router._rust_routing.rust_write_pavement_geojson_from_file(
+            pave_path, out_gj, "road_pavement", 15, 15
+        )
+        self.assertEqual(written, 2)
+        with open(out_gj) as f:
+            parsed = json.load(f)
+        self.assertEqual(len(parsed["features"]), 2)
+        self.assertEqual(parsed["features"][0]["tippecanoe"], {"layer": "road_pavement", "minzoom": 15, "maxzoom": 15})
+
+        # 2. rust_build_minzoom_spatial_graphs smoke parity
+        coords_a = [tuple(pt(0, 0)), tuple(pt(60, 0))]
+        coords_b = [tuple(pt(60, 0)), tuple(pt(120, 0))]
+        coords_c = [tuple(pt(0, 12)), tuple(pt(60, 12))]
+        res = router._rust_routing.rust_build_minzoom_spatial_graphs(
+            [0, 1, 2],
+            [coords_a, coords_b, coords_c],
+            [60.0, 60.0, 60.0],
+            [coords_a[0], coords_b[0], coords_c[0]],
+            [coords_a[-1], coords_b[-1], coords_c[-1]],
+            [(-1.0, 0.0), (-1.0, 0.0), (-1.0, 0.0)],
+            [(1.0, 0.0), (1.0, 0.0), (1.0, 0.0)],
+            ["", "", ""],
+            [12, 12, 12],
+        )
+        t6 = {tuple(sorted(e)) for e in res["touch6_edges"]}
+        self.assertIn((0, 1), t6)
+        par = {(min(a, b), max(a, b)) for a, b, _ov, _p in res["parallel_pairs"]}
+        self.assertIn((0, 2), par)
+
+        # 3. rust_load_filtered_osm_files parity
+        osm_p = os.path.join(self.tmpdir.name, "osm_filter_parity.json")
+        with open(osm_p, "w") as f:
+            json.dump({
+                "elements": [
+                    {"type": "node", "id": 1, "lat": lat0, "lon": lon0, "tags": {"highway": "crossing"}},
+                    {"type": "node", "id": 2, "lat": lat0 + 0.001, "lon": lon0},
+                    {"type": "node", "id": 99, "lat": lat0 + 0.002, "lon": lon0},
+                    {"type": "way", "id": 10, "nodes": [1, 2], "tags": {"highway": "secondary"}},
+                    {"type": "way", "id": 20, "nodes": [99, 2], "tags": {"building": "yes"}},
+                ]
+            }, f)
+        r_nodes, r_ntags, r_ways = router._rust_routing.rust_load_filtered_osm_files([osm_p], True)
+        self.assertEqual(set(r_nodes.keys()), {1, 2})
+        self.assertIn(1, r_ntags)
+        self.assertEqual([w["id"] for w in r_ways], [10])
+
 
 class GolfPathAndPresetRegressionTests(unittest.TestCase):
     def test_python_classifier_blocks_golf_paths_and_allows_golf_club_drive(self):

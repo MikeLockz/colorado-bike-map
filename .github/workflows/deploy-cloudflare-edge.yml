@@ -57,6 +57,7 @@ jobs:
               health = json.loads(r.read().decode("utf-8"))
               assert health["status"] == "ok" and health["r2_available"] is True
               ver = health["active_version"]
+              pave_ver = health.get("active_pavement_version")
           for theme in ("dark", "daylight"):
               with urllib.request.urlopen(f"https://bike.lockdev.com/map-styles/{theme}.json", timeout=10) as r:
                   assert r.status == 200
@@ -64,6 +65,10 @@ jobs:
           with urllib.request.urlopen(f"https://bike.lockdev.com/tiles/{ver}/bike-routes/12/850/1551.pbf", timeout=10) as r:
               assert r.status == 200
               assert r.headers.get("X-Bike-Edge") == "cloudflare-r2"
+          if pave_ver:
+              with urllib.request.urlopen(f"https://bike.lockdev.com/tiles/{pave_ver}/road-pavement/tilejson.json", timeout=10) as r:
+                  assert r.status == 200
+                  assert r.headers.get("X-Bike-Edge") == "cloudflare-r2"
           try:
               urllib.request.urlopen("https://bike.lockdev.com/internal/metrics", timeout=10)
               raise AssertionError("/internal/metrics unexpectedly returned 200")

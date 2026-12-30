@@ -278,6 +278,8 @@ def _resolve_default_osm_files(region_id: str | None) -> list[str]:
         os.path.join(backend_dir, "boulder_osm_data.json"),
         os.path.join(backend_dir, "broomfield_osm_data.json"),
         os.path.join(backend_dir, "front_range_corridor_osm_data.json"),
+        os.path.join(backend_dir, "denver_corridor_osm_data.json"),
+        os.path.join(backend_dir, "denver_metro_osm_data.json"),
     ]
     return [p for p in defaults if os.path.isfile(p)]
 
@@ -448,24 +450,37 @@ class _OsmWayGraph:
         self.raw_ways_loaded = 0
         self.raw_ways_kept = 0
 
-    def load_elements(self, payloads: list[dict]) -> None:
-        nodes: dict[int, tuple[float, float]] = {}
+    def load_elements(
+        self,
+        payloads: list[dict],
+        *,
+        preloaded_nodes: dict[int, tuple[float, float]] | None = None,
+        preloaded_ways: list[dict] | None = None,
+    ) -> None:
+        nodes: dict[int, tuple[float, float]] = preloaded_nodes if preloaded_nodes is not None else {}
         seen_ways: set[int] = set()
         kept_ways: list[tuple[int, str, str, str, bool, int, str, str, str, str, list[int]]] = []
 
-        for data in payloads:
-            elements = data.get("elements") or ()
-            for el in elements:
-                if el.get("type") == "node" and "lat" in el and "lon" in el:
-                    nid = el.get("id")
-                    if nid is not None and nid not in nodes:
-                        nodes[nid] = (float(el["lon"]), float(el["lat"]))
+        if preloaded_nodes is None:
+            for data in payloads:
+                elements = data.get("elements") or ()
+                for el in elements:
+                    if el.get("type") == "node" and "lat" in el and "lon" in el:
+                        nid = el.get("id")
+                        if nid is not None and nid not in nodes:
+                            nodes[nid] = (float(el["lon"]), float(el["lat"]))
 
-        for data in payloads:
-            elements = data.get("elements") or ()
-            for el in elements:
-                if el.get("type") != "way":
-                    continue
+        way_iter = (
+            preloaded_ways
+            if preloaded_ways is not None
+            else (
+                el
+                for data in payloads
+                for el in (data.get("elements") or ())
+                if el.get("type") == "way"
+            )
+        )
+        for el in way_iter:
                 wid = el.get("id")
                 if wid is not None:
                     if wid in seen_ways:
@@ -1422,6 +1437,8 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
 
     # 1. Load OSM graph (read-only)
     payloads: list[dict] = []
+    preloaded_nodes: dict[int, tuple[float, float]] | None = None
+    preloaded_ways: list[dict] | None = None
     if cfg.get("osm_data") is not None:
         osm_data = cfg["osm_data"]
         payloads = osm_data if isinstance(osm_data, list) else [osm_data]
@@ -1429,13 +1446,27 @@ def run(geojson: dict, config: dict | None = None) -> tuple[dict, dict]:
         osm_files = cfg.get("osm_files")
         if osm_files is None:
             osm_files = _resolve_default_osm_files(cfg.get("region_id"))
-        for path in osm_files or ():
-            if path and os.path.isfile(path):
-                with open(path, "r", encoding="utf-8") as handle:
-                    payloads.append(json.load(handle))
+        existing_osm = [p for p in (osm_files or ()) if p and os.path.isfile(p)]
+        if existing_osm:
+            try:
+                import bike_routing_core  # type: ignore
+
+                if hasattr(bike_routing_core, "rust_load_filtered_osm_files"):
+                    preloaded_nodes, _nt, preloaded_ways = bike_routing_core.rust_load_filtered_osm_files(
+                        existing_osm, False
+                    )
+            except Exception:
+                preloaded_nodes = None
+                preloaded_ways = None
+            if preloaded_nodes is None:
+                for path in existing_osm:
+                    with open(path, "r", encoding="utf-8") as handle:
+                        payloads.append(json.load(handle))
 
     osm = _OsmWayGraph(cell_deg=0.0005)
-    if payloads:
+    if preloaded_nodes is not None and preloaded_ways is not None:
+        osm.load_elements([], preloaded_nodes=preloaded_nodes, preloaded_ways=preloaded_ways)
+    elif payloads:
         osm.load_elements(payloads)
 
     stats["osm_ways_loaded"] = osm.raw_ways_loaded

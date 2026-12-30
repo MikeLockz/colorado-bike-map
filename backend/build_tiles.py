@@ -18,6 +18,7 @@ from tile_pipeline.common import (
 )
 from tile_pipeline.compile_pmtiles import (
     DEFAULT_OUTPUT_PATH,
+    DEFAULT_PAVEMENT_OUTPUT_PATH,
     compile_geojson_file_to_pmtiles,
 )
 from tile_pipeline.ingest_gis import attach_base_tippecanoe_zooms
@@ -128,6 +129,8 @@ def build_bike_routes_tiles(
     max_zoom=DEFAULT_MAX_ZOOM,
     generalize_corridors=True,
     *,
+    pavement_output_path=DEFAULT_PAVEMENT_OUTPUT_PATH,
+    skip_pavement_tiles=False,
     source="osm_conflated",
     skip_stages=None,
     only_stages=None,
@@ -154,6 +157,8 @@ def build_bike_routes_tiles(
         "region_id": region_id,
         "input_geojson": input_geojson,
         "output_path": output_path,
+        "pavement_output_path": pavement_output_path,
+        "skip_pavement_tiles": bool(skip_pavement_tiles),
         "layer_name": DEFAULT_LAYER_NAME,
         "min_zoom": int(min_zoom),
         "max_zoom": int(max_zoom),
@@ -191,7 +196,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Build backend/bike-routes.pmtiles via the modular vector-tile pipeline."
     )
-    parser.add_argument("--output", default=DEFAULT_OUTPUT_PATH, help="Output PMTiles path")
+    parser.add_argument("--output", default=DEFAULT_OUTPUT_PATH, help="Output bike-routes PMTiles path")
+    parser.add_argument(
+        "--pavement-output",
+        default=DEFAULT_PAVEMENT_OUTPUT_PATH,
+        help="Output road-pavement PMTiles path (road_pavement + road_markings layers)",
+    )
+    parser.add_argument(
+        "--skip-pavement-tiles",
+        action="store_true",
+        help="Skip compiling road-pavement.pmtiles (fast bike-routes-only rebuild while preserving curb snapping)",
+    )
     parser.add_argument("--region", default=None, help="Region ID (defaults to unified front_range)")
     parser.add_argument(
         "--geojson",
@@ -268,6 +283,8 @@ def main(argv=None):
         min_zoom=args.min_zoom,
         max_zoom=args.max_zoom,
         generalize_corridors=generalize_corridors,
+        pavement_output_path=args.pavement_output,
+        skip_pavement_tiles=args.skip_pavement_tiles,
         source=args.source,
         skip_stages=args.skip_stage,
         only_stages=only_stages,
