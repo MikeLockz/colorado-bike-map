@@ -22,6 +22,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 OFFLINE_BACKEND_EXACT_PATHS = frozenset({
+    "backend/build_basemap.py",
     "backend/build_tiles.py",
     "backend/tile_generalization.py",
     "backend/minzoom_optimizer.py",

@@ -197,13 +197,17 @@ class MapTilesEndpointTests(unittest.TestCase):
             },
         )
         self._orig_store = map_tiles._default_tile_store
+        self._orig_basemap_store = map_tiles._default_basemap_tile_store
         map_tiles.set_tile_store_path(self.pmtiles_path)
+        map_tiles.set_basemap_tile_store_path(os.path.join(self._tmpdir.name, "missing-basemap.pmtiles"))
         _, self.version = map_tiles.get_tile_store().get_reader_and_version()
         self.assertTrue(self.version.startswith("br-"))
 
     def tearDown(self):
         map_tiles._default_tile_store.close()
         map_tiles._default_tile_store = self._orig_store
+        map_tiles._default_basemap_tile_store.close()
+        map_tiles._default_basemap_tile_store = self._orig_basemap_store
         self._tmpdir.cleanup()
 
     def test_tile_200_304_204_404_and_immutable_headers(self):
@@ -538,6 +542,68 @@ class MapTilesEndpointTests(unittest.TestCase):
         finally:
             map_tiles._default_pavement_tile_store.close()
             map_tiles._default_pavement_tile_store = prev_store
+
+    def test_basemap_pmtiles_endpoints_style_source_and_fallback(self):
+        # Missing basemap gracefully falls back to OpenFreeMap and returns 503 on tile endpoints.
+        miss_tj = self.client.get("/tiles/bm-0000000000/basemap/tilejson.json")
+        self.assertEqual(miss_tj.status_code, 503)
+        fallback_style = self.client.get("/map-styles/dark.json")
+        self.assertEqual(fallback_style.status_code, 200)
+        self.assertEqual(fallback_style.headers.get("X-Basemap-Tile-Version"), "external")
+        self.assertEqual(
+            fallback_style.get_json()["sources"]["openmaptiles"]["url"],
+            map_tiles.DEFAULT_BASEMAP_TILEJSON_URL,
+        )
+
+        # When local basemap.pmtiles is present, styles resolve openmaptiles to local /tiles/<ver>/basemap/tilejson.json.
+        bm_path = os.path.join(self._tmpdir.name, "basemap.pmtiles")
+        bm_tile = b"colorado-basemap-mvt-z12"
+        _write_synthetic_pmtiles(bm_path, {(12, 850, 1551): bm_tile})
+        map_tiles.set_basemap_tile_store_path(bm_path)
+        _, bm_ver = map_tiles.get_basemap_tile_store().get_reader_and_version()
+        self.assertTrue(bm_ver.startswith("bm-"))
+
+        style_resp = self.client.get(
+            "/map-styles/dark.json",
+            headers={"Host": "localhost:8081", "X-Forwarded-Proto": "http"},
+        )
+        self.assertEqual(style_resp.status_code, 200)
+        self.assertEqual(style_resp.headers.get("X-Basemap-Tile-Version"), bm_ver)
+        self.assertEqual(
+            style_resp.get_json()["sources"]["openmaptiles"]["url"],
+            f"http://localhost:8081/tiles/{bm_ver}/basemap/tilejson.json",
+        )
+
+        tj_resp = self.client.get(
+            f"/tiles/{bm_ver}/basemap/tilejson.json",
+            headers={"Host": "localhost:8081", "X-Forwarded-Proto": "http"},
+        )
+        self.assertEqual(tj_resp.status_code, 200)
+        tj = tj_resp.get_json()
+        self.assertEqual(tj["version"], bm_ver)
+        self.assertEqual(tj["tiles"], [f"http://localhost:8081/tiles/{bm_ver}/basemap/{{z}}/{{x}}/{{y}}.pbf"])
+
+        tile_resp = self.client.get(f"/tiles/{bm_ver}/basemap/12/850/1551.pbf")
+        self.assertEqual(tile_resp.status_code, 200)
+        self.assertEqual(tile_resp.headers.get("Content-Encoding"), "gzip")
+        self.assertEqual(gzip.decompress(tile_resp.data), bm_tile)
+
+        empty_resp = self.client.get(f"/tiles/{bm_ver}/basemap/12/0/0.pbf")
+        self.assertEqual(empty_resp.status_code, 204)
+
+        bad_ver = self.client.get("/tiles/bm-0000000000/basemap/tilejson.json")
+        self.assertEqual(bad_ver.status_code, 404)
+
+        cfg = self.client.get(
+            "/api/config",
+            headers={"Host": "localhost:8081", "X-Forwarded-Proto": "http"},
+        ).get_json()
+        self.assertEqual(cfg["tile_versions"]["basemap"], bm_ver)
+        self.assertTrue(cfg["tile_versions"]["basemap_available"])
+        self.assertEqual(
+            cfg["tile_versions"]["basemap_tilejson_url"],
+            f"http://localhost:8081/tiles/{bm_ver}/basemap/tilejson.json",
+        )
 
     def test_bike_tier_classification_and_tippecanoe_minzoom(self):
         # Tier 1: Featured regional spine / loops + OSM rcn

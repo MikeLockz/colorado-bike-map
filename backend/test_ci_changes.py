@@ -21,6 +21,7 @@ def _completed(stdout="", returncode=0, stderr=""):
 class CiChangesClassificationTests(unittest.TestCase):
     def test_offline_tile_and_test_paths_skip_docker_and_routing(self):
         offline_only = [
+            "backend/build_basemap.py",
             "backend/build_tiles.py",
             "backend/tile_generalization.py",
             "backend/minzoom_optimizer.py",

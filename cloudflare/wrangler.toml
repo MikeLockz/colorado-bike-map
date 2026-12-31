@@ -24,9 +24,11 @@ binding = "BIKE_TILES"
 bucket_name = "colorado-bike-map-tiles"
 
 [vars]
-BASEMAP_TILEJSON_URL = "https://tiles.openfreemap.org/planet"
+# Optional emergency override to bypass self-hosted R2 basemap.pmtiles:
+# BASEMAP_TILEJSON_URL = "https://tiles.openfreemap.org/planet"
 ACTIVE_TILE_VERSION = "br-8089ec09e6"
 ACTIVE_PAVEMENT_TILE_VERSION = "rp-123b8ca3ac"
+ACTIVE_BASEMAP_TILE_VERSION = "bm-5b73618405"
 PUBLIC_ORIGIN = "https://bike.lockdev.com"
 
 # Primary route is declared in OpenTofu (lockdev-infra/cloudflare/bike-edge.tf)

@@ -643,6 +643,82 @@ class DataBundleAndSlimmingTests(unittest.TestCase):
             with open(os.path.join(dest_dir, "road-pavement.pmtiles"), "rb") as f:
                 self.assertEqual(f.read(), pave_bytes)
 
+    def test_pack_tiles_basemap_stays_outside_files_and_fetches_opt_in_only(self):
+        gis_bytes = b'{"elements":[]}'
+        bike_bytes = b"PMTiles\x03bike-v1"
+        basemap_bytes = b"PMTiles\x03colorado-basemap-v1"
+        gis_sha = hashlib.sha256(gis_bytes).hexdigest()
+        bike_sha = hashlib.sha256(bike_bytes).hexdigest()
+        basemap_sha = hashlib.sha256(basemap_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_dir = os.path.join(tmpdir, "src")
+            dest_dir = os.path.join(tmpdir, "dest")
+            os.makedirs(src_dir)
+            os.makedirs(dest_dir)
+            with open(os.path.join(src_dir, "basemap.pmtiles"), "wb") as f:
+                f.write(basemap_bytes)
+            with open(os.path.join(dest_dir, "a.json"), "wb") as f:
+                f.write(gis_bytes)
+            with open(os.path.join(dest_dir, "bike-routes.pmtiles"), "wb") as f:
+                f.write(bike_bytes)
+
+            manifest_path = os.path.join(tmpdir, "data_bundle.json")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "tag": "front-range-data-base",
+                    "asset": "base.tar.zst",
+                    "url": "https://example.com/base.tar.zst",
+                    "sha256": "e" * 64,
+                    "files": {
+                        "a.json": gis_sha,
+                        "bike-routes.pmtiles": bike_sha,
+                    },
+                }, f)
+
+            out_bm = os.path.join(tmpdir, "basemap-tiles-2026-12-30-v1.pmtiles")
+            rc = data_bundle.main([
+                "pack-tiles",
+                "--target", "basemap",
+                "--source-dir", src_dir,
+                "--manifest", manifest_path,
+                "--output", out_bm,
+                "--version", "2026-12-30-v1",
+            ])
+            self.assertEqual(rc, 0)
+            updated = data_bundle.load_manifest(manifest_path)
+            # Basemap must stay outside manifest["files"] so Docker builds never download it.
+            self.assertNotIn("basemap.pmtiles", updated["files"])
+            self.assertEqual(updated["basemap_pmtiles"]["tag"], "basemap-tiles-2026-12-30-v1")
+            self.assertEqual(updated["basemap_pmtiles"]["sha256"], basemap_sha)
+            self.assertEqual(updated["basemap_pmtiles"]["version"], f"bm-{basemap_sha[:10]}")
+
+            # Default fetch must NOT download basemap.pmtiles.
+            with patch.object(data_bundle, "download_file", side_effect=AssertionError("should not download basemap")):
+                rc_default = data_bundle.main(["fetch", "--manifest", manifest_path, "--dest", dest_dir])
+            self.assertEqual(rc_default, 0)
+            self.assertFalse(os.path.exists(os.path.join(dest_dir, "basemap.pmtiles")))
+
+            # Opt-in --include-basemap fetches & verifies basemap.pmtiles.
+            rc_optin = data_bundle.main([
+                "fetch",
+                "--manifest", manifest_path,
+                "--dest", dest_dir,
+                "--local-basemap-pmtiles", out_bm,
+            ])
+            self.assertEqual(rc_optin, 0)
+            with open(os.path.join(dest_dir, "basemap.pmtiles"), "rb") as f:
+                self.assertEqual(f.read(), basemap_bytes)
+
+            # load_manifest rejects manifests that put basemap.pmtiles inside files.
+            bad_manifest = dict(updated)
+            bad_manifest["files"] = {**updated["files"], "basemap.pmtiles": basemap_sha}
+            bad_path = os.path.join(tmpdir, "bad.json")
+            with open(bad_path, "w", encoding="utf-8") as f:
+                json.dump(bad_manifest, f)
+            with self.assertRaisesRegex(ValueError, "must not include 'basemap.pmtiles'"):
+                data_bundle.load_manifest(bad_path)
+
     def test_clip_unified_pbf_runs_osmium_extract_and_tags_filter(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             src_pbf = os.path.join(tmpdir, "colorado-latest.osm.pbf")

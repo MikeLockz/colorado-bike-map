@@ -65,7 +65,11 @@ backend/drcog_pavement_polygons.json
 backend/front_range_elevation_grid.bin
 backend/bike-routes.pmtiles
 backend/road-pavement.pmtiles
+backend/basemap.pmtiles
+backend/.*.tmp.pmtiles
 *.tif
 *.tiff
 front-range-data-*.tar.zst
 front-range-data-*.tar.zst.sha256
+basemap-tiles-*.pmtiles
+basemap-tiles-*.pmtiles.sha256

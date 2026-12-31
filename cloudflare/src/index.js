@@ -27,6 +27,9 @@ const BIKE_ROUTES_ATTRIBUTION =
   "Boulder County, DRCOG";
 const ROAD_PAVEMENT_ATTRIBUTION =
   "Road pavement &amp; lane markings &copy; DRCOG Regional Planimetrics (2024), OpenStreetMap contributors";
+const BASEMAP_ATTRIBUTION =
+  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors ' +
+  '&copy; <a href="https://openmaptiles.org/">OpenMapTiles</a>';
 
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -56,11 +59,21 @@ const TILESETS = {
     attribution: ROAD_PAVEMENT_ATTRIBUTION,
     defaultCenterZoom: 15,
   },
+  basemap: {
+    id: "basemap",
+    r2Dir: "basemap",
+    envVar: "ACTIVE_BASEMAP_TILE_VERSION",
+    versionPattern: /^bm-[a-f0-9]{10}$/,
+    name: "Colorado Bike Map Basemap",
+    description: "Self-hosted OpenMapTiles-compatible vector basemap for Colorado",
+    attribution: BASEMAP_ATTRIBUTION,
+    defaultCenterZoom: 11,
+  },
 };
 
 const STYLE_PATH_RE = /^\/map-styles\/([a-z0-9_-]+)\.json$/;
-const TILEJSON_PATH_RE = /^\/tiles\/([^/]+)\/(bike-routes|road-pavement)\/tilejson\.json$/;
-const TILE_PBF_PATH_RE = /^\/tiles\/([^/]+)\/(bike-routes|road-pavement)\/(\d+)\/(\d+)\/(\d+)\.pbf$/;
+const TILEJSON_PATH_RE = /^\/tiles\/([^/]+)\/(bike-routes|road-pavement|basemap)\/tilejson\.json$/;
+const TILE_PBF_PATH_RE = /^\/tiles\/([^/]+)\/(bike-routes|road-pavement|basemap)\/(\d+)\/(\d+)\/(\d+)\.pbf$/;
 const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const LAT_LON_PAIR_RE = /^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/;
 const OG_BLOCK_RE = /<!--\s*OG_TAGS_START\s*-->[\s\S]*?<!--\s*OG_TAGS_END\s*-->/;
@@ -192,7 +205,13 @@ async function handleMapStyle(request, env, ctx, theme) {
   const origin = resolvePublicOrigin(request, env);
   const activeVersion = (await resolveActiveTileVersion(env, "bike-routes")) || "unavailable";
   const activePavementVersion = (await resolveActiveTileVersion(env, "road-pavement")) || "unavailable";
-  const basemapUrl = (env?.BASEMAP_TILEJSON_URL || "").trim() || DEFAULT_BASEMAP_TILEJSON_URL;
+  const activeBasemapVersion = await resolveActiveTileVersion(env, "basemap");
+  const explicitBasemapUrl = (env?.BASEMAP_TILEJSON_URL || "").trim();
+  const basemapUrl =
+    explicitBasemapUrl ||
+    (activeBasemapVersion
+      ? `${origin}/tiles/${activeBasemapVersion}/basemap/tilejson.json?fmt=mvt`
+      : DEFAULT_BASEMAP_TILEJSON_URL);
   const bikeRoutesTileJsonUrl = `${origin}/tiles/${activeVersion}/bike-routes/tilejson.json?fmt=mvt`;
   const roadPavementTileJsonUrl = `${origin}/tiles/${activePavementVersion}/road-pavement/tilejson.json?fmt=mvt`;
 
@@ -220,6 +239,7 @@ async function handleMapStyle(request, env, ctx, theme) {
     "X-Bike-Edge": "cloudflare-worker",
     "X-Bike-Tile-Version": activeVersion,
     "X-Road-Pavement-Tile-Version": activePavementVersion,
+    "X-Basemap-Tile-Version": activeBasemapVersion || "external",
     ...SECURITY_HEADERS,
   };
 
@@ -251,36 +271,38 @@ async function handleTileJson(request, env, ctx, version, tilesetId = "bike-rout
   const metadata = (await archive.getMetadata()) || {};
   const origin = resolvePublicOrigin(request, env);
   const defaultLayers =
-    tilesetId === "road-pavement"
-      ? [
-          {
-            id: "road_pavement",
-            description: "DRCOG 2024 surveyed road pavement and medians",
-            minzoom: header.minZoom,
-            maxzoom: header.maxZoom,
-            fields: { pave_kind: "String" },
-          },
-          {
-            id: "road_markings",
-            description: "High-zoom lane markings, turn arrows, and intersection markings",
-            minzoom: header.minZoom,
-            maxzoom: header.maxZoom,
-            fields: { mark_kind: "String" },
-          },
-        ]
-      : [
-          {
-            id: "bike_routes",
-            description: "Official Front Range bike network",
-            minzoom: header.minZoom,
-            maxzoom: header.maxZoom,
-            fields: {
-              route_category: "String",
-              FACILITYTYPE: "String",
-              name: "String",
+    tilesetId === "basemap"
+      ? []
+      : tilesetId === "road-pavement"
+        ? [
+            {
+              id: "road_pavement",
+              description: "DRCOG 2024 surveyed road pavement and medians",
+              minzoom: header.minZoom,
+              maxzoom: header.maxZoom,
+              fields: { pave_kind: "String" },
             },
-          },
-        ];
+            {
+              id: "road_markings",
+              description: "High-zoom lane markings, turn arrows, and intersection markings",
+              minzoom: header.minZoom,
+              maxzoom: header.maxZoom,
+              fields: { mark_kind: "String" },
+            },
+          ]
+        : [
+            {
+              id: "bike_routes",
+              description: "Official Front Range bike network",
+              minzoom: header.minZoom,
+              maxzoom: header.maxZoom,
+              fields: {
+                route_category: "String",
+                FACILITYTYPE: "String",
+                name: "String",
+              },
+            },
+          ];
   const vectorLayers = metadata.vector_layers || defaultLayers;
 
   const tilejson = {
@@ -577,10 +599,14 @@ async function handleRootWithSharedPreview(request, env, url) {
 async function handleEdgeHealth(request, env) {
   const activeVersion = await resolveActiveTileVersion(env, "bike-routes");
   const activePavementVersion = await resolveActiveTileVersion(env, "road-pavement");
+  const activeBasemapVersion = await resolveActiveTileVersion(env, "basemap");
   let r2Available = false;
   let minZoom = null;
   let maxZoom = null;
   let pavementR2Available = false;
+  let basemapR2Available = false;
+  let basemapMinZoom = null;
+  let basemapMaxZoom = null;
 
   if (activeVersion && env?.BIKE_TILES) {
     const archive = getArchiveForVersion(env, activeVersion, "bike-routes");
@@ -600,7 +626,20 @@ async function handleEdgeHealth(request, env) {
     }
   }
 
-  const healthy = r2Available && (!activePavementVersion || pavementR2Available);
+  if (activeBasemapVersion && env?.BIKE_TILES) {
+    const basemapArchive = getArchiveForVersion(env, activeBasemapVersion, "basemap");
+    const basemapHeader = basemapArchive ? await basemapArchive.getHeader() : null;
+    if (basemapHeader) {
+      basemapR2Available = true;
+      basemapMinZoom = basemapHeader.minZoom;
+      basemapMaxZoom = basemapHeader.maxZoom;
+    }
+  }
+
+  const healthy =
+    r2Available &&
+    (!activePavementVersion || pavementR2Available) &&
+    (!activeBasemapVersion || basemapR2Available);
   const status = healthy ? 200 : 503;
   return jsonResponse(
     {
@@ -610,6 +649,10 @@ async function handleEdgeHealth(request, env) {
       r2_available: r2Available,
       active_pavement_version: activePavementVersion,
       pavement_r2_available: pavementR2Available,
+      active_basemap_version: activeBasemapVersion,
+      basemap_r2_available: basemapR2Available,
+      basemap_min_zoom: basemapMinZoom,
+      basemap_max_zoom: basemapMaxZoom,
       min_zoom: minZoom,
       max_zoom: maxZoom,
       styles: Object.keys(STYLE_TEMPLATES),

@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends zstd
-          python3 tools/data_bundle.py fetch --manifest backend/data_bundle.json --dest backend
+          python3 tools/data_bundle.py fetch --manifest backend/data_bundle.json --dest backend --include-basemap
       - name: Deploy R2 PMTiles archive, Workers Static Assets, and Edge Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -58,6 +58,7 @@ jobs:
               assert health["status"] == "ok" and health["r2_available"] is True
               ver = health["active_version"]
               pave_ver = health.get("active_pavement_version")
+              basemap_ver = health.get("active_basemap_version")
           for theme in ("dark", "daylight"):
               with urllib.request.urlopen(f"https://bike.lockdev.com/map-styles/{theme}.json", timeout=10) as r:
                   assert r.status == 200
@@ -67,6 +68,13 @@ jobs:
               assert r.headers.get("X-Bike-Edge") == "cloudflare-r2"
           if pave_ver:
               with urllib.request.urlopen(f"https://bike.lockdev.com/tiles/{pave_ver}/road-pavement/tilejson.json", timeout=10) as r:
+                  assert r.status == 200
+                  assert r.headers.get("X-Bike-Edge") == "cloudflare-r2"
+          if basemap_ver:
+              with urllib.request.urlopen(f"https://bike.lockdev.com/tiles/{basemap_ver}/basemap/tilejson.json", timeout=10) as r:
+                  assert r.status == 200
+                  assert r.headers.get("X-Bike-Edge") == "cloudflare-r2"
+              with urllib.request.urlopen(f"https://bike.lockdev.com/tiles/{basemap_ver}/basemap/12/850/1551.pbf", timeout=10) as r:
                   assert r.status == 200
                   assert r.headers.get("X-Bike-Edge") == "cloudflare-r2"
           try:
