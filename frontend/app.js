@@ -16,7 +16,7 @@ let regionsConfig = {};
 let defaultRegionId = "boulder";
 let unifiedRoutingEnabled = false;
 let unifiedGraphId = "front_range";
-let serviceBbox = [39.52, -105.30, 40.105, -104.80];
+let serviceBbox = [39.52, -105.30, 40.42, -104.70];
 let unifiedResourcesLoaded = false;
 let regionSwitchGeneration = 0;
 const AUTO_REGION_OPTION_VALUE = "__auto__";
@@ -845,6 +845,31 @@ function fallbackLocalRendering() {
             name: "Highlands Ranch",
             display_order: 14,
             bbox: [39.52, -105.06, 39.575, -104.88]
+        },
+        aurora: {
+            name: "Aurora",
+            display_order: 15,
+            bbox: [39.595, -104.88, 39.775, -104.70]
+        },
+        thornton_northglenn: {
+            name: "Thornton & Northglenn",
+            display_order: 16,
+            bbox: [39.85, -105.01, 39.99, -104.87]
+        },
+        brighton_commerce_city: {
+            name: "Brighton & Commerce City",
+            display_order: 17,
+            bbox: [39.775, -104.96, 40.04, -104.70]
+        },
+        longmont: {
+            name: "Longmont & Lyons",
+            display_order: 18,
+            bbox: [40.10, -105.30, 40.25, -104.96]
+        },
+        loveland_berthoud: {
+            name: "Loveland & Berthoud",
+            display_order: 19,
+            bbox: [40.27, -105.26, 40.42, -104.93]
         }
     };
     defaultRegionId = "boulder";

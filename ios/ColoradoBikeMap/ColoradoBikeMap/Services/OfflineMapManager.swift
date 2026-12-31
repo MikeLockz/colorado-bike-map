@@ -44,10 +44,10 @@ final class OfflineMapManager {
 
     static let packName = "Front Range Bike Map"
     static let packContextKey = "front_range_bike_map_v1"
-    static let coverageRevision = "front_range_2026_self_hosted_basemap_v1"
+    static let coverageRevision = "front_range_2026_east_north_v1"
 
-    // UNIFIED_SERVICE_BBOX = (39.52, -105.30, 40.105, -104.80)
-    static let frontRangeServiceBbox: [Double] = [39.52, -105.30, 40.105, -104.80]
+    // UNIFIED_SERVICE_BBOX = (39.52, -105.30, 40.42, -104.70)
+    static let frontRangeServiceBbox: [Double] = [39.52, -105.30, 40.42, -104.70]
     static let frontRangeBounds = MLNCoordinateBounds(
         sw: CLLocationCoordinate2D(latitude: frontRangeServiceBbox[0], longitude: frontRangeServiceBbox[1]),
         ne: CLLocationCoordinate2D(latitude: frontRangeServiceBbox[2], longitude: frontRangeServiceBbox[3])

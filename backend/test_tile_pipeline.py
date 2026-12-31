@@ -2220,9 +2220,25 @@ class OsmConflationTests(unittest.TestCase):
         """South Denver municipal, SSPRD, and county claims win over DRCOG when featured status and facility class match."""
         from tile_pipeline.common import AGENCY_AUTHORITY_RANK
 
-        for city_src in ("englewood", "sheridan", "littleton", "greenwood_village", "centennial", "ssprd"):
+        for city_src in (
+            "englewood",
+            "sheridan",
+            "littleton",
+            "greenwood_village",
+            "centennial",
+            "ssprd",
+            "aurora",
+            "thornton",
+            "northglenn",
+            "commerce_city",
+            "brighton",
+            "longmont",
+            "lyons",
+            "berthoud",
+            "loveland",
+        ):
             self.assertLess(AGENCY_AUTHORITY_RANK[city_src], AGENCY_AUTHORITY_RANK["drcog"])
-        for county_src in ("arapahoe_county", "douglas_county"):
+        for county_src in ("arapahoe_county", "douglas_county", "larimer_county", "weld_county"):
             self.assertLess(AGENCY_AUTHORITY_RANK[county_src], AGENCY_AUTHORITY_RANK["drcog"])
 
         osm = {

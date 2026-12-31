@@ -25,18 +25,19 @@ GRAPH_CACHE_DIR = os.path.join(BACKEND_DIR, ".graph_cache")
 # --- Configuration & Defaults ---
 # Moved from app.py to prevent circular imports during CLI/sync usage.
 UNIFIED_GRAPH_ID = "front_range"
-UNIFIED_SERVICE_BBOX = (39.52, -105.30, 40.105, -104.80)
+UNIFIED_SERVICE_BBOX = (39.52, -105.30, 40.42, -104.70)
 
 # Unified graph configuration merges clipped OSM PBF and pluggable municipal/county/regional GIS
 # overlays into a single connected routing graph covering Boulder, Superior, Louisville,
 # Lafayette, Erie, Gunbarrel, Broomfield, Westminster, Arvada, Golden, Wheat Ridge,
 # Lakewood, Denver, Englewood, Sheridan, Littleton, Greenwood Village, Centennial,
-# Highlands Ranch, Cherry Creek Reservoir, and surrounding corridors.
+# Highlands Ranch, Aurora, Thornton, Northglenn, Commerce City, Brighton, Longmont,
+# Lyons, Berthoud, Loveland, and surrounding corridors.
 UNIFIED_GRAPH_CONFIG = {
     "id": UNIFIED_GRAPH_ID,
-    "name": "Boulder, Broomfield & Denver Metro",
+    "name": "Boulder, Broomfield, Denver Metro & North Front Range",
     "bbox": UNIFIED_SERVICE_BBOX,
-    "center": (39.81, -105.05),
+    "center": (39.97, -105.00),
     "default_zoom": 10,
     "capabilities": {"playgrounds": True, "official_routes": True},
     "osm_cache_files": [
@@ -55,10 +56,18 @@ UNIFIED_GRAPH_CONFIG = {
         os.path.join(BACKEND_DIR, "littleton_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "greenwood_village_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "centennial_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "aurora_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "thornton_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "brighton_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "longmont_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "berthoud_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "loveland_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "boulder_county_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "jeffco_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "adams_county_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "arapahoe_county_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "larimer_county_bike_stress_data.json"),
+        os.path.join(BACKEND_DIR, "weld_county_bike_stress_data.json"),
         os.path.join(BACKEND_DIR, "drcog_bike_stress_data.json"),
     ],
     "offstreet_cache_files": [
@@ -75,6 +84,13 @@ UNIFIED_GRAPH_CONFIG = {
         os.path.join(BACKEND_DIR, "greenwood_village_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "centennial_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "ssprd_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "aurora_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "thornton_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "brighton_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "longmont_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "lyons_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "berthoud_bike_offstreet_data.json"),
+        os.path.join(BACKEND_DIR, "loveland_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "boulder_county_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "jeffco_bike_offstreet_data.json"),
         os.path.join(BACKEND_DIR, "adams_county_bike_offstreet_data.json"),
@@ -93,6 +109,10 @@ UNIFIED_GRAPH_CONFIG = {
         os.path.join(BACKEND_DIR, "greenwood_village_playground_data.json"),
         os.path.join(BACKEND_DIR, "ssprd_playground_data.json"),
         os.path.join(BACKEND_DIR, "douglas_county_playground_data.json"),
+        os.path.join(BACKEND_DIR, "aurora_playground_data.json"),
+        os.path.join(BACKEND_DIR, "northglenn_playground_data.json"),
+        os.path.join(BACKEND_DIR, "commerce_city_playground_data.json"),
+        os.path.join(BACKEND_DIR, "adams_county_playground_data.json"),
     ],
     "place_cache_files": [
         os.path.join(BACKEND_DIR, "boulder_place_osm_data.json"),
@@ -260,6 +280,54 @@ REGIONS = {
         "build_priority": 14,
         "playgrounds_cache_file": os.path.join(BACKEND_DIR, "douglas_county_playground_data.json"),
     },
+    "aurora": {
+        "name": "Aurora",
+        "display_order": 15,
+        "bbox": (39.595, -104.88, 39.775, -104.70),
+        "center": (39.710, -104.810),
+        "default_zoom": 12,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 15,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "aurora_playground_data.json"),
+    },
+    "thornton_northglenn": {
+        "name": "Thornton & Northglenn",
+        "display_order": 16,
+        "bbox": (39.85, -105.01, 39.99, -104.87),
+        "center": (39.905, -104.965),
+        "default_zoom": 12,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 16,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "northglenn_playground_data.json"),
+    },
+    "brighton_commerce_city": {
+        "name": "Brighton & Commerce City",
+        "display_order": 17,
+        "bbox": (39.775, -104.96, 40.04, -104.70),
+        "center": (39.885, -104.845),
+        "default_zoom": 12,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 17,
+        "playgrounds_cache_file": os.path.join(BACKEND_DIR, "commerce_city_playground_data.json"),
+    },
+    "longmont": {
+        "name": "Longmont & Lyons",
+        "display_order": 18,
+        "bbox": (40.10, -105.30, 40.25, -104.96),
+        "center": (40.167, -105.102),
+        "default_zoom": 12,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 18,
+    },
+    "loveland_berthoud": {
+        "name": "Loveland & Berthoud",
+        "display_order": 19,
+        "bbox": (40.27, -105.26, 40.42, -104.93),
+        "center": (40.380, -105.075),
+        "default_zoom": 12,
+        "capabilities": {"playgrounds": True, "official_routes": True},
+        "build_priority": 19,
+    },
 }
 
 DEFAULT_WEIGHTS = {
@@ -372,6 +440,21 @@ OPTIONAL_SOURCE_BASENAMES = {
     "ssprd_bike_offstreet_data.json",
     "arapahoe_county_bike_stress_data.json",
     "douglas_county_bike_offstreet_data.json",
+    "aurora_bike_stress_data.json",
+    "aurora_bike_offstreet_data.json",
+    "thornton_bike_stress_data.json",
+    "thornton_bike_offstreet_data.json",
+    "brighton_bike_stress_data.json",
+    "brighton_bike_offstreet_data.json",
+    "longmont_bike_stress_data.json",
+    "longmont_bike_offstreet_data.json",
+    "lyons_bike_offstreet_data.json",
+    "berthoud_bike_stress_data.json",
+    "berthoud_bike_offstreet_data.json",
+    "loveland_bike_stress_data.json",
+    "loveland_bike_offstreet_data.json",
+    "larimer_county_bike_stress_data.json",
+    "weld_county_bike_stress_data.json",
 }
 
 

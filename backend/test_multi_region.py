@@ -67,6 +67,104 @@ class MultiRegionContractTests(unittest.TestCase):
         self.assertEqual(router.find_region_for_coordinate(39.952, -105.168), "superior")
         self.assertEqual(router.find_region_for_coordinate(40.025, -105.050), "erie")
         self.assertEqual(router.find_region_for_coordinate(39.895, -105.055), "westminster")
+        # East Denver Metro and North Front Range named regions
+        self.assertEqual(router.find_region_for_coordinate(39.7294, -104.8319), "aurora")
+        self.assertEqual(router.find_region_for_coordinate(39.8855, -104.9811), "thornton_northglenn")
+        self.assertEqual(router.find_region_for_coordinate(39.9853, -104.8206), "brighton_commerce_city")
+        self.assertEqual(router.find_region_for_coordinate(40.1672, -105.1019), "longmont")
+        self.assertEqual(router.find_region_for_coordinate(40.3978, -105.0750), "loveland_berthoud")
+        self.assertEqual(router.find_region_for_coordinate(40.3083, -105.0811), "loveland_berthoud")
+        # Existing overlapping south/west neighbors stay intact
+        self.assertEqual(router.find_region_for_coordinate(39.617, -104.915), "greenwood_village")
+        self.assertEqual(router.find_region_for_coordinate(39.745, -104.990), "denver")
+
+    def test_east_denver_and_north_front_range_gis_normalizers(self):
+        geom = {"type": "LineString", "coordinates": [[-104.83, 39.73], [-104.82, 39.73]]}
+        # Aurora trail + sidewalk rule + hard surface
+        aurora_trail = sync_gis_data.normalize_aurora_trail({
+            "geometry": geom,
+            "properties": {"NAME": "High Line Canal Trail", "SURFACE": "CONC", "TYPE": "TRAIL", "STATUS": "Existing"},
+        })
+        self.assertEqual(aurora_trail["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        self.assertEqual(aurora_trail["properties"]["SOURCE_REGION"], "aurora")
+        self.assertIsNone(sync_gis_data.normalize_aurora_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Future Trail", "SURFACE": "CONC", "TYPE": "TRAIL", "STATUS": "Proposed"},
+        }))
+        aurora_sw = sync_gis_data.normalize_aurora_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Iliff Sidewalk", "SURFACE": "CONC", "TYPE": "SDWLK", "STATUS": "Existing"},
+        })
+        self.assertEqual(aurora_sw["properties"]["FACILITYTYPE"], "Sidewalk")
+        self.assertEqual(aurora_sw["properties"]["SOURCE_TRAIL_TYPE"], "detached sidewalk")
+        aurora_unpaved = sync_gis_data.normalize_aurora_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Natural Trail", "SURFACE": "SOFT", "TYPE": "TRAIL", "STATUS": "Existing"},
+        })
+        self.assertEqual(aurora_unpaved["properties"]["FACILITYTYPE"], "Soft Surface Trail")
+
+        # Thornton bike lane + soft surface trail
+        thornton_stress, thornton_off = sync_gis_data.normalize_thornton_trail({
+            "geometry": geom,
+            "properties": {"NAME": "104th Bike Lane", "STATUS": "EXIST", "SUBTYPE": "BIKE", "SURFACE": "ASPH"},
+        })
+        self.assertIsNotNone(thornton_stress)
+        self.assertIsNone(thornton_off)
+        self.assertEqual(thornton_stress["properties"]["FACILITYTYPE"], "On-Street Bike Lane")
+        self.assertEqual(thornton_stress["properties"]["SOURCE_REGION"], "thornton")
+
+        t_s2, t_off2 = sync_gis_data.normalize_thornton_trail({
+            "geometry": geom,
+            "properties": {"NAME": "Big Dry Creek Soft Trail", "STATUS": "EXIST", "SUBTYPE": "TRAIL", "SURFACE": "DIRT"},
+        })
+        self.assertIsNone(t_s2)
+        self.assertEqual(t_off2["properties"]["FACILITYTYPE"], "Soft Surface Trail")
+
+        # Longmont bicycle LTS + facility
+        longmont_stress, longmont_off = sync_gis_data.normalize_longmont_bicycle({
+            "geometry": {"type": "LineString", "coordinates": [[-105.10, 40.17], [-105.09, 40.17]]},
+            "properties": {"Status": "Existing", "CurrentFacilityType": "Protected Bike Lane", "LTS_Score": 1, "STREETNAME": "Main St"},
+        })
+        self.assertIsNotNone(longmont_stress)
+        self.assertIsNone(longmont_off)
+        self.assertEqual(longmont_stress["properties"]["FACILITYTYPE"], "Protected Bike Lane")
+        self.assertEqual(longmont_stress["properties"]["BIKESTRESS"], "Low")
+        self.assertEqual(longmont_stress["properties"]["SOURCE_REGION"], "longmont")
+
+        # Loveland bike lane
+        loveland_lane = sync_gis_data.normalize_loveland_bike_lane({
+            "geometry": {"type": "LineString", "coordinates": [[-105.07, 40.39], [-105.06, 40.39]]},
+            "properties": {"SPEEDLIMIT": 35, "Status": "Existing"},
+        })
+        self.assertEqual(loveland_lane["properties"]["FACILITYTYPE"], "On-Street Bike Lane")
+        self.assertEqual(loveland_lane["properties"]["BIKESTRESS"], "Medium")
+        self.assertEqual(loveland_lane["properties"]["SOURCE_REGION"], "loveland")
+
+        # Adams County bike route LTS mapping
+        adams_route = sync_gis_data.normalize_adams_county_bike_route({
+            "geometry": geom,
+            "properties": {"ROUTENAME": "104th Ave", "LTS": 3, "SPEED": 35},
+        })
+        self.assertEqual(adams_route["properties"]["BIKESTRESS"], "Medium")
+        self.assertEqual(adams_route["properties"]["SOURCE_REGION"], "adams_county")
+
+        # Playground city-to-region inference stays bbox-gated and playground normalizers emit canonical PLAYTYPE
+        aurora_pg = sync_gis_data.normalize_aurora_playground({
+            "geometry": {"type": "Point", "coordinates": [-104.8319, 39.7294]},
+            "properties": {"OBJECTID": 1, "SITE_NAME": "Utah Park", "SUBTYPE": "Playground 2-5 YO"},
+        })
+        self.assertEqual(aurora_pg["properties"]["PLAYTYPE"], "Park Playground")
+        northglenn_pg = sync_gis_data.normalize_northglenn_playground({
+            "geometry": {"type": "Point", "coordinates": [-104.9811, 39.8855]},
+            "properties": {"OBJECTID": 2, "PLAYGROUND_TYPE": "Ages 2-5", "NOTES": "E.B. Rains Jr. Memorial Park"},
+        })
+        self.assertEqual(northglenn_pg["properties"]["PLAYTYPE"], "Park Playground")
+        self.assertEqual(router._infer_playground_region(39.7294, -104.8319, source_region="aurora"), "aurora")
+        self.assertEqual(router._infer_playground_region(39.8855, -104.9811, source_region="thornton_northglenn"), "thornton_northglenn")
+        self.assertEqual(router._infer_playground_region(39.84, -104.90, tags={"addr:city": "Commerce City"}), "brighton_commerce_city")
+        self.assertEqual(router._infer_playground_region(39.985, -104.82, source_region="adams_county"), "brighton_commerce_city")
+        self.assertEqual(router._infer_playground_region(40.1672, -105.1019, tags={"addr:city": "Longmont"}), "longmont")
+        self.assertEqual(router._infer_playground_region(40.3978, -105.0750, tags={"addr:city": "Loveland"}), "loveland_berthoud")
 
     def test_each_named_region_routes_and_preserves_region_label(self):
         for region_id, start in [("boulder", (40.015, -105.24)), ("broomfield", (39.94, -105.075))]:

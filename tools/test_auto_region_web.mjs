@@ -31,11 +31,16 @@ function createRegionSandbox(overrides = {}) {
             littleton: { name: 'Littleton', display_order: 11, bbox: [39.565, -105.08, 39.635, -104.96], center: [39.608, -105.017] },
             greenwood_village: { name: 'Greenwood Village & Cherry Creek', display_order: 12, bbox: [39.595, -104.97, 39.665, -104.80], center: [39.622, -104.890] },
             centennial: { name: 'Centennial', display_order: 13, bbox: [39.555, -105.00, 39.605, -104.80], center: [39.580, -104.895] },
-            highlands_ranch: { name: 'Highlands Ranch', display_order: 14, bbox: [39.52, -105.06, 39.575, -104.88], center: [39.550, -104.970] }
+            highlands_ranch: { name: 'Highlands Ranch', display_order: 14, bbox: [39.52, -105.06, 39.575, -104.88], center: [39.550, -104.970] },
+            aurora: { name: 'Aurora', display_order: 15, bbox: [39.595, -104.88, 39.775, -104.70], center: [39.710, -104.810] },
+            thornton_northglenn: { name: 'Thornton & Northglenn', display_order: 16, bbox: [39.85, -105.01, 39.99, -104.87], center: [39.905, -104.965] },
+            brighton_commerce_city: { name: 'Brighton & Commerce City', display_order: 17, bbox: [39.775, -104.96, 40.04, -104.70], center: [39.885, -104.845] },
+            longmont: { name: 'Longmont & Lyons', display_order: 18, bbox: [40.10, -105.30, 40.25, -104.96], center: [40.167, -105.102] },
+            loveland_berthoud: { name: 'Loveland & Berthoud', display_order: 19, bbox: [40.27, -105.26, 40.42, -104.93], center: [40.380, -105.075] }
         },
         unifiedRoutingEnabled: true,
         unifiedGraphId: 'front_range',
-        serviceBbox: [39.52, -105.30, 40.105, -104.80],
+        serviceBbox: [39.52, -105.30, 40.42, -104.70],
         activeRegionId: 'boulder',
         defaultRegionId: 'boulder',
         AUTO_REGION_OPTION_VALUE: '__auto__',
@@ -89,6 +94,11 @@ test('getRegionForCoords and resolveNamedRegionForCoords prefer most-specific ov
     assert.equal(sandbox.getRegionForCoords(39.622, -104.890), 'greenwood_village');
     assert.equal(sandbox.getRegionForCoords(39.580, -104.895), 'centennial');
     assert.equal(sandbox.getRegionForCoords(39.550, -104.970), 'highlands_ranch');
+    assert.equal(sandbox.getRegionForCoords(39.710, -104.810), 'aurora');
+    assert.equal(sandbox.getRegionForCoords(39.905, -104.965), 'thornton_northglenn');
+    assert.equal(sandbox.getRegionForCoords(39.985, -104.820), 'brighton_commerce_city');
+    assert.equal(sandbox.getRegionForCoords(40.167, -105.102), 'longmont');
+    assert.equal(sandbox.getRegionForCoords(40.380, -105.075), 'loveland_berthoud');
 
     // Corridor point resolves to unified graph strictly and nearest named region for UI
     assert.equal(sandbox.getRegionForCoords(39.970, -105.175), 'front_range');
