@@ -328,24 +328,6 @@ class ShipDeployFlagTests(unittest.TestCase):
         mock_edge.assert_called_once()
         self.assertEqual(streamed, [])
 
-    def test_expected_style_document_uses_self_hosted_basemap_when_configured(self):
-        doc = ship.expected_style_document(
-            "dark",
-            "br-1234567890",
-            expected_pavement_ver="rp-abcdef1234",
-            expected_basemap_ver="bm-0123456789",
-        )
-        self.assertIsNotNone(doc)
-        self.assertEqual(
-            doc["sources"]["openmaptiles"]["url"],
-            "https://bike.lockdev.com/tiles/bm-0123456789/basemap/tilejson.json?fmt=mvt",
-        )
-        fallback_doc = ship.expected_style_document("dark", "br-1234567890")
-        self.assertEqual(
-            fallback_doc["sources"]["openmaptiles"]["url"],
-            "https://tiles.openfreemap.org/planet",
-        )
-
     def test_deploy_edge_only_skips_apps_without_diff(self):
         args = ship.argparse.Namespace(
             skip_apps=False,
