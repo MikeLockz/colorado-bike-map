@@ -3341,7 +3341,15 @@ BIKE_ROUTE_FEATURED_SPECS = (
         "tier": "signature",
         "color": "#22d3ee",
         "daylight_color": "#0369a1",
-        "patterns": ("farmers' high line", "farmers high line", "high line canal"),
+        "patterns": ("farmers' high line", "farmers high line"),
+    },
+    {
+        "slug": "high_line_canal",
+        "label": "High Line Canal Trail",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("high line canal", "highline canal"),
     },
     {
         "slug": "clear_creek",
@@ -3357,7 +3365,7 @@ BIKE_ROUTE_FEATURED_SPECS = (
         "tier": "signature",
         "color": "#22d3ee",
         "daylight_color": "#0369a1",
-        "patterns": ("south platte", "platte river trail", "s platte"),
+        "patterns": ("south platte", "platte river trail", "s platte", "mary carter"),
     },
     {
         "slug": "cherry_creek",
@@ -3390,6 +3398,38 @@ BIKE_ROUTE_FEATURED_SPECS = (
         "color": "#22d3ee",
         "daylight_color": "#0369a1",
         "patterns": ("sand creek",),
+    },
+    {
+        "slug": "c470_trail",
+        "label": "C-470 Trail",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("c-470", "c470", "470 trail"),
+    },
+    {
+        "slug": "lee_gulch",
+        "label": "Lee Gulch Trail",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("lee gulch",),
+    },
+    {
+        "slug": "little_dry_creek",
+        "label": "Little Dry Creek Trail",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("little dry creek",),
+    },
+    {
+        "slug": "willow_creek",
+        "label": "Willow Creek Trail",
+        "tier": "signature",
+        "color": "#22d3ee",
+        "daylight_color": "#0369a1",
+        "patterns": ("willow creek",),
     },
 )
 
@@ -3447,6 +3487,27 @@ _BIKE_ROUTE_GENERIC_LABELS = {
     "wheat ridge trail",
     "erie trail",
     "adams county trail",
+    "englewood trail",
+    "englewood path",
+    "englewood bike route",
+    "englewood bikeway",
+    "englewood street",
+    "sheridan trail",
+    "sheridan bikeway",
+    "littleton trail",
+    "littleton bikeway",
+    "littleton street",
+    "greenwood village trail",
+    "greenwood village bikeway",
+    "centennial trail",
+    "centennial bikeway",
+    "centennial street",
+    "ssprd trail",
+    "south suburban trail",
+    "arapahoe county trail",
+    "arapahoe county street",
+    "douglas county trail",
+    "highlands ranch trail",
     "drcog bikeway",
     "cotrex trail",
     "access",
@@ -3542,6 +3603,14 @@ def _format_bike_route_label(raw_name):
             "lakewood ",
             "wheat ridge ",
             "adams county ",
+            "englewood ",
+            "sheridan ",
+            "littleton ",
+            "greenwood village ",
+            "centennial ",
+            "highlands ranch ",
+            "arapahoe county ",
+            "douglas county ",
         )
     ):
         return ""
@@ -3659,7 +3728,13 @@ _BIKE_ROUTE_FEATURED_EXCLUDED_TOKENS = (
 
 def match_featured_bike_route(name):
     """Match a trail/route name to a curated featured loop or signature regional trail spec."""
-    low = " ".join(str(name or "").strip().lower().split())
+    normalized = str(name or "").translate(str.maketrans({
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u02bc": "'",
+        "\u2032": "'",
+    }))
+    low = " ".join(normalized.strip().lower().split())
     if not low or low in _BIKE_ROUTE_GENERIC_LABELS or low.startswith("unnamed "):
         return None
     if any(tok in low for tok in _BIKE_ROUTE_FEATURED_EXCLUDED_TOKENS):
@@ -7323,16 +7398,29 @@ _PLAYGROUND_CITY_TO_REGION = {
     "lakewood": "lakewood",
     "edgewater": "lakewood",
     "denver": "denver",
-    "englewood": "denver",
-    "sheridan": "denver",
     "commerce city": "denver",
+    "englewood": "englewood",
+    "sheridan": "englewood",
+    "littleton": "littleton",
+    "columbine valley": "littleton",
+    "bow mar": "littleton",
+    "greenwood village": "greenwood_village",
+    "cherry hills village": "greenwood_village",
+    "centennial": "centennial",
+    "highlands ranch": "highlands_ranch",
+    "lone tree": "highlands_ranch",
 }
 
 
 def _infer_playground_region(lat, lon, tags=None, source_region=None):
     """Map a playground coordinate/source to its named Front Range region ID."""
     if source_region and source_region in REGIONS:
-        return source_region
+        bbox = REGIONS[source_region].get("bbox")
+        if not bbox or len(bbox) != 4:
+            return source_region
+        south, west, north, east = bbox
+        if south <= lat <= north and west <= lon <= east:
+            return source_region
 
     city = infer_front_range_city(lat, lon, tags=tags)
     if city:
@@ -7413,10 +7501,16 @@ def get_unified_playgrounds():
     results = []
     had_error = False
     gis_files = iter_configured_source_files(UNIFIED_GRAPH_CONFIG, "playgrounds_cache_file", "playgrounds_cache_files")
+    gis_file_region_counts = Counter(
+        os.path.abspath(cfg["playgrounds_cache_file"])
+        for cfg in REGIONS.values()
+        if cfg.get("playgrounds_cache_file")
+    )
     gis_file_to_region = {
         os.path.abspath(cfg["playgrounds_cache_file"]): rid
         for rid, cfg in REGIONS.items()
         if cfg.get("playgrounds_cache_file")
+        and gis_file_region_counts[os.path.abspath(cfg["playgrounds_cache_file"])] == 1
     }
     gis_features = []
     for path in gis_files:
@@ -7952,7 +8046,15 @@ FRONT_RANGE_LOCALITY_ZONES = (
     ("Golden", (39.710, -105.265, 39.790, -105.155)),
     ("Wheat Ridge", (39.750, -105.155, 39.790, -105.053)),
     ("Lakewood", (39.660, -105.170, 39.750, -105.053)),
-    ("Englewood", (39.650, -105.030, 39.675, -104.960)),
+    ("Sheridan", (39.635, -105.053, 39.665, -105.008)),
+    ("Englewood", (39.628, -105.008, 39.675, -104.960)),
+    ("Cherry Hills Village", (39.625, -104.960, 39.660, -104.918)),
+    ("Greenwood Village", (39.595, -104.965, 39.640, -104.865)),
+    ("Littleton", (39.565, -105.080, 39.635, -104.965)),
+    ("Highlands Ranch", (39.520, -105.060, 39.565, -104.900)),
+    ("Lone Tree", (39.520, -104.900, 39.565, -104.840)),
+    ("Centennial", (39.555, -104.980, 39.605, -104.800)),
+    ("Aurora", (39.605, -104.880, 39.760, -104.800)),
     ("Denver", (39.650, -105.053, 39.800, -104.880)),
 )
 
@@ -7974,6 +8076,14 @@ FRONT_RANGE_LOCALITY_CENTERS = (
     ("Lakewood", (39.7047, -105.0814)),
     ("Denver", (39.7392, -104.9903)),
     ("Englewood", (39.6478, -104.9878)),
+    ("Sheridan", (39.6469, -105.0253)),
+    ("Littleton", (39.6133, -105.0166)),
+    ("Cherry Hills Village", (39.6417, -104.9594)),
+    ("Greenwood Village", (39.6172, -104.9508)),
+    ("Centennial", (39.5807, -104.8772)),
+    ("Highlands Ranch", (39.5539, -104.9694)),
+    ("Lone Tree", (39.5314, -104.8953)),
+    ("Aurora", (39.6500, -104.8300)),
     ("Commerce City", (39.8083, -104.9339)),
 )
 

@@ -29,9 +29,9 @@ class MapViewModel {
     var presets: [PresetConfig] = []
     var routingRegions: [RoutingRegion] = []
     var activeRegionId: String = "boulder"
-    var unifiedRoutingEnabled: Bool = false
+    var unifiedRoutingEnabled: Bool = true
     var unifiedGraphId: String = "front_range"
-    var serviceBbox: [Double] = [39.65, -105.30, 40.105, -104.88]
+    var serviceBbox: [Double] = OfflineMapManager.frontRangeServiceBbox
     var mapViewportCenter: CLLocationCoordinate2D?
     var defaultRegionId: String = "boulder"
     private var allRegionPresets: [PresetConfig] = []
@@ -2848,6 +2848,8 @@ class MapViewModel {
 
     private func loadLocalFallbacks() {
         // Fallbacks matching the initial preset items if backend is unreachable on first run
+        self.unifiedRoutingEnabled = true
+        self.serviceBbox = OfflineMapManager.frontRangeServiceBbox
         self.routingRegions = [
             RoutingRegion(
                 id: "boulder",
@@ -2938,6 +2940,51 @@ class MapViewModel {
                 defaultZoom: 12,
                 capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
                 displayOrder: 9
+            ),
+            RoutingRegion(
+                id: "englewood",
+                name: "Englewood & Sheridan",
+                bbox: [39.62, -105.05, 39.675, -104.96],
+                center: [39.648, -104.995],
+                defaultZoom: 13,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 10
+            ),
+            RoutingRegion(
+                id: "littleton",
+                name: "Littleton",
+                bbox: [39.565, -105.08, 39.635, -104.96],
+                center: [39.608, -105.017],
+                defaultZoom: 13,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 11
+            ),
+            RoutingRegion(
+                id: "greenwood_village",
+                name: "Greenwood Village & Cherry Creek",
+                bbox: [39.595, -104.97, 39.665, -104.80],
+                center: [39.622, -104.890],
+                defaultZoom: 13,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 12
+            ),
+            RoutingRegion(
+                id: "centennial",
+                name: "Centennial",
+                bbox: [39.555, -105.00, 39.605, -104.80],
+                center: [39.580, -104.895],
+                defaultZoom: 13,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 13
+            ),
+            RoutingRegion(
+                id: "highlands_ranch",
+                name: "Highlands Ranch",
+                bbox: [39.52, -105.06, 39.575, -104.88],
+                center: [39.550, -104.970],
+                defaultZoom: 13,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 14
             )
         ]
         self.defaultRegionId = "boulder"

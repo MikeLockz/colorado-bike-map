@@ -2216,6 +2216,49 @@ class OsmConflationTests(unittest.TestCase):
         min_x = min((p[0] - LON0) * M_PER_DEG_LON for p in clipped[0])
         self.assertGreater(min_x, 15.2, f"Slip-lane approach bike lane was not clipped outside throat: min_x={min_x}")
 
+    def test_south_denver_agency_authority_beats_drcog_on_equal_span(self):
+        """South Denver municipal, SSPRD, and county claims win over DRCOG when featured status and facility class match."""
+        from tile_pipeline.common import AGENCY_AUTHORITY_RANK
+
+        for city_src in ("englewood", "sheridan", "littleton", "greenwood_village", "centennial", "ssprd"):
+            self.assertLess(AGENCY_AUTHORITY_RANK[city_src], AGENCY_AUTHORITY_RANK["drcog"])
+        for county_src in ("arapahoe_county", "douglas_county"):
+            self.assertLess(AGENCY_AUTHORITY_RANK[county_src], AGENCY_AUTHORITY_RANK["drcog"])
+
+        osm = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": LAT0, "lon": LON0},
+                {"type": "node", "id": 2, "lat": LAT0, "lon": LON0 + 120.0 / M_PER_DEG_LON},
+                {"type": "way", "id": 777, "nodes": [1, 2], "tags": {"highway": "cycleway", "surface": "asphalt"}},
+            ]
+        }
+        local_claim = _make_feature(
+            [(0.0, 0.0), (120.0, 0.0)],
+            route_category="paths",
+            path_subtype="paved",
+            facility_type="Multi-Use Path",
+            name="Willow Creek Trail",
+            label_name="Willow Creek Trail",
+            source_region="centennial",
+        )
+        drcog_claim = _make_feature(
+            [(0.0, 0.0), (120.0, 0.0)],
+            route_category="paths",
+            path_subtype="paved",
+            facility_type="Multi-Use Path",
+            name="DRCOG Generic Path",
+            label_name="DRCOG Generic Path",
+            source_region="drcog",
+        )
+        out, _ = osm_conflation.run(
+            {"type": "FeatureCollection", "features": [drcog_claim, local_claim]},
+            {"osm_data": osm},
+        )
+        paths = [f for f in out["features"] if f["properties"].get("route_category") == "paths"]
+        self.assertEqual(len(paths), 1)
+        self.assertEqual(paths[0]["properties"].get("source_region"), "centennial")
+        self.assertEqual(paths[0]["properties"].get("name"), "Willow Creek Trail")
+
 
 if __name__ == "__main__":
     unittest.main()

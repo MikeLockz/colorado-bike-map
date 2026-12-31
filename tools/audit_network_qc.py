@@ -96,6 +96,11 @@ REGION_BBOXES = {
     "golden": (39.71, -105.26, 39.79, -105.15),
     "lakewood": (39.66, -105.17, 39.79, -105.04),
     "denver": (39.65, -105.06, 39.80, -104.88),
+    "englewood": (39.62, -105.05, 39.675, -104.96),
+    "littleton": (39.565, -105.08, 39.635, -104.96),
+    "greenwood_village": (39.595, -104.97, 39.665, -104.80),
+    "centennial": (39.555, -105.00, 39.605, -104.80),
+    "highlands_ranch": (39.52, -105.06, 39.575, -104.88),
 }
 
 # Junk/placeholder patterns for map display labels
@@ -429,7 +434,8 @@ class UnionFind:
 
 def classify_region(lat: float, lon: float) -> tuple[str, str]:
     """Return (coarse_region, subregion) where coarse_region is boulder|broomfield|corridor."""
-    # Check specific corridor/metro municipalities first where bboxes overlap slightly
+    # Match overlapping corridor/metro bboxes by smallest area (consistent with backend/web/iOS clients)
+    corridor_matches: list[tuple[float, str]] = []
     for sub in (
         "superior",
         "louisville_lafayette",
@@ -438,11 +444,20 @@ def classify_region(lat: float, lon: float) -> tuple[str, str]:
         "golden",
         "arvada",
         "lakewood",
+        "englewood",
+        "littleton",
+        "greenwood_village",
+        "centennial",
+        "highlands_ranch",
         "denver",
     ):
         s, w, n, e = REGION_BBOXES[sub]
         if s <= lat <= n and w <= lon <= e:
-            return ("corridor", sub)
+            area = abs(n - s) * abs(e - w)
+            corridor_matches.append((area, sub))
+    if corridor_matches:
+        corridor_matches.sort()
+        return ("corridor", corridor_matches[0][1])
     bs, bw, bn, be = REGION_BBOXES["boulder"]
     if bs <= lat <= bn and bw <= lon <= be:
         return ("boulder", "boulder")

@@ -26,11 +26,16 @@ function createRegionSandbox(overrides = {}) {
             arvada: { name: 'Arvada', display_order: 6, bbox: [39.77, -105.19, 39.86, -105.03], center: [39.810, -105.100] },
             golden: { name: 'Golden', display_order: 7, bbox: [39.71, -105.26, 39.79, -105.15], center: [39.755, -105.221] },
             lakewood: { name: 'Lakewood & Wheat Ridge', display_order: 8, bbox: [39.66, -105.17, 39.79, -105.04], center: [39.725, -105.095] },
-            denver: { name: 'Denver', display_order: 9, bbox: [39.65, -105.06, 39.80, -104.88], center: [39.745, -104.990] }
+            denver: { name: 'Denver', display_order: 9, bbox: [39.65, -105.06, 39.80, -104.88], center: [39.745, -104.990] },
+            englewood: { name: 'Englewood & Sheridan', display_order: 10, bbox: [39.62, -105.05, 39.675, -104.96], center: [39.648, -104.995] },
+            littleton: { name: 'Littleton', display_order: 11, bbox: [39.565, -105.08, 39.635, -104.96], center: [39.608, -105.017] },
+            greenwood_village: { name: 'Greenwood Village & Cherry Creek', display_order: 12, bbox: [39.595, -104.97, 39.665, -104.80], center: [39.622, -104.890] },
+            centennial: { name: 'Centennial', display_order: 13, bbox: [39.555, -105.00, 39.605, -104.80], center: [39.580, -104.895] },
+            highlands_ranch: { name: 'Highlands Ranch', display_order: 14, bbox: [39.52, -105.06, 39.575, -104.88], center: [39.550, -104.970] }
         },
         unifiedRoutingEnabled: true,
         unifiedGraphId: 'front_range',
-        serviceBbox: [39.65, -105.30, 40.105, -104.88],
+        serviceBbox: [39.52, -105.30, 40.105, -104.80],
         activeRegionId: 'boulder',
         defaultRegionId: 'boulder',
         AUTO_REGION_OPTION_VALUE: '__auto__',
@@ -79,6 +84,11 @@ test('getRegionForCoords and resolveNamedRegionForCoords prefer most-specific ov
     assert.equal(sandbox.getRegionForCoords(39.755, -105.221), 'golden');
     assert.equal(sandbox.getRegionForCoords(39.725, -105.095), 'lakewood');
     assert.equal(sandbox.getRegionForCoords(39.745, -104.990), 'denver');
+    assert.equal(sandbox.getRegionForCoords(39.648, -104.995), 'englewood');
+    assert.equal(sandbox.getRegionForCoords(39.608, -105.017), 'littleton');
+    assert.equal(sandbox.getRegionForCoords(39.622, -104.890), 'greenwood_village');
+    assert.equal(sandbox.getRegionForCoords(39.580, -104.895), 'centennial');
+    assert.equal(sandbox.getRegionForCoords(39.550, -104.970), 'highlands_ranch');
 
     // Corridor point resolves to unified graph strictly and nearest named region for UI
     assert.equal(sandbox.getRegionForCoords(39.970, -105.175), 'front_range');
