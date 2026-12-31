@@ -336,6 +336,75 @@ test("split road-pavement PMTiles source, TileJSON, tiles, and edge-health", asy
   assert.equal(health.pavement_r2_available, true);
 });
 
+test("self-hosted Colorado basemap PMTiles source, TileJSON, tiles, override, and edge-health", async () => {
+  resetIsolateCaches();
+  const bikeVer = "br-9a4756e9e3";
+  const basemapVer = "bm-abcdef1234";
+  const { bytes: bikeBytes } = buildSyntheticPMTiles();
+  const { bytes: basemapBytes } = buildSyntheticPMTiles();
+  const r2 = createMockR2({
+    [`bike-routes/${bikeVer}.pmtiles`]: bikeBytes,
+    "bike-routes/active.json": new TextEncoder().encode(JSON.stringify({ version: bikeVer })),
+    [`basemap/${basemapVer}.pmtiles`]: basemapBytes,
+    "basemap/active.json": new TextEncoder().encode(JSON.stringify({ version: basemapVer })),
+  });
+  const env = {
+    BIKE_TILES: r2,
+    ACTIVE_TILE_VERSION: bikeVer,
+    ACTIVE_BASEMAP_TILE_VERSION: basemapVer,
+    PUBLIC_ORIGIN: "https://bike.lockdev.com",
+  };
+
+  // Style points openmaptiles at self-hosted basemap when BASEMAP_TILEJSON_URL override is absent
+  const styleResp = await worker.fetch(new Request("https://bike.lockdev.com/map-styles/dark.json"), env);
+  assert.equal(styleResp.status, 200);
+  assert.equal(styleResp.headers.get("X-Basemap-Tile-Version"), basemapVer);
+  const style = await styleResp.json();
+  assert.equal(
+    style.sources.openmaptiles.url,
+    `https://bike.lockdev.com/tiles/${basemapVer}/basemap/tilejson.json?fmt=mvt`,
+  );
+
+  // Explicit BASEMAP_TILEJSON_URL env var overrides self-hosted basemap
+  const overrideResp = await worker.fetch(
+    new Request("https://bike.lockdev.com/map-styles/daylight.json"),
+    { ...env, BASEMAP_TILEJSON_URL: "https://tiles.openfreemap.org/planet" },
+  );
+  assert.equal(overrideResp.status, 200);
+  const overrideStyle = await overrideResp.json();
+  assert.equal(overrideStyle.sources.openmaptiles.url, "https://tiles.openfreemap.org/planet");
+
+  // Basemap TileJSON & uncompressed MVT tile
+  const tjResp = await worker.fetch(
+    new Request(`https://bike.lockdev.com/tiles/${basemapVer}/basemap/tilejson.json?fmt=mvt`),
+    env,
+  );
+  assert.equal(tjResp.status, 200);
+  assert.ok((tjResp.headers.get("Cache-Control") || "").includes("immutable"));
+  const tj = await tjResp.json();
+  assert.equal(tj.version, basemapVer);
+  assert.equal(tj.tiles[0], `https://bike.lockdev.com/tiles/${basemapVer}/basemap/{z}/{x}/{y}.pbf?fmt=mvt`);
+
+  const tileResp = await worker.fetch(
+    new Request(`https://bike.lockdev.com/tiles/${basemapVer}/basemap/12/850/1551.pbf?fmt=mvt`),
+    env,
+  );
+  assert.equal(tileResp.status, 200);
+  assert.equal(tileResp.headers.get("Content-Type"), "application/vnd.mapbox-vector-tile");
+  assert.equal(tileResp.headers.get("Content-Encoding"), null);
+  assert.equal(new TextDecoder().decode(new Uint8Array(await tileResp.arrayBuffer())), "synthetic-mvt-boulder-tile");
+
+  // Edge health reports basemap availability
+  const healthResp = await worker.fetch(new Request("https://bike.lockdev.com/edge-health"), env);
+  assert.equal(healthResp.status, 200);
+  const health = await healthResp.json();
+  assert.equal(health.status, "ok");
+  assert.equal(health.active_basemap_version, basemapVer);
+  assert.equal(health.basemap_r2_available, true);
+  assert.equal(health.basemap_min_zoom, 8);
+  assert.equal(health.basemap_max_zoom, 14);
+});
+
 test("shared route URLs inject Open Graph and iMessage image preview meta tags", async () => {
   const sampleHtml = [
     "<!DOCTYPE html>",

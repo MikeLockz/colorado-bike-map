@@ -24,6 +24,7 @@ DEFAULT_MANIFEST_PATH = os.path.join(DEFAULT_BACKEND_DIR, "data_bundle.json")
 DEFAULT_REPO = "MikeLockz/colorado-bike-map"
 PMTILES_FILENAME = "bike-routes.pmtiles"
 PAVEMENT_PMTILES_FILENAME = "road-pavement.pmtiles"
+BASEMAP_PMTILES_FILENAME = "basemap.pmtiles"
 PMTILES_FILENAMES = frozenset({PMTILES_FILENAME, PAVEMENT_PMTILES_FILENAME})
 
 BUNDLE_FILENAMES = (
@@ -180,6 +181,25 @@ def load_manifest(manifest_path):
                     f"Data bundle manifest '{block_key}.sha256' ({pmtiles['sha256']}) does not match "
                     f"files[{expected_file!r}] ({files_pmtiles_sha})"
                 )
+    if BASEMAP_PMTILES_FILENAME in manifest["files"]:
+        raise ValueError(
+            f"Data bundle manifest 'files' must not include {BASEMAP_PMTILES_FILENAME!r}; "
+            "track basemap.pmtiles in the standalone 'basemap_pmtiles' block instead"
+        )
+    basemap = manifest.get("basemap_pmtiles")
+    if basemap is not None:
+        if not isinstance(basemap, dict):
+            raise ValueError("Data bundle manifest 'basemap_pmtiles' must be a JSON object")
+        for key in ("tag", "asset", "url", "sha256"):
+            if not basemap.get(key) or not isinstance(basemap[key], str):
+                raise ValueError(f"Data bundle manifest 'basemap_pmtiles' missing required field: {key}")
+        bm_url = urllib.parse.urlparse(basemap["url"])
+        if bm_url.scheme != "https":
+            raise ValueError(f"Data bundle basemap PMTiles URL must use https: {basemap['url']}")
+        if len(basemap["sha256"]) != 64:
+            raise ValueError("Data bundle manifest 'basemap_pmtiles.sha256' must be a 64-character hex digest")
+        if "bytes" in basemap and (not isinstance(basemap["bytes"], int) or basemap["bytes"] <= 0):
+            raise ValueError("Data bundle manifest 'basemap_pmtiles.bytes' must be a positive integer")
     return manifest
 
 
@@ -439,6 +459,16 @@ def cmd_pack(args):
     bundle_sha256 = sha256_file(output_path)
     compressed_bytes = os.path.getsize(output_path)
 
+    existing_basemap = None
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as handle:
+                prev_manifest = json.load(handle)
+            if isinstance(prev_manifest, dict) and isinstance(prev_manifest.get("basemap_pmtiles"), dict):
+                existing_basemap = prev_manifest["basemap_pmtiles"]
+        except (OSError, json.JSONDecodeError):
+            existing_basemap = None
+
     manifest = {
         "version": tag.removeprefix("front-range-data-"),
         "tag": tag,
@@ -449,6 +479,8 @@ def cmd_pack(args):
         "uncompressed_bytes": uncompressed_bytes,
         "files": file_hashes,
     }
+    if existing_basemap is not None:
+        manifest["basemap_pmtiles"] = existing_basemap
     os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
     with open(manifest_path, "w", encoding="utf-8") as handle:
         json.dump(manifest, handle, indent=2, sort_keys=False)
@@ -474,12 +506,20 @@ def cmd_pack_tiles(args):
     manifest = load_manifest(manifest_path)
 
     target = getattr(args, "target", "bike-routes") or "bike-routes"
+    include_in_files = True
     if target == "road-pavement":
         target_filename = PAVEMENT_PMTILES_FILENAME
         manifest_block = "road_pavement_pmtiles"
         ver_prefix = "rp"
         tag_prefix = "pavement-tiles"
         title_label = "Road Pavement Tiles"
+    elif target == "basemap":
+        target_filename = BASEMAP_PMTILES_FILENAME
+        manifest_block = "basemap_pmtiles"
+        ver_prefix = "bm"
+        tag_prefix = "basemap-tiles"
+        title_label = "Colorado Basemap Tiles"
+        include_in_files = False
     else:
         target_filename = PMTILES_FILENAME
         manifest_block = "pmtiles"
@@ -515,14 +555,18 @@ def cmd_pack_tiles(args):
     with open(sha_file_path, "w", encoding="utf-8") as handle:
         handle.write(f"{pmtiles_sha256}  {asset}\n")
 
-    manifest["files"][target_filename] = pmtiles_sha256
-    manifest[manifest_block] = {
+    if include_in_files:
+        manifest["files"][target_filename] = pmtiles_sha256
+    block_data = {
         "tag": tag,
         "asset": asset,
         "url": url,
         "sha256": pmtiles_sha256,
         "bytes": pmtiles_bytes,
     }
+    if target == "basemap":
+        block_data["version"] = tile_version
+    manifest[manifest_block] = block_data
     with open(manifest_path, "w", encoding="utf-8") as handle:
         json.dump(manifest, handle, indent=2, sort_keys=False)
         handle.write("\n")
@@ -570,6 +614,7 @@ def cmd_fetch(args):
         ok, _ = verify_directory(dest_dir, manifest)
         if ok:
             print(f"All {len(manifest['files'])} files for {manifest['tag']} already verified in {dest_dir}.")
+            _maybe_fetch_basemap(manifest, dest_dir, args)
             return 0
 
     override_names = {fname for fname, _, _ in overrides}
@@ -616,8 +661,31 @@ def cmd_fetch(args):
         if not pmtiles_ok:
             fetch_pmtiles_override(spec, dest_dir, local_pmtiles=local_override, filename=fname)
 
+    _maybe_fetch_basemap(manifest, dest_dir, args)
     print(f"Fetched and verified {len(manifest['files'])} files into {dest_dir}.")
     return 0
+
+
+def _maybe_fetch_basemap(manifest, dest_dir, args):
+    include_basemap = bool(getattr(args, "include_basemap", False) or getattr(args, "local_basemap_pmtiles", None))
+    if not include_basemap:
+        return
+    basemap_spec = manifest.get("basemap_pmtiles")
+    if not basemap_spec:
+        return
+    basemap_dest = os.path.join(dest_dir, BASEMAP_PMTILES_FILENAME)
+    basemap_ok = (
+        not getattr(args, "force", False)
+        and os.path.isfile(basemap_dest)
+        and sha256_file(basemap_dest) == basemap_spec["sha256"]
+    )
+    if not basemap_ok:
+        fetch_pmtiles_override(
+            basemap_spec,
+            dest_dir,
+            local_pmtiles=getattr(args, "local_basemap_pmtiles", None),
+            filename=BASEMAP_PMTILES_FILENAME,
+        )
 
 
 def main(argv=None):
@@ -637,11 +705,11 @@ def main(argv=None):
 
     pack_tiles_p = subparsers.add_parser(
         "pack-tiles",
-        help="Pack a standalone PMTiles override (bike-routes or road-pavement) without repacking the base .tar.zst bundle.",
+        help="Pack a standalone PMTiles archive (bike-routes, road-pavement, or basemap) without repacking the base .tar.zst bundle.",
     )
     pack_tiles_p.add_argument(
         "--target",
-        choices=("bike-routes", "road-pavement"),
+        choices=("bike-routes", "road-pavement", "basemap"),
         default="bike-routes",
         help="Which PMTiles archive to pack (default: bike-routes)",
     )
@@ -665,6 +733,8 @@ def main(argv=None):
     fetch_p.add_argument("--local-archive", help="Optional local .tar.zst archive path (still SHA256-verified).")
     fetch_p.add_argument("--local-pmtiles", help="Optional local standalone bike-routes.pmtiles override path (still SHA256-verified).")
     fetch_p.add_argument("--local-pavement-pmtiles", help="Optional local standalone road-pavement.pmtiles override path (still SHA256-verified).")
+    fetch_p.add_argument("--include-basemap", action="store_true", help="Also fetch standalone basemap.pmtiles (excluded by default to keep Docker images lean).")
+    fetch_p.add_argument("--local-basemap-pmtiles", help="Optional local standalone basemap.pmtiles path (implies --include-basemap, still SHA256-verified).")
     fetch_p.add_argument("--force", action="store_true", help="Re-extract even if local files already match.")
     fetch_p.set_defaults(func=cmd_fetch)
 

@@ -290,19 +290,20 @@ struct ColoradoBikeMapTests {
     }
 
     @MainActor @Test func offlineMapManagerEnforcesOpenFreeMapPolicyLimits() {
-        #expect(OfflineMapManager.maxAllowedTiles <= 3_000)
-        #expect(OfflineMapManager.maxPackBytes <= 50 * 1024 * 1024)
+        // Self-hosted Colorado basemap on Cloudflare R2 lifts the old 3,000-tile / 50 MB OpenFreeMap cap.
+        #expect(OfflineMapManager.maxAllowedTiles == 25_000)
+        #expect(OfflineMapManager.maxPackBytes == 250 * 1024 * 1024)
         #expect(OfflineMapManager.maxParallelConnections <= 4)
         #expect(OfflineMapManager.userAgent.hasPrefix("ColoradoBikeMap-iOS/"))
         #expect(OfflineMapManager.userAgent.contains("https://bike.lockdev.com"))
         #expect(OfflineMapManager.minZoom == 8)
         #expect(OfflineMapManager.maxZoom == 14)
 
-        // Legacy packs without coverageRevision (pre-South Denver expansion) must flag an update
+        // Legacy packs without coverageRevision or from older coverage revisions must flag an update
         // even when liveStyleRevision is absent (offline) or matches the downloaded style revision.
         #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: nil, downloadedStyleRevision: "rev1", liveStyleRevision: nil) == true)
         #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: nil, downloadedStyleRevision: "rev1", liveStyleRevision: "rev1") == true)
-        #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: "old_cov", downloadedStyleRevision: "rev1", liveStyleRevision: "rev1") == true)
+        #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: "front_range_2026_south_denver_v1", downloadedStyleRevision: "rev1", liveStyleRevision: "rev1") == true)
 
         // Current-coverage packs only flag updates when the live style revision differs
         #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: OfflineMapManager.coverageRevision, downloadedStyleRevision: "rev1", liveStyleRevision: nil) == false)

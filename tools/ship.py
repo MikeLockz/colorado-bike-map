@@ -33,6 +33,7 @@ REPO_SLUG = "MikeLockz/colorado-bike-map"
 DATA_BUNDLE_PATH = REPO_ROOT / "backend" / "data_bundle.json"
 LOCAL_PMTILES_PATH = REPO_ROOT / "backend" / "bike-routes.pmtiles"
 LOCAL_PAVEMENT_PMTILES_PATH = REPO_ROOT / "backend" / "road-pavement.pmtiles"
+LOCAL_BASEMAP_PMTILES_PATH = REPO_ROOT / "backend" / "basemap.pmtiles"
 PMTILES_BUNDLE_FILENAMES = frozenset({"bike-routes.pmtiles", "road-pavement.pmtiles"})
 PROD_ORIGIN = "https://bike.lockdev.com"
 LOCAL_ORIGIN = "http://localhost:8081"
@@ -43,6 +44,7 @@ DEFAULT_SIMULATOR = "iPhone 17 Pro"
 # Offline data/tile-generation scripts under backend/ that do not affect the
 # lockdev-apps Flask/Rust/PocketBase runtime containers in production.
 NON_RUNTIME_BACKEND_FILES = frozenset({
+    "backend/build_basemap.py",
     "backend/build_tiles.py",
     "backend/tile_generalization.py",
     "backend/minzoom_optimizer.py",
@@ -134,6 +136,25 @@ def expected_pavement_release_tag() -> str | None:
     pmtiles = bundle.get("road_pavement_pmtiles")
     if isinstance(pmtiles, dict) and pmtiles.get("tag"):
         return str(pmtiles["tag"])
+    return None
+
+
+def expected_basemap_tile_info() -> tuple[str | None, str | None]:
+    bundle = json.loads(DATA_BUNDLE_PATH.read_text(encoding="utf-8"))
+    basemap = bundle.get("basemap_pmtiles")
+    if not isinstance(basemap, dict):
+        return None, None
+    bm_sha = basemap.get("sha256")
+    if not bm_sha:
+        return None, None
+    return str(bm_sha), f"bm-{str(bm_sha)[:10]}"
+
+
+def expected_basemap_release_tag() -> str | None:
+    bundle = json.loads(DATA_BUNDLE_PATH.read_text(encoding="utf-8"))
+    basemap = bundle.get("basemap_pmtiles")
+    if isinstance(basemap, dict) and basemap.get("tag"):
+        return str(basemap["tag"])
     return None
 
 
@@ -252,6 +273,7 @@ def expected_style_document(
     expected_ver: str,
     origin: str = PROD_ORIGIN,
     expected_pavement_ver: str | None = None,
+    expected_basemap_ver: str | None = None,
 ) -> dict | None:
     """Build the expected rendered MapLibre style JSON for HEAD's template and tile versions."""
     template_path = REPO_ROOT / "backend" / "map_styles" / f"{theme}.json"
@@ -260,7 +282,11 @@ def expected_style_document(
     style = json.loads(template_path.read_text(encoding="utf-8"))
     sources = style.get("sources") or {}
     if "openmaptiles" in sources:
-        sources["openmaptiles"]["url"] = "https://tiles.openfreemap.org/planet"
+        sources["openmaptiles"]["url"] = (
+            f"{origin}/tiles/{expected_basemap_ver}/basemap/tilejson.json?fmt=mvt"
+            if expected_basemap_ver
+            else "https://tiles.openfreemap.org/planet"
+        )
     if "bike-routes" in sources:
         sources["bike-routes"]["url"] = f"{origin}/tiles/{expected_ver}/bike-routes/tilejson.json?fmt=mvt"
     if "road-pavement" in sources:
@@ -303,6 +329,7 @@ def print_status(*, strict: bool = False) -> int:
     g = git_info()
     bundle_tag, expected_sha, expected_ver = expected_tile_info()
     expected_pave_sha, expected_pave_ver = expected_pavement_tile_info()
+    expected_basemap_sha, expected_basemap_ver = expected_basemap_tile_info()
 
     local_pmtiles_ver = "missing"
     if LOCAL_PMTILES_PATH.exists():
@@ -310,6 +337,9 @@ def print_status(*, strict: bool = False) -> int:
     local_pave_ver = "missing"
     if LOCAL_PAVEMENT_PMTILES_PATH.exists():
         local_pave_ver = f"rp-{sha256_file(LOCAL_PAVEMENT_PMTILES_PATH)[:10]}"
+    local_basemap_ver = "missing"
+    if LOCAL_BASEMAP_PMTILES_PATH.exists():
+        local_basemap_ver = f"bm-{sha256_file(LOCAL_BASEMAP_PMTILES_PATH)[:10]}"
 
     cf_check = run_capture([sys.executable, str(REPO_ROOT / "cloudflare" / "build_styles.py"), "--check"])
     styles_synced = cf_check.returncode == 0
@@ -319,19 +349,23 @@ def print_status(*, strict: bool = False) -> int:
     pmtiles_release_ok = github_release_exists(pmtiles_tag) if pmtiles_tag else True
     pave_tag = expected_pavement_release_tag()
     pave_release_ok = github_release_exists(pave_tag) if pave_tag else True
+    basemap_tag = expected_basemap_release_tag()
+    basemap_release_ok = github_release_exists(basemap_tag) if basemap_tag else True
     apps_release_tag = f"apps-{g['head']}"
     apps_release_ok = github_release_exists(apps_release_tag)
 
     edge_status, _, edge_health = http_get_json(f"{PROD_ORIGIN}/edge-health")
     edge_ver = (edge_health or {}).get("active_version") if edge_status == 200 else None
     edge_pave_ver = (edge_health or {}).get("active_pavement_version") if edge_status == 200 else None
+    edge_basemap_ver = (edge_health or {}).get("active_basemap_version") if edge_status == 200 else None
     edge_style_status, edge_style_headers, edge_dark_style = http_get_json(f"{PROD_ORIGIN}/map-styles/dark.json")
     edge_etag = edge_style_headers.get("etag") if edge_style_status == 200 else None
-    expected_dark_style = (
-        expected_style_document("dark", expected_ver, expected_pavement_ver=expected_pave_ver)
-        if expected_pave_ver
-        else expected_style_document("dark", expected_ver)
-    )
+    expected_style_kwargs: dict[str, str] = {}
+    if expected_pave_ver:
+        expected_style_kwargs["expected_pavement_ver"] = expected_pave_ver
+    if expected_basemap_ver:
+        expected_style_kwargs["expected_basemap_ver"] = expected_basemap_ver
+    expected_dark_style = expected_style_document("dark", expected_ver, **expected_style_kwargs)
     edge_style_matches = (
         edge_style_status == 200
         and isinstance(edge_dark_style, dict)
@@ -345,7 +379,8 @@ def print_status(*, strict: bool = False) -> int:
     deployed_apps_matches_head = bool(deployed_apps_sha and deployed_apps_sha == g["head"])
     apps_runtime_changed, apps_runtime_paths = apps_runtime_changed_since(deployed_apps_sha, str(g["head"]))
     edge_pave_ok = (not expected_pave_ver) or (edge_pave_ver == expected_pave_ver)
-    edge_live_on_head = edge_ver == expected_ver and edge_pave_ok and edge_style_matches
+    edge_basemap_ok = (not expected_basemap_ver) or (edge_basemap_ver == expected_basemap_ver)
+    edge_live_on_head = edge_ver == expected_ver and edge_pave_ok and edge_basemap_ok and edge_style_matches
     apps_lag_non_runtime_only = (
         prod_cfg_status == 200
         and bool(deployed_apps_sha)
@@ -382,20 +417,28 @@ def print_status(*, strict: bool = False) -> int:
         f"branch={g['branch']} HEAD={g['head_short']} pushed={g['pushed']} dirty={len(g['dirty_files'])}",
     )
     local_pave_ok = (not expected_pave_ver) or (local_pave_ver == expected_pave_ver)
+    local_basemap_ok = (not expected_basemap_ver) or (local_basemap_ver == expected_basemap_ver)
     pave_disk_detail = f" pave_disk={local_pave_ver} pave_expected={expected_pave_ver}" if expected_pave_ver else ""
+    basemap_disk_detail = (
+        f" basemap_disk={local_basemap_ver} basemap_expected={expected_basemap_ver}"
+        if expected_basemap_ver
+        else ""
+    )
     row(
         "local pmtiles/styles",
-        local_pmtiles_ver == expected_ver and local_pave_ok and styles_synced,
-        f"disk={local_pmtiles_ver} expected={expected_ver}{pave_disk_detail} cf_styles_sync={styles_synced}",
+        local_pmtiles_ver == expected_ver and local_pave_ok and local_basemap_ok and styles_synced,
+        f"disk={local_pmtiles_ver} expected={expected_ver}{pave_disk_detail}{basemap_disk_detail} cf_styles_sync={styles_synced}",
     )
     data_release_detail = f"{bundle_tag} ({'published' if data_release_ok else 'MISSING'})"
     if pmtiles_tag:
         data_release_detail += f" + pmtiles {pmtiles_tag} ({'published' if pmtiles_release_ok else 'MISSING'})"
     if pave_tag:
         data_release_detail += f" + pavement {pave_tag} ({'published' if pave_release_ok else 'MISSING'})"
+    if basemap_tag:
+        data_release_detail += f" + basemap {basemap_tag} ({'published' if basemap_release_ok else 'MISSING'})"
     row(
         "github data release",
-        data_release_ok and pmtiles_release_ok and pave_release_ok,
+        data_release_ok and pmtiles_release_ok and pave_release_ok and basemap_release_ok,
         data_release_detail,
     )
     apps_release_status: bool | None = True if apps_release_ok else (None if apps_lag_non_runtime_only else False)
@@ -407,10 +450,15 @@ def print_status(*, strict: bool = False) -> int:
         apps_release_status,
         f"{apps_release_tag[:17]}... ({apps_release_note})",
     )
+    basemap_edge_detail = (
+        f" basemap={edge_basemap_ver or 'none'} expected_basemap={expected_basemap_ver}"
+        if expected_basemap_ver
+        else ""
+    )
     row(
         "cloudflare edge",
         edge_live_on_head,
-        f"tiles={edge_ver or 'unreachable'} expected={expected_ver} style_match={edge_style_matches} dark_etag={edge_etag or 'n/a'}",
+        f"tiles={edge_ver or 'unreachable'} expected={expected_ver}{basemap_edge_detail} style_match={edge_style_matches} dark_etag={edge_etag or 'n/a'}",
     )
     apps_fully_synced = prod_apps_ver == expected_ver and deployed_apps_matches_head
     apps_status: bool | None = True if apps_fully_synced else (None if apps_lag_non_runtime_only else False)
@@ -659,6 +707,7 @@ def verify_live_production(
     expected_ver: str,
     *,
     expected_pavement_ver: str | None = None,
+    expected_basemap_ver: str | None = None,
     expected_head_sha: str | None = None,
     check_apps: bool = True,
     check_edge: bool = True,
@@ -673,24 +722,27 @@ def verify_live_production(
             attempt += 1
             status, _, health = http_get_json(f"{PROD_ORIGIN}/edge-health")
             pave_ok = (not expected_pavement_ver) or ((health or {}).get("active_pavement_version") == expected_pavement_ver)
-            if status == 200 and (health or {}).get("active_version") == expected_ver and pave_ok:
+            basemap_ok = (not expected_basemap_ver) or ((health or {}).get("active_basemap_version") == expected_basemap_ver)
+            if status == 200 and (health or {}).get("active_version") == expected_ver and pave_ok and basemap_ok:
                 break
             if time.monotonic() >= deadline:
                 sys.exit(f"Edge verification failed: /edge-health returned status={status} body={health}")
             print(
                 f"  Waiting for Cloudflare Edge /edge-health propagation "
                 f"(attempt {attempt}: status={status} active={(health or {}).get('active_version')} "
-                f"pavement={(health or {}).get('active_pavement_version')})...",
+                f"pavement={(health or {}).get('active_pavement_version')} "
+                f"basemap={(health or {}).get('active_basemap_version')})...",
                 flush=True,
             )
             time.sleep(edge_retry_interval_s)
 
         for theme in ("dark", "daylight"):
-            expected_doc = (
-                expected_style_document(theme, expected_ver, expected_pavement_ver=expected_pavement_ver)
-                if expected_pavement_ver
-                else expected_style_document(theme, expected_ver)
-            )
+            style_kwargs: dict[str, str] = {}
+            if expected_pavement_ver:
+                style_kwargs["expected_pavement_ver"] = expected_pavement_ver
+            if expected_basemap_ver:
+                style_kwargs["expected_basemap_ver"] = expected_basemap_ver
+            expected_doc = expected_style_document(theme, expected_ver, **style_kwargs)
             style_deadline = time.monotonic() + max(0.0, edge_retry_timeout_s)
             style_attempt = 0
             while True:
@@ -726,6 +778,27 @@ def verify_live_production(
                 sys.exit(f"Edge road-pavement TileJSON verification failed: HTTP {ptj_status}")
             print(f"  [OK] /tiles/{expected_pavement_ver}/road-pavement/tilejson.json (edge={ptj_hdrs.get('x-bike-edge')})")
 
+        if expected_basemap_ver:
+            btj_status, btj_hdrs, btj_data = http_get_json(
+                f"{PROD_ORIGIN}/tiles/{expected_basemap_ver}/basemap/tilejson.json?fmt=mvt"
+            )
+            if btj_status != 200 or not isinstance(btj_data, dict):
+                sys.exit(f"Edge basemap TileJSON verification failed: HTTP {btj_status}")
+            print(f"  [OK] /tiles/{expected_basemap_ver}/basemap/tilejson.json (edge={btj_hdrs.get('x-bike-edge')})")
+            bm_tile_tpl = (btj_data.get("tiles") or [f"{PROD_ORIGIN}/tiles/{expected_basemap_ver}/basemap/{{z}}/{{x}}/{{y}}.pbf"])[0]
+            bm_sample_url = bm_tile_tpl.replace("{z}", "12").replace("{x}", "850").replace("{y}", "1551")
+            bm_req = urllib.request.Request(bm_sample_url, headers={"User-Agent": "ColoradoBikeMap-ShipCLI/1.0"})
+            with urllib.request.urlopen(bm_req, timeout=10.0) as br:
+                bm_bytes = br.read()
+                bce = (br.headers.get("Content-Encoding") or "").lower()
+                if br.status != 200 or len(bm_bytes) == 0:
+                    sys.exit(f"Edge basemap sample tile failed: HTTP {br.status} len={len(bm_bytes)}")
+                if not bce and bm_bytes[:2] == b"\x1f\x8b":
+                    sys.exit(
+                        f"Edge basemap sample tile {bm_sample_url} returned raw gzip bytes without Content-Encoding header!"
+                    )
+                print(f"  [OK] sample basemap MVT tile {bm_sample_url} ({len(bm_bytes)} bytes, encoding={bce or 'raw-mvt'})")
+
         # Verify a real Boulder PBF tile is valid MVT (never raw gzip without Content-Encoding)
         tile_tpl = (tj_data.get("tiles") or [f"{PROD_ORIGIN}/tiles/{expected_ver}/bike-routes/{{z}}/{{x}}/{{y}}.pbf"])[0]
         sample_tile_url = tile_tpl.replace("{z}", "12").replace("{x}", "850").replace("{y}", "1551")
@@ -756,6 +829,7 @@ def deploy_cloudflare_edge_from_head(
     expected_sha: str,
     *,
     expected_pave_sha: str | None = None,
+    expected_basemap_sha: str | None = None,
     dry_run: bool = False,
 ) -> None:
     """Deploy Cloudflare R2 + Worker from a clean temporary worktree of head_sha.
@@ -778,8 +852,12 @@ def deploy_cloudflare_edge_from_head(
         local_pave_ok = (not expected_pave_sha) or (
             LOCAL_PAVEMENT_PMTILES_PATH.exists() and sha256_file(LOCAL_PAVEMENT_PMTILES_PATH) == expected_pave_sha
         )
+        local_basemap_ok = (not expected_basemap_sha) or (
+            LOCAL_BASEMAP_PMTILES_PATH.exists() and sha256_file(LOCAL_BASEMAP_PMTILES_PATH) == expected_basemap_sha
+        )
         pmtiles_arg: Path
         pave_pmtiles_arg: Path | None = None
+        basemap_pmtiles_arg: Path | None = None
         if local_bike_ok and local_pave_ok:
             pmtiles_arg = LOCAL_PMTILES_PATH
             if expected_pave_sha:
@@ -790,21 +868,51 @@ def deploy_cloudflare_edge_from_head(
                 "fetching SHA-256 verified data bundle into clean worktree...",
                 flush=True,
             )
-            run_stream(
-                [
-                    sys.executable,
-                    str(worktree_dir / "tools" / "data_bundle.py"),
-                    "fetch",
-                    "--manifest",
-                    str(worktree_dir / "backend" / "data_bundle.json"),
-                    "--dest",
-                    str(worktree_dir / "backend"),
-                ],
-                cwd=worktree_dir,
-            )
+            fetch_cmd = [
+                sys.executable,
+                str(worktree_dir / "tools" / "data_bundle.py"),
+                "fetch",
+                "--manifest",
+                str(worktree_dir / "backend" / "data_bundle.json"),
+                "--dest",
+                str(worktree_dir / "backend"),
+            ]
+            if expected_basemap_sha and not local_basemap_ok:
+                fetch_cmd.append("--include-basemap")
+            run_stream(fetch_cmd, cwd=worktree_dir)
             pmtiles_arg = worktree_dir / "backend" / "bike-routes.pmtiles"
             if expected_pave_sha:
                 pave_pmtiles_arg = worktree_dir / "backend" / "road-pavement.pmtiles"
+            if expected_basemap_sha and not local_basemap_ok:
+                basemap_pmtiles_arg = worktree_dir / "backend" / "basemap.pmtiles"
+
+        if expected_basemap_sha:
+            if local_basemap_ok:
+                basemap_pmtiles_arg = LOCAL_BASEMAP_PMTILES_PATH
+            elif basemap_pmtiles_arg is None:
+                # Check if already live on R2 before downloading ~250 MiB basemap archive.
+                edge_st, _, edge_h = http_get_json(f"{PROD_ORIGIN}/edge-health")
+                expected_bm_ver = f"bm-{expected_basemap_sha[:10]}"
+                already_live = (
+                    edge_st == 200
+                    and (edge_h or {}).get("active_basemap_version") == expected_bm_ver
+                    and bool((edge_h or {}).get("basemap_r2_available"))
+                )
+                if not already_live:
+                    run_stream(
+                        [
+                            sys.executable,
+                            str(worktree_dir / "tools" / "data_bundle.py"),
+                            "fetch",
+                            "--manifest",
+                            str(worktree_dir / "backend" / "data_bundle.json"),
+                            "--dest",
+                            str(worktree_dir / "backend"),
+                            "--include-basemap",
+                        ],
+                        cwd=worktree_dir,
+                    )
+                    basemap_pmtiles_arg = worktree_dir / "backend" / "basemap.pmtiles"
 
         deploy_cmd = [
             sys.executable,
@@ -815,6 +923,8 @@ def deploy_cloudflare_edge_from_head(
         ]
         if pave_pmtiles_arg is not None:
             deploy_cmd.extend(["--pavement-pmtiles", str(pave_pmtiles_arg)])
+        if basemap_pmtiles_arg is not None:
+            deploy_cmd.extend(["--basemap-pmtiles", str(basemap_pmtiles_arg)])
         run_stream(deploy_cmd, cwd=worktree_dir)
     finally:
         run_capture(["git", "worktree", "remove", "--force", str(worktree_dir)])
@@ -845,9 +955,11 @@ def cmd_deploy(args: argparse.Namespace) -> int:
 
     bundle_tag, expected_sha, expected_ver = expected_tile_info()
     expected_pave_sha, expected_pave_ver = expected_pavement_tile_info()
+    expected_basemap_sha, expected_basemap_ver = expected_basemap_tile_info()
     print(
         f"Shipping commit {g['head_short']} (bundle={bundle_tag}, tiles={expected_ver}"
-        f"{f', pavement={expected_pave_ver}' if expected_pave_ver else ''})",
+        f"{f', pavement={expected_pave_ver}' if expected_pave_ver else ''}"
+        f"{f', basemap={expected_basemap_ver}' if expected_basemap_ver else ''})",
         flush=True,
     )
 
@@ -877,6 +989,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             str(g["head"]),
             expected_sha,
             expected_pave_sha=expected_pave_sha,
+            expected_basemap_sha=expected_basemap_sha,
             dry_run=args.dry_run,
         )
     else:
@@ -930,6 +1043,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         verify_live_production(
             expected_ver,
             expected_pavement_ver=expected_pave_ver,
+            expected_basemap_ver=expected_basemap_ver,
             expected_head_sha=str(g["head"]),
             check_apps=not skip_apps,
             check_edge=not args.skip_edge,

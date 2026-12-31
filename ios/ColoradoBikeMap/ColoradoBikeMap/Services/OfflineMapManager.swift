@@ -35,7 +35,8 @@ enum MapTheme: String, CaseIterable, Identifiable {
 }
 
 /// Manages MapLibre network configuration and the single one-tap "Front Range Bike Map" offline pack.
-/// Enforces OpenFreeMap offline policy limits (<= 3,000 tiles, <= 50 MB, <= 4 parallel connections, unique User-Agent).
+/// Self-hosted Colorado basemap + bike vector tiles on Cloudflare R2 allow larger regional offline packs
+/// (<= 25,000 tiles, <= 250 MB, <= 4 parallel connections, unique User-Agent).
 @MainActor
 @Observable
 final class OfflineMapManager {
@@ -43,7 +44,7 @@ final class OfflineMapManager {
 
     static let packName = "Front Range Bike Map"
     static let packContextKey = "front_range_bike_map_v1"
-    static let coverageRevision = "front_range_2026_south_denver_v1"
+    static let coverageRevision = "front_range_2026_self_hosted_basemap_v1"
 
     // UNIFIED_SERVICE_BBOX = (39.52, -105.30, 40.105, -104.80)
     static let frontRangeServiceBbox: [Double] = [39.52, -105.30, 40.105, -104.80]
@@ -54,9 +55,9 @@ final class OfflineMapManager {
     static let minZoom: Double = 8
     static let maxZoom: Double = 14
 
-    // OpenFreeMap offline policy guardrails
-    static let maxAllowedTiles: UInt64 = 3_000
-    static let maxPackBytes: UInt64 = 50 * 1024 * 1024
+    // Self-hosted R2 basemap offline pack guardrails
+    static let maxAllowedTiles: UInt64 = 25_000
+    static let maxPackBytes: UInt64 = 250 * 1024 * 1024
     static let maxParallelConnections: Int = 4
 
     static var userAgent: String {
@@ -347,7 +348,8 @@ final class OfflineMapManager {
 
         if completedBytes > Self.maxPackBytes && pack.state == .active {
             pack.suspend()
-            status = .error("Offline pack exceeded 50 MB size policy.")
+            let limitMB = Self.maxPackBytes / (1024 * 1024)
+            status = .error("Offline pack exceeded \(limitMB) MB size policy.")
             return
         }
 

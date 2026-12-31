@@ -60,5 +60,13 @@
     "westminster_bike_offstreet_data.json": "a9f1afd0760ff3feeeb69940a8e8db797db7c72bb331b7701248673544e76ac8",
     "westminster_bike_stress_data.json": "c4122b539869425a4ee6607e6c1f69d2011e6bf05b8b3db951d07fe528130be0",
     "westminster_playground_data.json": "3906bce18f785791bb1b8df64f8cbcce285a4fa6358002505cd169f09eb40802"
+  },
+  "basemap_pmtiles": {
+    "tag": "basemap-tiles-2026-12-30-v1",
+    "asset": "basemap-tiles-2026-12-30-v1.pmtiles",
+    "url": "https://github.com/MikeLockz/colorado-bike-map/releases/download/basemap-tiles-2026-12-30-v1/basemap-tiles-2026-12-30-v1.pmtiles",
+    "sha256": "5b7361840550a96355ce4b05c8b965ed1bb11720a74c8fbc185cab3da578a5c4",
+    "bytes": 278924768,
+    "version": "bm-5b73618405"
   }
 }
