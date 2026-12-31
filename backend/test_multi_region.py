@@ -131,14 +131,55 @@ class MultiRegionContractTests(unittest.TestCase):
         self.assertEqual(longmont_stress["properties"]["BIKESTRESS"], "Low")
         self.assertEqual(longmont_stress["properties"]["SOURCE_REGION"], "longmont")
 
-        # Loveland bike lane
+        # Loveland bike lane (accepts current Both/Gaps, rejects planned/proposed/retired)
         loveland_lane = sync_gis_data.normalize_loveland_bike_lane({
             "geometry": {"type": "LineString", "coordinates": [[-105.07, 40.39], [-105.06, 40.39]]},
-            "properties": {"SPEEDLIMIT": 35, "Status": "Existing"},
+            "properties": {"SPEEDLIMIT": 35, "Status": "Both"},
         })
         self.assertEqual(loveland_lane["properties"]["FACILITYTYPE"], "On-Street Bike Lane")
         self.assertEqual(loveland_lane["properties"]["BIKESTRESS"], "Medium")
         self.assertEqual(loveland_lane["properties"]["SOURCE_REGION"], "loveland")
+        self.assertIsNotNone(sync_gis_data.normalize_loveland_bike_lane({
+            "geometry": {"type": "LineString", "coordinates": [[-105.07, 40.39], [-105.06, 40.39]]},
+            "properties": {"SPEEDLIMIT": 30, "Status": "Gaps"},
+        }))
+        self.assertIsNone(sync_gis_data.normalize_loveland_bike_lane({
+            "geometry": {"type": "LineString", "coordinates": [[-105.07, 40.39], [-105.06, 40.39]]},
+            "properties": {"SPEEDLIMIT": 30, "Status": "Proposed"},
+        }))
+        self.assertIsNone(sync_gis_data.normalize_loveland_bike_lane({
+            "geometry": {"type": "LineString", "coordinates": [[-105.07, 40.39], [-105.06, 40.39]]},
+            "properties": {"SPEEDLIMIT": 30, "Status": "Retired"},
+        }))
+
+        # Lyons trails: unpaved must stay soft-surface + EBIKE=No; paved must be Multi-Use Path + EBIKE=Yes
+        lyons_unpaved = sync_gis_data.normalize_lyons_trail({
+            "geometry": {"type": "LineString", "coordinates": [[-105.27, 40.22], [-105.26, 40.22]]},
+            "properties": {"FEATURE_NA": "Picture Rock", "FEATURE_TY": "Unpaved Trail", "BIKE": "Yes"},
+        })
+        self.assertEqual(lyons_unpaved["properties"]["FACILITYTYPE"], "Soft Surface Trail")
+        self.assertEqual(lyons_unpaved["properties"]["COMFORT_CLASS"], "soft_surface")
+        self.assertEqual(lyons_unpaved["properties"]["EBIKE"], "No")
+        lyons_paved = sync_gis_data.normalize_lyons_trail({
+            "geometry": {"type": "LineString", "coordinates": [[-105.27, 40.22], [-105.26, 40.22]]},
+            "properties": {"FEATURE_NA": "St Vrain Trail", "FEATURE_TY": "Paved Trail", "BIKE": "Yes"},
+        })
+        self.assertEqual(lyons_paved["properties"]["FACILITYTYPE"], "Multi-Use Path")
+        self.assertEqual(lyons_paved["properties"]["COMFORT_CLASS"], "hard_surface")
+        self.assertEqual(lyons_paved["properties"]["EBIKE"], "Yes")
+
+        # Longmont greenway: unnamed emits blank display label; real name survives
+        lm_unnamed = sync_gis_data.normalize_longmont_greenway({
+            "geometry": {"type": "LineString", "coordinates": [[-105.10, 40.17], [-105.09, 40.17]]},
+            "properties": {"TRAIL_TYPE": "Existing", "STREET_NAM": "", "STREET_TYP": ""},
+        })
+        self.assertEqual(router._format_bike_route_label(lm_unnamed["properties"]["NAME"]), "")
+        self.assertEqual(router._format_bike_route_label("Longmont Greenway"), "")
+        lm_named = sync_gis_data.normalize_longmont_greenway({
+            "geometry": {"type": "LineString", "coordinates": [[-105.10, 40.17], [-105.09, 40.17]]},
+            "properties": {"TRAIL_TYPE": "Existing", "STREET_NAM": "ST VRAIN", "STREET_TYP": "GREENWAY"},
+        })
+        self.assertEqual(router._format_bike_route_label(lm_named["properties"]["NAME"]), "St Vrain Greenway")
 
         # Adams County bike route LTS mapping
         adams_route = sync_gis_data.normalize_adams_county_bike_route({
@@ -147,6 +188,13 @@ class MultiRegionContractTests(unittest.TestCase):
         })
         self.assertEqual(adams_route["properties"]["BIKESTRESS"], "Medium")
         self.assertEqual(adams_route["properties"]["SOURCE_REGION"], "adams_county")
+
+        # Locality regression: Central Park / Northfield stays Denver, Commerce City stays Commerce City, Niwot stays Boulder
+        self.assertEqual(router.infer_front_range_city(39.782, -104.892), "Denver")
+        self.assertEqual(router.infer_front_range_city(39.8083, -104.9339), "Commerce City")
+        self.assertEqual(router.infer_front_range_city(39.88, -104.78), "Commerce City")
+        self.assertEqual(router._PLAYGROUND_CITY_TO_REGION["niwot"], "boulder")
+        self.assertEqual(router._infer_playground_region(40.100, -105.170), "boulder")
 
         # Playground city-to-region inference stays bbox-gated and playground normalizers emit canonical PLAYTYPE
         aurora_pg = sync_gis_data.normalize_aurora_playground({

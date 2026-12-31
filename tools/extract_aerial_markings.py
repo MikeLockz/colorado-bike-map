@@ -360,29 +360,18 @@ def classify_area(lat: float, lon: float) -> str:
     """Tag an intersection with its Front Range sub-area for reporting and QC."""
     if _in_bbox(lat, lon, BOULDER_AERIAL_BBOX):
         return "boulder"
-    for area in (
-        "superior",
-        "louisville_lafayette",
-        "erie",
-        "westminster",
-        "broomfield",
-        "golden",
-        "arvada",
-        "lakewood",
-        "englewood",
-        "littleton",
-        "greenwood_village",
-        "centennial",
-        "highlands_ranch",
-        "aurora",
-        "thornton_northglenn",
-        "brighton_commerce_city",
-        "longmont",
-        "loveland_berthoud",
-        "denver",
-    ):
-        if area in REGIONS and _in_bbox(lat, lon, REGIONS[area]["bbox"]):
-            return area
+    matches: list[tuple[float, int, str]] = []
+    for area, cfg in REGIONS.items():
+        if area == "boulder":
+            continue
+        bbox = cfg.get("bbox")
+        if bbox and len(bbox) == 4 and _in_bbox(lat, lon, bbox):
+            south, west, north, east = bbox
+            box_area = abs(north - south) * abs(east - west)
+            matches.append((box_area, int(cfg.get("display_order", 999)), area))
+    if matches:
+        matches.sort()
+        return matches[0][2]
     if lon <= -105.12 and lat >= 40.02:
         return "gunbarrel_boco"
     return "front_range"
@@ -783,7 +772,7 @@ def discover_front_range_bike_intersections(
                 for st in distinct_st
                 if st.lower() in PRIORITY_CORRIDORS or _normalize_street_base(st) in PRIORITY_CORRIDORS
             ),
-            default=99,
+            default=len(PRIORITY_CORRIDORS),
         )
         near_bikes = onroad_bike_idx.query_bbox(c_lon - 0.0004, c_lat - 0.00035, c_lon + 0.0004, c_lat + 0.00035)
         has_prot = any(p["protected"] for _, p in near_bikes)

@@ -5087,7 +5087,7 @@ def normalize_longmont_greenway(feature):
         )
         if p
     )
-    name = _title_case_trail_name(st_name) or "Longmont Greenway"
+    name = _title_case_trail_name(st_name) or ""
     return {
         "type": "Feature",
         "id": feature.get("id"),
@@ -5245,7 +5245,9 @@ def normalize_lyons_trail(feature):
     bike_flag = str(properties.get("BIKE") or "").strip().lower()
     bicycles = "No" if bike_flag in {"no", "n", "prohibited", "closed"} else "Yes"
     ftype = str(properties.get("FEATURE_TY") or "").strip().lower()
-    is_hard = _is_hard_surface(ftype) or "paved" in ftype or "multi" in ftype or "greenway" in ftype
+    is_hard = (not _is_soft_surface(ftype)) and (
+        _is_hard_surface(ftype) or "multi" in ftype or "greenway" in ftype
+    )
     name = _title_case_trail_name(properties.get("FEATURE_NA")) or "Lyons Trail"
     return {
         "type": "Feature",
@@ -5487,6 +5489,15 @@ def normalize_loveland_bike_lane(feature):
     properties = feature.get("properties") or {}
     geometry = feature.get("geometry") or {}
     if geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None
+    status = str(properties.get("Status") or "").strip().lower()
+    # Loveland Bike_Lanes uses "Both" (continuous both-side lanes) and "Gaps"
+    # (verified existing striped lanes with brief turn-lane/driveway gaps).
+    # Reject any non-current planned, proposed, future, or retired records.
+    if status and any(
+        tok in status
+        for tok in ("propos", "plan", "future", "retir", "remov", "inactiv", "closed", "concept", "construct")
+    ):
         return None
     speed = _parse_speed_mph(properties.get("SPEEDLIMIT"), default=0)
     stress = "High" if speed >= 40 else ("Medium" if speed >= 35 else "None")

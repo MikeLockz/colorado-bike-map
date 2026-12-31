@@ -118,6 +118,7 @@ UNIFIED_GRAPH_CONFIG = {
         os.path.join(BACKEND_DIR, "boulder_place_osm_data.json"),
         os.path.join(BACKEND_DIR, "broomfield_place_osm_data.json"),
         os.path.join(BACKEND_DIR, "corridor_place_osm_data.json"),
+        os.path.join(BACKEND_DIR, "north_front_range_place_osm_data.json"),
     ],
 }
 
@@ -455,6 +456,7 @@ OPTIONAL_SOURCE_BASENAMES = {
     "loveland_bike_offstreet_data.json",
     "larimer_county_bike_stress_data.json",
     "weld_county_bike_stress_data.json",
+    "north_front_range_place_osm_data.json",
 }
 
 

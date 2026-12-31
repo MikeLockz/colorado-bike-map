@@ -92,6 +92,7 @@ OPTIONAL_BUNDLE_FILENAMES = (
     "loveland_bike_offstreet_data.json",
     "loveland_bike_stress_data.json",
     "lyons_bike_offstreet_data.json",
+    "north_front_range_place_osm_data.json",
     "northglenn_playground_data.json",
     "road-pavement.pmtiles",
     "sheridan_bike_offstreet_data.json",

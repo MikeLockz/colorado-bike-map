@@ -187,6 +187,7 @@ fn format_bike_route_label_rust(raw: &str) -> Option<String> {
             | "brighton bikeway"
             | "brighton street"
             | "longmont trail"
+            | "longmont greenway"
             | "longmont bikeway"
             | "longmont street"
             | "lyons trail"
@@ -1235,6 +1236,7 @@ mod tests {
         assert!(format_bike_route_label_rust("Aurora Trail").is_none());
         assert!(format_bike_route_label_rust("Thornton Bike Route").is_none());
         assert!(format_bike_route_label_rust("Longmont Trail").is_none());
+        assert!(format_bike_route_label_rust("Longmont Greenway").is_none());
         assert!(format_bike_route_label_rust("Loveland Trail").is_none());
         assert!(format_bike_route_label_rust("Larimer County Trail").is_none());
         assert_eq!(

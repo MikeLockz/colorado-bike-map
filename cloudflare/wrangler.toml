@@ -26,7 +26,7 @@ bucket_name = "colorado-bike-map-tiles"
 [vars]
 # Optional emergency override to bypass self-hosted R2 basemap.pmtiles:
 # BASEMAP_TILEJSON_URL = "https://tiles.openfreemap.org/planet"
-ACTIVE_TILE_VERSION = "br-a045deeafe"
+ACTIVE_TILE_VERSION = "br-3bb4ba5a38"
 ACTIVE_PAVEMENT_TILE_VERSION = "rp-b270acc97e"
 ACTIVE_BASEMAP_TILE_VERSION = "bm-5b73618405"
 PUBLIC_ORIGIN = "https://bike.lockdev.com"

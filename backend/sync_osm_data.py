@@ -99,6 +99,11 @@ OSM_TILES = {
         "bboxes": [(40.100, -105.200, 40.200, -105.030)],
         "description": "Optional Niwot & Longmont northern extension",
     },
+    "north_front_range": {
+        "filename": "north_front_range_osm_data.json",
+        "bboxes": [(40.100, -105.300, 40.420, -104.700)],
+        "description": "North Front Range places & playgrounds (Longmont, Lyons, Berthoud, Loveland)",
+    },
 }
 
 
@@ -653,6 +658,11 @@ def main():
         help="Also extract named place POIs into backend/<tile>_place_osm_data.json (requires --pbf)",
     )
     parser.add_argument(
+        "--places-only",
+        action="store_true",
+        help="Extract only named place POIs into backend/<tile>_place_osm_data.json without writing legacy routing JSON (requires --pbf)",
+    )
+    parser.add_argument(
         "--enrich-bike-relations",
         action="store_true",
         help="Fetch route=bicycle relations for the unified bbox and propagate bike_route_* tags onto existing local OSM JSON tiles",
@@ -687,7 +697,7 @@ def main():
         download_geofabrik_colorado_pbf(pbf_path)
 
     # Default to unified PBF clip when --unified is set, or when --pbf/--download is used without --tile
-    if args.unified or (pbf_path and not args.tile and not args.places):
+    if args.unified or (pbf_path and not args.tile and not args.places and not args.places_only):
         if not pbf_path:
             pbf_path = "/tmp/colorado-latest.osm.pbf"
             if not os.path.exists(pbf_path):
@@ -701,9 +711,10 @@ def main():
     replaced = False
     try:
         for tile_name in tiles:
-            sync_tile(tile_name, BACKEND_DIR, pbf_path=pbf_path)
-            replaced = True
-            if args.places:
+            if not args.places_only:
+                sync_tile(tile_name, BACKEND_DIR, pbf_path=pbf_path)
+                replaced = True
+            if args.places or args.places_only:
                 if not pbf_path:
                     raise RuntimeError("--places extraction requires --pbf")
                 places = extract_places_from_pbf(pbf_path, OSM_TILES[tile_name]["bboxes"])
