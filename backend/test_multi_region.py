@@ -131,7 +131,7 @@ class MultiRegionContractTests(unittest.TestCase):
         self.assertEqual(longmont_stress["properties"]["BIKESTRESS"], "Low")
         self.assertEqual(longmont_stress["properties"]["SOURCE_REGION"], "longmont")
 
-        # Loveland bike lane (accepts current Both/Gaps, rejects planned/proposed/retired)
+        # Loveland bike lane (accepts complete 'Both' lanes; excludes unresolved 'Gaps' and noncurrent statuses)
         loveland_lane = sync_gis_data.normalize_loveland_bike_lane({
             "geometry": {"type": "LineString", "coordinates": [[-105.07, 40.39], [-105.06, 40.39]]},
             "properties": {"SPEEDLIMIT": 35, "Status": "Both"},
@@ -139,7 +139,7 @@ class MultiRegionContractTests(unittest.TestCase):
         self.assertEqual(loveland_lane["properties"]["FACILITYTYPE"], "On-Street Bike Lane")
         self.assertEqual(loveland_lane["properties"]["BIKESTRESS"], "Medium")
         self.assertEqual(loveland_lane["properties"]["SOURCE_REGION"], "loveland")
-        self.assertIsNotNone(sync_gis_data.normalize_loveland_bike_lane({
+        self.assertIsNone(sync_gis_data.normalize_loveland_bike_lane({
             "geometry": {"type": "LineString", "coordinates": [[-105.07, 40.39], [-105.06, 40.39]]},
             "properties": {"SPEEDLIMIT": 30, "Status": "Gaps"},
         }))

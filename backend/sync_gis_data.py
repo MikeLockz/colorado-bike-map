@@ -5491,13 +5491,11 @@ def normalize_loveland_bike_lane(feature):
     if geometry.get("type") not in {"LineString", "MultiLineString"}:
         return None
     status = str(properties.get("Status") or "").strip().lower()
-    # Loveland Bike_Lanes uses "Both" (continuous both-side lanes) and "Gaps"
-    # (verified existing striped lanes with brief turn-lane/driveway gaps).
-    # Reject any non-current planned, proposed, future, or retired records.
-    if status and any(
-        tok in status
-        for tok in ("propos", "plan", "future", "retir", "remov", "inactiv", "closed", "concept", "construct")
-    ):
+    # Loveland Bike_Lanes distinguishes complete two-sided lanes ("Both") from
+    # partial/one-sided or discontinuous "Gaps" segments (e.g. lanes ending short
+    # or only present on one side). Restrict to complete lanes so casual routing
+    # never awards continuous bike-lane credit to unresolved gaps.
+    if status not in {"both", "existing", "complete", "active"}:
         return None
     speed = _parse_speed_mph(properties.get("SPEEDLIMIT"), default=0)
     stress = "High" if speed >= 40 else ("Medium" if speed >= 35 else "None")
@@ -5599,7 +5597,7 @@ def fetch_loveland_data(bbox=REGIONAL_QUERY_BBOX):
     )
     raw_lanes = fetch_arcgis_geojson_pages(
         LOVELAND_BIKE_LANES_URL,
-        where="1=1",
+        where="Status = 'Both'",
         out_fields="FID,SPEEDLIMIT,Status",
         order_by="FID",
         bbox=bbox,
