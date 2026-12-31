@@ -173,6 +173,33 @@ fn format_bike_route_label_rust(raw: &str) -> Option<String> {
             | "arapahoe county street"
             | "douglas county trail"
             | "highlands ranch trail"
+            | "aurora trail"
+            | "aurora path"
+            | "aurora bikeway"
+            | "aurora bike lane"
+            | "aurora bike route"
+            | "aurora street"
+            | "thornton trail"
+            | "thornton bikeway"
+            | "northglenn trail"
+            | "commerce city trail"
+            | "brighton trail"
+            | "brighton bikeway"
+            | "brighton street"
+            | "longmont trail"
+            | "longmont greenway"
+            | "longmont bikeway"
+            | "longmont street"
+            | "lyons trail"
+            | "berthoud trail"
+            | "berthoud street"
+            | "loveland trail"
+            | "loveland bikeway"
+            | "loveland street"
+            | "larimer county trail"
+            | "larimer county road"
+            | "weld county trail"
+            | "weld county road"
             | "drcog bikeway"
             | "cotrex trail"
             | "connecting sidewalk"
@@ -205,7 +232,8 @@ fn format_bike_route_label_rust(raw: &str) -> Option<String> {
     }
     if (low.ends_with(" multi-use path")
         || low.ends_with(" soft surface trail")
-        || low.ends_with(" bike lane"))
+        || low.ends_with(" bike lane")
+        || low.ends_with(" bike route"))
         && [
             "broomfield ",
             "boulder ",
@@ -228,6 +256,17 @@ fn format_bike_route_label_rust(raw: &str) -> Option<String> {
             "highlands ranch ",
             "arapahoe county ",
             "douglas county ",
+            "aurora ",
+            "thornton ",
+            "northglenn ",
+            "commerce city ",
+            "brighton ",
+            "longmont ",
+            "lyons ",
+            "berthoud ",
+            "loveland ",
+            "larimer county ",
+            "weld county ",
         ]
         .iter()
         .any(|p| low.starts_with(p))
@@ -1194,9 +1233,19 @@ mod tests {
         assert!(format_bike_route_label_rust("Englewood Trail").is_none());
         assert!(format_bike_route_label_rust("South Suburban Trail").is_none());
         assert!(format_bike_route_label_rust("Englewood Bike Route").is_none());
+        assert!(format_bike_route_label_rust("Aurora Trail").is_none());
+        assert!(format_bike_route_label_rust("Thornton Bike Route").is_none());
+        assert!(format_bike_route_label_rust("Longmont Trail").is_none());
+        assert!(format_bike_route_label_rust("Longmont Greenway").is_none());
+        assert!(format_bike_route_label_rust("Loveland Trail").is_none());
+        assert!(format_bike_route_label_rust("Larimer County Trail").is_none());
         assert_eq!(
             format_bike_route_label_rust("Mary Carter Greenway").as_deref(),
             Some("Mary Carter Greenway")
+        );
+        assert_eq!(
+            format_bike_route_label_rust("St. Vrain Greenway").as_deref(),
+            Some("St. Vrain Greenway")
         );
 
         let query_line = [[-105.0100, 39.6200], [-105.0100, 39.6210]];

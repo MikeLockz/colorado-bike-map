@@ -304,6 +304,8 @@ struct ColoradoBikeMapTests {
         #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: nil, downloadedStyleRevision: "rev1", liveStyleRevision: nil) == true)
         #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: nil, downloadedStyleRevision: "rev1", liveStyleRevision: "rev1") == true)
         #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: "front_range_2026_south_denver_v1", downloadedStyleRevision: "rev1", liveStyleRevision: "rev1") == true)
+        #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: "front_range_2026_self_hosted_v1", downloadedStyleRevision: "rev1", liveStyleRevision: "rev1") == true)
+        #expect(OfflineMapManager.frontRangeServiceBbox == [39.52, -105.30, 40.42, -104.70])
 
         // Current-coverage packs only flag updates when the live style revision differs
         #expect(OfflineMapManager.needsUpdate(downloadedCoverageRevision: OfflineMapManager.coverageRevision, downloadedStyleRevision: "rev1", liveStyleRevision: nil) == false)
@@ -901,6 +903,11 @@ struct ColoradoBikeMapTests {
         #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.617, longitude: -104.915)) == "greenwood_village")
         #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.579, longitude: -104.900)) == "centennial")
         #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.553, longitude: -104.970)) == "highlands_ranch")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.7294, longitude: -104.8319)) == "aurora")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.8855, longitude: -104.9811)) == "thornton_northglenn")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.9853, longitude: -104.8206)) == "brighton_commerce_city")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 40.1672, longitude: -105.1019)) == "longmont")
+        #expect(vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 40.3978, longitude: -105.0750)) == "loveland_berthoud")
 
         // Corridor coordinate (Davidson Mesa) falls back to nearest named region within service area
         let corridorRegion = vm.resolveNamedRegionId(for: CLLocationCoordinate2D(latitude: 39.970, longitude: -105.175))

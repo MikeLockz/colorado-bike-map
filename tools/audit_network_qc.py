@@ -101,6 +101,11 @@ REGION_BBOXES = {
     "greenwood_village": (39.595, -104.97, 39.665, -104.80),
     "centennial": (39.555, -105.00, 39.605, -104.80),
     "highlands_ranch": (39.52, -105.06, 39.575, -104.88),
+    "aurora": (39.595, -104.88, 39.775, -104.70),
+    "thornton_northglenn": (39.85, -105.01, 39.99, -104.87),
+    "brighton_commerce_city": (39.775, -104.96, 40.04, -104.70),
+    "longmont": (40.10, -105.30, 40.25, -104.96),
+    "loveland_berthoud": (40.27, -105.26, 40.42, -104.93),
 }
 
 # Junk/placeholder patterns for map display labels
@@ -449,6 +454,11 @@ def classify_region(lat: float, lon: float) -> tuple[str, str]:
         "greenwood_village",
         "centennial",
         "highlands_ranch",
+        "aurora",
+        "thornton_northglenn",
+        "brighton_commerce_city",
+        "longmont",
+        "loveland_berthoud",
         "denver",
     ):
         s, w, n, e = REGION_BBOXES[sub]

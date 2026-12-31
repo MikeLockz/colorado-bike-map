@@ -2985,6 +2985,51 @@ class MapViewModel {
                 defaultZoom: 13,
                 capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
                 displayOrder: 14
+            ),
+            RoutingRegion(
+                id: "aurora",
+                name: "Aurora",
+                bbox: [39.595, -104.88, 39.775, -104.70],
+                center: [39.710, -104.810],
+                defaultZoom: 12,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 15
+            ),
+            RoutingRegion(
+                id: "thornton_northglenn",
+                name: "Thornton & Northglenn",
+                bbox: [39.85, -105.01, 39.99, -104.87],
+                center: [39.905, -104.965],
+                defaultZoom: 12,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 16
+            ),
+            RoutingRegion(
+                id: "brighton_commerce_city",
+                name: "Brighton & Commerce City",
+                bbox: [39.775, -104.96, 40.04, -104.70],
+                center: [39.885, -104.845],
+                defaultZoom: 12,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 17
+            ),
+            RoutingRegion(
+                id: "longmont",
+                name: "Longmont & Lyons",
+                bbox: [40.10, -105.30, 40.25, -104.96],
+                center: [40.167, -105.102],
+                defaultZoom: 12,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 18
+            ),
+            RoutingRegion(
+                id: "loveland_berthoud",
+                name: "Loveland & Berthoud",
+                bbox: [40.27, -105.26, 40.42, -104.93],
+                center: [40.380, -105.075],
+                defaultZoom: 12,
+                capabilities: RoutingRegionCapabilities(playgrounds: true, officialRoutes: true),
+                displayOrder: 19
             )
         ]
         self.defaultRegionId = "boulder"

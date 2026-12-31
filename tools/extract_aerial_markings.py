@@ -248,6 +248,69 @@ PRIORITY_CORRIDORS = (
     "south broadway",
     "north broadway",
     "washington street",
+    # East Denver Metro (Aurora, Thornton, Northglenn, Commerce City, Brighton)
+    "east mississippi avenue",
+    "east exposition avenue",
+    "east alameda parkway",
+    "east 6th avenue",
+    "east 17th place",
+    "east montview boulevard",
+    "east smith road",
+    "south chambers road",
+    "north chambers road",
+    "south buckley road",
+    "south tower road",
+    "south sable boulevard",
+    "south peoria street",
+    "south havana street",
+    "east iliff avenue",
+    "east yale avenue",
+    "east smoky hill road",
+    "east 104th avenue",
+    "east 120th avenue",
+    "east 128th avenue",
+    "east 136th avenue",
+    "thornton parkway",
+    "washington street",
+    "colorado boulevard",
+    "holly street",
+    "quebec street",
+    "east 88th avenue",
+    "east 96th avenue",
+    "east 104th avenue",
+    "bridge street",
+    "east bromley lane",
+    "south 4th avenue",
+    "south main street",
+    # North Front Range (Longmont, Lyons, Berthoud, Loveland)
+    "main street",
+    "ken pratt boulevard",
+    "9th avenue",
+    "17th avenue",
+    "21st avenue",
+    "3rd avenue",
+    "hover street",
+    "sunset street",
+    "francis street",
+    "pace street",
+    "mountain view avenue",
+    "nelson road",
+    "airport road",
+    "mountain avenue",
+    "west eisenhower boulevard",
+    "east eisenhower boulevard",
+    "north lincoln avenue",
+    "north cleveland avenue",
+    "taft avenue",
+    "north wilson avenue",
+    "east 1st street",
+    "west 1st street",
+    "east 29th street",
+    "west 29th street",
+    "east 37th street",
+    "boise avenue",
+    "madison avenue",
+    "st. louis avenue",
     "sherman street",
     "grant street",
     "logan street",
@@ -297,24 +360,18 @@ def classify_area(lat: float, lon: float) -> str:
     """Tag an intersection with its Front Range sub-area for reporting and QC."""
     if _in_bbox(lat, lon, BOULDER_AERIAL_BBOX):
         return "boulder"
-    for area in (
-        "superior",
-        "louisville_lafayette",
-        "erie",
-        "westminster",
-        "broomfield",
-        "golden",
-        "arvada",
-        "lakewood",
-        "englewood",
-        "littleton",
-        "greenwood_village",
-        "centennial",
-        "highlands_ranch",
-        "denver",
-    ):
-        if area in REGIONS and _in_bbox(lat, lon, REGIONS[area]["bbox"]):
-            return area
+    matches: list[tuple[float, int, str]] = []
+    for area, cfg in REGIONS.items():
+        if area == "boulder":
+            continue
+        bbox = cfg.get("bbox")
+        if bbox and len(bbox) == 4 and _in_bbox(lat, lon, bbox):
+            south, west, north, east = bbox
+            box_area = abs(north - south) * abs(east - west)
+            matches.append((box_area, int(cfg.get("display_order", 999)), area))
+    if matches:
+        matches.sort()
+        return matches[0][2]
     if lon <= -105.12 and lat >= 40.02:
         return "gunbarrel_boco"
     return "front_range"
@@ -715,7 +772,7 @@ def discover_front_range_bike_intersections(
                 for st in distinct_st
                 if st.lower() in PRIORITY_CORRIDORS or _normalize_street_base(st) in PRIORITY_CORRIDORS
             ),
-            default=99,
+            default=len(PRIORITY_CORRIDORS),
         )
         near_bikes = onroad_bike_idx.query_bbox(c_lon - 0.0004, c_lat - 0.00035, c_lon + 0.0004, c_lat + 0.00035)
         has_prot = any(p["protected"] for _, p in near_bikes)
